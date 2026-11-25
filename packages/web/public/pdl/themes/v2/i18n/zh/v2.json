@@ -5057,6 +5057,9 @@
     }
   },
   "classify": {
+    "viewProgress": "查看分类进度",
+    "background": "正在生成分类建议。关闭弹窗后会继续，完成后可回来确认。",
+    "openAssistant": "查看整理助手",
     "deleteTag": "删除标签",
     "dialog": {
       "title": "整理未分类的对话",

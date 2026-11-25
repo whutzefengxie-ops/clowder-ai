@@ -5057,6 +5057,9 @@
     }
   },
   "classify": {
+    "viewProgress": "View classification progress",
+    "background": "Generating suggestions. Closing the dialog keeps the analysis running. Return here to review.",
+    "openAssistant": "Open the organizer conversation",
     "deleteTag": "Delete tag",
     "dialog": {
       "title": "Organize unclassified conversations",

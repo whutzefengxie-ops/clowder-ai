@@ -139,11 +139,46 @@ async function bootConsole(
   } as unknown as ChatPort;
 
   await w.clowderChat.start(port, chatModels);
-  return { dom, w, evalIn, data, sidebar, actions };
+  return { dom, w, evalIn, data, sidebar, actions, port };
 }
 
 describe('#2067 follow-up fixes across default and v2 themes', () => {
   for (const themeId of ['default', 'v2'] as const) {
+    it(`reopens a running classification and reviews the same batch (${themeId})`, async () => {
+      const { dom, w, evalIn, sidebar, actions, port } = await bootConsole(themeId, {
+        configure: (_data, sidebar) => {
+          sidebar.owner = { preferences: { groups: [], aliases: {}, open: {} }, labels: [] };
+          Object.assign(sidebar.classification, { phase: 'generating', organizerThreadId: 'organizer' });
+        },
+      });
+      const modal = () => w.document.querySelector('[data-pop="chat.modal"]');
+      try {
+        await evalIn('A.cafeAutoClassify()');
+        expect(modal()?.textContent).toMatch(/Closing the dialog|关闭弹窗/);
+        expect(modal()?.textContent).not.toMatch(/Retry|重试/);
+        expect(actions.filter(({ name }) => name === 'clSuggest')).toEqual([]);
+
+        evalIn("A.close({popup:'chat.modal'})");
+        expect(modal()).toBeNull();
+        await evalIn('A.cafeAutoClassify()');
+        modal()?.querySelector('[data-act="clOpenAssistant"]')?.click();
+        await w.__settled();
+        expect(actions).toContainEqual({ name: 'thread', args: { id: 'organizer' } });
+        expect(modal()).toBeNull();
+
+        Object.assign(sidebar.classification, {
+          phase: 'review',
+          suggestions: [{ threadId: 'pdl-test', labels: ['pending:Research'], accepted: false }],
+        });
+        w.clowderChat.update(port);
+        await evalIn('A.cafeAutoClassify()');
+        expect(modal()?.textContent).toContain('Research');
+        expect(actions.filter(({ name }) => name === 'clSuggest' || name === 'clAccept')).toEqual([]);
+      } finally {
+        dom.window.close();
+      }
+    });
+
     it(`preserves new-conversation title input and pin toggle feedback (${themeId})`, async () => {
       const { w, evalIn, actions } = await bootConsole(themeId, { threadId: 'default' });
       evalIn(`S.route='home';render(false);`);

@@ -18829,10 +18829,27 @@ pdl:
                   placeholder: t:classify.searchPlaceholder
                   value: $.q
                   input: cafeLive
+                when: "!$.generating"
         - type: component
           use: v2Box
           props:
             blocks:
+              - type: component
+                use: v2Text
+                props:
+                  role: para
+                  text: t:classify.background
+                when: $.generating
+              - type: component
+                use: v2Action
+                props:
+                  label: t:classify.openAssistant
+                  act: clOpenAssistant
+                  args:
+                    id: $.organizerThreadId
+                when:
+                  - $.generating
+                  - $.organizerThreadId
               - type: component
                 use: v2Status
                 props:
@@ -21668,16 +21685,14 @@ pdl:
                   icon: more
                   menu:
                     - label:
-                        t: chat.sidebar.menu.label
-                        args:
-                          - $.unclassified
-                      act: cafeAutoClassify
-                      why:
                         of: $.classifying
                         map:
-                          "true": t:common.loading
-                          "false": ""
-                          _: $.classifying
+                          "true": t:classify.viewProgress
+                          _:
+                            t: chat.sidebar.menu.label
+                            args:
+                              - $.unclassified
+                      act: cafeAutoClassify
                       when: $.unclassified
                     - label: t:chat.sidebar.menu.classifyManually
                       act: modal

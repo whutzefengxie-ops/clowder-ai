@@ -915,6 +915,9 @@
     "executionUnavailable": "执行定位已不可用"
   },
   "classify": {
+    "viewProgress": "查看分类进度",
+    "background": "正在生成分类建议。关闭弹窗后会继续，完成后可回来确认。",
+    "openAssistant": "查看整理助手",
     "dialog": {
       "title": "整理未分类的对话",
       "desc": "{0} 个对话还没有标签。点标签给对话加上或去掉。"
