@@ -23,6 +23,7 @@ import {
 import { type RequestStageTracker, trackStage } from '../../../utils/request-stage-progress.js';
 import type { PluginInventoryStore } from '../host-inventory/ports.js';
 import type { PluginInventorySnapshot } from '../host-inventory/types.js';
+import { MEMORY_PLUGIN_ID } from '../host-surface/memory-plugin-host.js';
 import type { PluginAddressedTargets } from './addressing/plugin-addressed-targets.js';
 import { connectorPermissionsProjection } from './connector-settings.js';
 import {
@@ -459,6 +460,14 @@ export class PluginManagerService {
         // The installer has committed a new package. Open consoles must reread its fragment.
         this.options.operationChanged?.(installed.pluginId);
       }
+    }
+
+    if (request.rollback) {
+      if (request.source.catalogId !== MEMORY_PLUGIN_ID) {
+        throw new PluginManagerServiceError('ACTION_NOT_ALLOWED', 'This catalog plugin has no retained rollback path');
+      }
+      const installer = this.options.installer;
+      return this.running(MEMORY_PLUGIN_ID, 'install', () => installer.install({ request }));
     }
 
     const catalog = await this.readCatalog();

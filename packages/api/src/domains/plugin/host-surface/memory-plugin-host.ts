@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
 import { RECALL_DISPLAY_DOC_KINDS } from '@cat-cafe/shared';
-import type { DispatchInput } from '@clowder-ai/plugin-memory-contract';
+import type { DispatchInput, SearchInput } from '@clowder-ai/plugin-memory-contract';
 import {
   explainDescriptor,
   isCompatibleDescriptor,
@@ -47,6 +48,7 @@ import type { PluginRuntimeAdmission } from '../carrier/runtime-carrier.js';
 import type { DeclaredActionSurface } from '../declared/declared-cloud-conversation-hosts.js';
 import { ExternalPluginRuntimeError } from '../external-runtime/types.js';
 import type { PluginPackageRecord } from '../host-inventory/types.js';
+import { OfficialPluginInstallError } from '../official-package-errors.js';
 
 export const MEMORY_PLUGIN_ID = 'official.memory';
 export const MEMORY_PACKAGE_NAME = '@clowder-ai/memory-plugin';
@@ -58,6 +60,20 @@ export const MEMORY_HOST_REQUIRED_OPERATIONS = [
   ...Object.keys(entityOutputSchemas),
   ...Object.keys(tasteBrowseOutputSchemas),
 ];
+
+const documentSearchResult = z.object({
+  hits: z
+    .array(
+      z.object({
+        anchor: z.string().min(1),
+        kind: z.string().min(1),
+        sourcePath: z.string().optional(),
+        sourceHash: z.string().optional(),
+      }),
+    )
+    .max(20),
+  degraded: z.boolean(),
+});
 
 export class MemoryProviderCallError extends Error {
   constructor(readonly effect: PluginInvocationEffect) {
@@ -87,16 +103,20 @@ export async function callMemoryOwner<T>(
   request: MemoryDispatch,
   schema: z.ZodType<T>,
   userId: string,
-  scope: { threadId?: string; invocationId?: string; privateOwnerAccess?: boolean } = {},
+  scope: { threadId?: string; invocationId?: string; privateOwnerAccess?: boolean; signal?: AbortSignal } = {},
 ): Promise<T> {
-  const outcome = await provider.attempt(request, {
-    catId: 'user',
-    userId,
-    threadId: scope.threadId ?? 'default',
-    memoryPrivateOwnerAccess: scope.privateOwnerAccess,
-    invocationId: scope.invocationId ?? randomUUID(),
-    assertCurrent: async () => {},
-  });
+  const outcome = await provider.attempt(
+    request,
+    {
+      catId: 'user',
+      userId,
+      threadId: scope.threadId ?? 'default',
+      memoryPrivateOwnerAccess: scope.privateOwnerAccess,
+      invocationId: scope.invocationId ?? randomUUID(),
+      assertCurrent: async () => scope.signal?.throwIfAborted(),
+    },
+    scope.signal,
+  );
   if (outcome.status === 'failed') throw new MemoryProviderCallError(outcome.effect);
   const response = schema.safeParse(outcome.value);
   if (!response.success) throw new MemoryProviderCallError('unknown');
@@ -116,6 +136,8 @@ export function isAdmittedMemoryPackage(record: PluginPackageRecord): boolean {
 /** One live binding to the approved provider, revoked by the existing F202 lifecycle. */
 export class MemoryPluginHost {
   #nextActivation = 0;
+  #pendingCalls = new Set<Promise<PluginInvocationOutcome>>();
+  #rollbackDraining = false;
   #binding?: {
     identity: { pluginInstanceId: string; pluginVersion: string; packageDigest: string; memoryActivation: number };
     actions: DeclaredActionSurface;
@@ -173,6 +195,11 @@ export class MemoryPluginHost {
 
   isReady() {
     return this.#binding?.ready === true;
+  }
+
+  searchDocuments(input: SearchInput, userId: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    return callMemoryOwner(this, { operation: 'search.query', input }, documentSearchResult, userId, { signal });
   }
 
   readIndexStatus(generationId: MemoryIndexStatusRequest['input']['generationId'], userId: string) {
@@ -263,13 +290,41 @@ export class MemoryPluginHost {
     return callMemoryOwner(this, { operation: 'recall.event', input }, memoryRecallEventResult, userId);
   }
 
+  /** Keep the old activation live until its admitted calls have returned. */
+  async drainForRollback<T>(restore: () => Promise<T>): Promise<T> {
+    if (this.#rollbackDraining) {
+      throw new OfficialPluginInstallError('MEMORY_ROLLBACK_BUSY', 'A memory rollback is already in progress');
+    }
+    this.#rollbackDraining = true;
+    const timeout = new AbortController();
+    try {
+      if (this.#pendingCalls.size > 0) {
+        await Promise.race([
+          Promise.allSettled(this.#pendingCalls),
+          wait(15_000, undefined, { signal: timeout.signal }).then(() => {
+            throw new OfficialPluginInstallError(
+              'MEMORY_ROLLBACK_BUSY',
+              'Memory operations did not finish before rollback',
+            );
+          }),
+        ]);
+      }
+      return await restore();
+    } finally {
+      timeout.abort();
+      this.#rollbackDraining = false;
+    }
+  }
+
   attempt(
     request: MemoryDispatch,
     caller: PluginCallContext,
     searchSignal?: AbortSignal,
   ): Promise<PluginInvocationOutcome> {
     const binding = this.#binding;
-    if (!binding?.ready) return Promise.resolve(invocationNotStarted(new Error('memory_unavailable')));
+    if (!binding?.ready || this.#rollbackDraining) {
+      return Promise.resolve(invocationNotStarted(new Error('memory_unavailable')));
+    }
     const { pluginInstanceId } = binding.identity;
     const assertActivation = () => {
       if (this.#binding !== binding) throw new Error('memory_activation_changed');
@@ -284,7 +339,7 @@ export class MemoryPluginHost {
         assertActivation();
       },
     };
-    return withPluginCallContext(pluginInstanceId, scopedCaller, async () => {
+    const invocation = withPluginCallContext(pluginInstanceId, scopedCaller, async () => {
       const outcome = await binding.actions.attempt(pluginInstanceId, 'memory.dispatch', request);
       this.logger?.debug(
         {
@@ -298,5 +353,7 @@ export class MemoryPluginHost {
       );
       return outcome;
     });
+    this.#pendingCalls.add(invocation);
+    return invocation.finally(() => this.#pendingCalls.delete(invocation));
   }
 }

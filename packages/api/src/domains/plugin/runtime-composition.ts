@@ -315,6 +315,7 @@ export interface DormantPluginRuntimeComposition {
   readonly subscriptionDelivery: SubscriptionDelivery;
   readonly lifecycleDelivery: LifecycleDelivery;
   readonly lifecycle: ExternalPluginLifecycleService;
+  readonly memoryProvider?: MemoryPluginHost;
   readonly packages: VerifiedPluginPackageLocator;
   readonly mcpConfigIO: McpConfigIO;
   readonly contract?: PackageAdmissionContractRuntime;
@@ -850,6 +851,7 @@ export function createDormantPluginRuntimeComposition(
     subscriptionDelivery,
     lifecycleDelivery,
     lifecycle,
+    ...(options.memory ? { memoryProvider: options.memory.provider } : {}),
     packages,
     mcpConfigIO,
     ...(options.contract === undefined ? {} : { contract: options.contract }),
@@ -1146,6 +1148,7 @@ export function createPluginManagerRuntimeComposition(
     inventory: options.runtime.inventory,
     lifecycle: options.runtime.lifecycle,
     reconcileConfiguration: (pluginId, instanceId) => configuration.reconcile(pluginId, instanceId),
+    ...(options.runtime.memoryProvider ? { memoryProvider: options.runtime.memoryProvider } : {}),
     packagesRoot: options.runtime.paths.packagesRoot,
     ...(options.runtime.contract === undefined ? {} : { validateManifest: options.runtime.contract.validateManifest }),
     quarantine: quarantines,
@@ -1211,6 +1214,13 @@ export function createPluginManagerRuntimeComposition(
     installer: {
       install: async ({ request, candidate }) => {
         if ('expectedVersion' in request) {
+          if (request.rollback) {
+            const restored = await localAdmission.rollbackRetainedMemory(
+              { version: request.expectedVersion, packageDigest: request.expectedDigest },
+              request.rollback.confirmation,
+            );
+            return { pluginId: request.source.catalogId, pluginInstanceId: restored.pluginInstanceId };
+          }
           if (!candidate) throw new PluginManagerServiceError('PLUGIN_NOT_FOUND', 'Catalog plugin is unavailable');
           // Capture current identity and lifecycle before preparation; all sources share the same fenced rollback.
           const inventoryAtRequest = await options.runtime.inventoryStore.snapshot({ pluginId: candidate.pluginId });
