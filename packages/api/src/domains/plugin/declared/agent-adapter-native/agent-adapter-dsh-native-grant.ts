@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentAdapterNativeRuntime } from '@clowder-ai/agent-contract';
 import { resolveInvokeCapabilityRoot } from '../../../../config/capabilities/invoke-capability-root.js';
-import { DSH_CHECK_GUARD, readDshCheckBinding } from '../../../../routes/dsh-check-launch.js';
+import { readDshCheckBinding } from '../../../../routes/dsh-check-launch.js';
 import { DSH_DESKTOP_RUNTIME } from '../../../../routes/dsh-desktop-runtime.js';
 import {
   dshDesktopL0Compatibility,
@@ -39,6 +39,33 @@ export async function findDshAdapterDesktop() {
   if (!compatibility?.supported)
     return { state: { status: 'unavailable', reason: 'dsh_desktop_version_unsupported' } as const };
   return { command, startupArgs, state: { status: 'ready', version: compatibility.desktopVersion } as const };
+}
+
+/** Normal member sessions keep the saved member patch; connection checks add their own guard. */
+export function buildDshDesktopStartupPatch(input: {
+  patch: ReturnType<typeof readDshCheckBinding>['patch'];
+  bridge: { name: string; config: Record<string, unknown> };
+  credentials?: string;
+  asset: string;
+  marker: string;
+  body: string;
+}) {
+  return JSON.stringify([
+    ...input.patch.map((row) => {
+      if (input.credentials && 'insert' in row)
+        return { insert: [{ ...input.bridge, name: pathToFileURL(input.credentials).href }] };
+      return row;
+    }),
+    {
+      insert: [
+        {
+          id: 'clowder-l0-series',
+          name: pathToFileURL(input.asset).href,
+          config: { marker: input.marker, body: input.body },
+        },
+      ],
+    },
+  ]);
 }
 
 async function createDesktopClient(
@@ -92,7 +119,6 @@ async function createDesktopClient(
   const boot = () => resolveAcpBootstrapCwd(projectRoot, 'dsh-adapter-' + launch.catId);
   const bootstrap = boot();
   const token = randomUUID();
-  const guard = join(bootstrap, 'dsh-tools-' + token + '.mjs');
   const startupPath = join(bootstrap, 'dsh-identity-' + token + '.patch.json');
   const credentials =
     compatibility.desktopVersion === '0.2.3-alpha.2' ? join(bootstrap, 'dsh-credentials-' + token + '.mjs') : undefined;
@@ -103,23 +129,16 @@ async function createDesktopClient(
         "const { Context } = await import(pathToFileURL(join(config.nativeScope, 'cordis/lib/index.js')).href);\n  ctx[Context.root].set('launchEnvironment', snapshot);",
       )
     : undefined;
-  const content = JSON.stringify([
-    ...binding.patch.map((row) => {
-      if (credentials && 'insert' in row) return { insert: [{ ...bridge, name: pathToFileURL(credentials).href }] };
-      if ('id' in row && row.id === 'acp')
-        return { ...row, inject: [...new Set([...(row.inject ?? []), 'clowderConnectionCheckReady'])] };
-      return row;
-    }),
-    {
-      insert: [
-        { id: 'clowder-dsh-tool-guard', name: pathToFileURL(guard).href },
-        { id: 'clowder-l0-series', name: pathToFileURL(asset).href, config: { marker, body: launch.instructions } },
-      ],
-    },
-  ]);
+  const content = buildDshDesktopStartupPatch({
+    patch: binding.patch,
+    bridge,
+    ...(credentials ? { credentials } : {}),
+    asset,
+    marker,
+    body: launch.instructions,
+  });
   let client: AcpClient | undefined;
   try {
-    await writeFile(guard, DSH_CHECK_GUARD, { flag: 'wx', mode: 0o600 });
     if (credentials && credentialBody) await writeFile(credentials, credentialBody, { flag: 'wx', mode: 0o600 });
     await writeFile(startupPath, content, { flag: 'wx', mode: 0o600 });
     const env = Object.fromEntries(
@@ -152,7 +171,6 @@ async function createDesktopClient(
     });
     if (
       (await readFile(startupPath, 'utf8')) !== content ||
-      (await readFile(guard, 'utf8')) !== DSH_CHECK_GUARD ||
       (credentials && (await readFile(credentials, 'utf8')) !== credentialBody)
     )
       throw new Error('DSH ACP startup content changed');
@@ -164,7 +182,7 @@ async function createDesktopClient(
     await client?.close().catch(() => {});
     throw error;
   } finally {
-    await Promise.allSettled([unlink(startupPath), unlink(guard), ...(credentials ? [unlink(credentials)] : [])]);
+    await Promise.allSettled([unlink(startupPath), ...(credentials ? [unlink(credentials)] : [])]);
   }
 }
 

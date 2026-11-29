@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { parse, stringify } from 'yaml';
+import { buildDshDesktopStartupPatch } from '../src/domains/plugin/declared/agent-adapter-native/agent-adapter-dsh-native-grant.js';
 import { createDshCheckLaunch, readDshCheckBinding } from '../src/routes/dsh-check-launch.js';
 import { DSH_DESKTOP_RUNTIME } from '../src/routes/dsh-desktop-runtime.js';
 
@@ -50,6 +51,37 @@ test('checks isolate HOME/cwd and require the tool guard before ACP becomes read
   assert.equal(readFileSync(patch, 'utf8'), contents);
   writeFileSync(patch, stringify([...parse(contents), { id: 'unexpected-side-effect-plugin' }]));
   assert.throws(() => readDshCheckBinding(launch), /dsh_setup_custom_startup/);
+});
+
+test('normal member startup keeps its own tool injection and never adds the connection-check guard', () => {
+  const patch = [
+    { id: 'credentials', disabled: true },
+    {
+      insert: [
+        {
+          id: 'clowder-desktop-credentials',
+          name: 'file:///managed/credentials.mjs',
+          config: { nativeHome: '/managed/home', nativeCwd: '/managed/cwd' },
+        },
+      ],
+    },
+    { id: 'acp', inject: ['acpAppStartup', 'admittedMemberTools'], config: { provider: 'custom', model: 'chosen' } },
+  ] as Parameters<typeof buildDshDesktopStartupPatch>[0]['patch'];
+  const parsed = JSON.parse(
+    buildDshDesktopStartupPatch({
+      patch,
+      bridge: {
+        name: 'file:///managed/credentials.mjs',
+        config: { nativeHome: '/managed/home', nativeCwd: '/managed/cwd' },
+      },
+      asset: 'C:/agent/src/dsh-l0-series.mjs',
+      marker: '<!-- clowder-l0:fixture -->',
+      body: 'member instructions',
+    }),
+  ) as Array<{ id?: string; inject?: string[]; insert?: { id?: string }[] }>;
+  assert.deepEqual(parsed.find((row) => row.id === 'acp')?.inject, ['acpAppStartup', 'admittedMemberTools']);
+  assert.equal(parsed.some((row) => row.id === 'clowder-dsh-tool-guard'), false);
+  assert.ok(parsed.some((row) => row.insert?.some((item) => item.id === 'clowder-l0-series')));
 });
 
 test('checks refuse unprepared launches and additional plugins before starting a process', () => {
