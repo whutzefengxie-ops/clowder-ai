@@ -1,12 +1,14 @@
 import { execFile } from 'node:child_process';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { constants, createReadStream, createWriteStream, type Stats } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm } from 'node:fs/promises';
-import { isAbsolute, posix, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, posix, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { type PluginManifest } from '@clowder-ai/plugin-contract';
 import { parse as parseYaml } from 'yaml';
+import { createModuleLogger } from '../../../infrastructure/logger.js';
 import { validateHostPluginManifest as validateManifest } from '../desktop-window-runtime/presentation-manifest.js';
 import type { SealReadDiagnostics } from '../diagnostics/observation-work.js';
 import { PLUGIN_ARCHIVE_BUDGET, preflightPluginArchive } from './archive-preflight.js';
@@ -24,6 +26,58 @@ const execFileAsync = promisify(execFile);
 const PACKAGE_ARCHIVE_FILENAME = 'package.tgz';
 const PACKAGE_MANIFEST_FILENAMES = ['plugin.yaml', 'manifest.json'] as const;
 const NPM_ARCHIVE_ROOT = 'package';
+const log = createModuleLogger('plugin/package-staging');
+const RETIRED_NATIVE_PREFIX = '.native-retired-';
+const RETIRED_BY_THIS_HOST = `${RETIRED_NATIVE_PREFIX}${randomUUID()}-`;
+const retiredNativeStage = /^\.native-retired-[a-f0-9-]{36}-\.(?:builtin|runtime-stage)-[a-zA-Z0-9]{6}$/;
+
+async function reapRetiredNativeStages(parent: string): Promise<void> {
+  if (process.platform !== 'win32') return;
+  const entries = await readdir(parent, { withFileTypes: true });
+  await Promise.all(
+    entries
+      .filter(
+        (entry) =>
+          entry.isDirectory() && retiredNativeStage.test(entry.name) && !entry.name.startsWith(RETIRED_BY_THIS_HOST),
+      )
+      .map(async (entry) => {
+        try {
+          await rm(resolve(parent, entry.name), { recursive: true, force: true });
+        } catch (error) {
+          log.warn({ code: (error as NodeJS.ErrnoException).code }, 'Retired native plugin stage could not be cleaned');
+        }
+      }),
+  );
+}
+
+async function removeReleasedPackage(root: string): Promise<void> {
+  try {
+    await rm(root, { recursive: true, force: true });
+  } catch (error) {
+    const { code, syscall, path } = error as NodeJS.ErrnoException;
+    if (
+      process.platform !== 'win32' ||
+      code !== 'EPERM' ||
+      syscall !== 'unlink' ||
+      !path?.toLowerCase().endsWith('.node')
+    ) {
+      throw error;
+    }
+    const inside = relative(root, path);
+    if (!inside || inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)) throw error;
+    // Windows can rename the stage while its native image is still mapped. Only the old,
+    // already released stage moves here, so the next Host can reclaim it after handle release.
+    const retired = resolve(dirname(root), RETIRED_BY_THIS_HOST + basename(root));
+    try {
+      await rename(root, retired);
+    } catch (renameError) {
+      // Recursive removal can reject on the locked image while its sibling work is still closing.
+      if ((renameError as NodeJS.ErrnoException).code !== 'EPERM') throw renameError;
+      await delay(100);
+      await rename(root, retired);
+    }
+  }
+}
 
 interface FileFingerprint {
   readonly path: string;
@@ -45,6 +99,8 @@ export type PluginManifestValidator = (value: unknown) => PluginManifestValidati
 interface StageVerifiedPackageArchiveInput {
   readonly artifactRoot: string;
   readonly packagesRoot: string;
+  /** The caller allocated this private materialization root for this package only. */
+  readonly ownsPackagesRoot?: true;
   readonly packageDigest: string;
   readonly tarBin: string;
   readonly signal?: AbortSignal;
@@ -220,15 +276,21 @@ export async function stageVerifiedPackageContent(
   }
   input.signal?.throwIfAborted();
   await mkdir(input.packagesRoot, { recursive: true });
+  await reapRetiredNativeStages(input.ownsPackagesRoot ? dirname(input.packagesRoot) : input.packagesRoot);
   const stageParent = await mkdtemp(resolve(input.packagesRoot, '.runtime-stage-'));
+  const releaseRoot = input.ownsPackagesRoot ? input.packagesRoot : stageParent;
   const sealedArchivePath = resolve(stageParent, PACKAGE_ARCHIVE_FILENAME);
   const partialRoot = resolve(stageParent, 'partial');
   const readyRoot = resolve(stageParent, 'ready');
   let released = false;
-  const release = async () => {
-    if (released) return;
+  let removal: Promise<void> | undefined;
+  const release = () => {
     released = true;
-    await rm(stageParent, { recursive: true, force: true });
+    removal ??= removeReleasedPackage(releaseRoot).catch((error: unknown) => {
+      removal = undefined;
+      throw error;
+    });
+    return removal;
   };
   let phase: PackageStagingPhase = 'copy';
   const enter = (next: PackageStagingPhase) => {
