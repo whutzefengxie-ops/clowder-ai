@@ -100,12 +100,13 @@ function showVisibleRenderer({ window, url, startupId, onVisible, signal, timeou
 // Inline so the recovery surface can paint when the packaged HTML is unavailable.
 const splashFallbackUrl = `data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><title>Clowder AI</title>
+<script>if (location.hash === '#dark') document.documentElement.dataset.theme = 'dark';</script>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; min-height: 100vh; display: grid; place-items: center;
     background: #fffbf6; color: #141413; font: 14px/1.55 Inter, "Segoe UI", "Noto Sans CJK SC", sans-serif; }
   main { width: min(100% - 64px, 300px); }
-  h1 { margin: 0 0 24px; font: 400 28px/1.2 "Source Serif 4", Georgia, serif; }
+  h1 { margin: 0 0 16px; font: 400 28px/1.2 "Source Serif 4", Georgia, serif; }
   .progress { height: 3px; border-radius: 4px; overflow: hidden; background: #f3e3da; }
   .progress::before { content: ""; display: block; width: 38%; height: 100%; border-radius: inherit;
     background: #b05f45; animation: working 1.6s ease-in-out infinite alternate; }
@@ -113,14 +114,32 @@ const splashFallbackUrl = `data:text/html;charset=utf-8,${encodeURIComponent(`<!
   #status { margin: 12px 0 0; font-weight: 600; }
   #notice { margin: 8px 0 0; color: #8f4730; font-size: 13px; }
   #detail { margin: 4px 0 0; color: #5f5d57; min-height: 2.5em; font-size: 13px; }
+  [data-theme=dark] body { background: #181715; color: #faf9f5; }
+  [data-theme=dark] .progress { background: #34322d; }
+  [data-theme=dark] .progress::before { background: #cc785c; }
+  [data-theme=dark] .failed .progress::before { background: #e06b6b; }
+  [data-theme=dark] #notice { color: #efaa91; }
+  [data-theme=dark] #detail { color: #a09d96; }
+  #services { list-style: none; padding: 0; margin: 12px 0 0; font-size: 13px; }
+  #services li { display: grid; grid-template-columns: 42px 1fr auto; align-items: baseline; gap: 8px; padding: 3px 0; }
+  #services li span:last-child { font-weight: 600; }
+  #services li span:nth-child(2) { color: #5f5d57; font-variant-numeric: tabular-nums; }
+  #services li[data-state=ready] span:last-child { color: #367446; }
+  #services li[data-state=failed] span:last-child, #failure-step { color: #c64545; }
+  #failure-step { margin: 8px 0 0; font-size: 13px; font-weight: 600; }
+  [data-theme=dark] #services li span:nth-child(2) { color: #a09d96; }
+  [data-theme=dark] #services li[data-state=ready] span:last-child { color: #6fbf80; }
+  [data-theme=dark] #services li[data-state=failed] span:last-child, [data-theme=dark] #failure-step { color: #e06b6b; }
   @keyframes working { to { transform: translateX(163%); } }
   @media (prefers-reduced-motion: reduce) { .progress::before { animation: none; } }
 </style>
 <main>
   <h1>Clowder AI</h1>
   <div class="progress" aria-hidden="true"></div>
+  <ul id="services" aria-label="本地服务"></ul>
   <section role="status">
     <p id="status">正在准备工作区</p>
+    <p id="failure-step" hidden></p>
     <p id="detail"></p>
     <p id="notice" hidden></p>
   </section>
@@ -130,16 +149,39 @@ const splashFallbackUrl = `data:text/html;charset=utf-8,${encodeURIComponent(`<!
     preparing: '正在准备工作区',
     storage: '正在连接本地存储',
     services: '正在启动本地服务',
-    interface: '正在打开工作区界面',
+    interface: '正在打开工作区',
     failed: '启动失败',
   };
   const status = document.getElementById('status');
   const detail = document.getElementById('detail');
   const noticeText = document.getElementById('notice');
+  const serviceLabels = {
+    waiting: '等待启动', starting: '启动中', ready: '可用',
+    failed: '失败', cancelled: '已取消', degraded: '临时内存',
+  };
+  const serviceList = document.getElementById('services');
+  const failure = document.getElementById('failure-step');
   const slow = setTimeout(() => {
-    detail.textContent = '这次启动用时较长，工作区仍在加载。';
+    detail.textContent = '这次启动较慢，完成后会自动打开工作区。';
   }, 12000);
-  window.desktopBridge?.onStatus(({ stage, notice }) => {
+  window.desktopBridge?.onStatus(({ stage, notice, services = [], failureStep }) => {
+    if (services.length) {
+      serviceList.replaceChildren(...services.map(({ name, port, state }) => {
+        const row = document.createElement('li');
+        row.dataset.state = state;
+        const serviceLabel = stage === 'failed' && state === 'ready' ? '已通过检查' : serviceLabels[state];
+        for (const label of [name, '端口 ' + port, serviceLabel]) {
+          const text = document.createElement('span');
+          text.textContent = label;
+          row.append(text);
+        }
+        return row;
+      }));
+    }
+    if (failureStep) {
+      failure.hidden = false;
+      failure.textContent = '最近失败：' + failureStep;
+    }
     noticeText.textContent = notice ?? '';
     noticeText.hidden = !notice;
     if (!Object.hasOwn(stages, stage)) return;
@@ -152,10 +194,12 @@ const splashFallbackUrl = `data:text/html;charset=utf-8,${encodeURIComponent(`<!
   });
 </script></html>`)}`;
 
+const splashBackground = (colorMode) => colorMode === 'dark' ? '#181715' : '#fffbf6';
+
 function createStartupSplash(
   BrowserWindow,
   apiOrigin,
-  { getStatus, onVisible, onError, onFatal, onMilestone, timeoutMs = 1_500 } = {},
+  { getStatus, onVisible, onError, onFatal, onMilestone, timeoutMs = 1_500, colorMode = 'light' } = {},
 ) {
   const window = new BrowserWindow({
     width: 420,
@@ -164,7 +208,7 @@ function createStartupSplash(
     resizable: false,
     transparent: false,
     show: false,
-    backgroundColor: '#fffbf6',
+    backgroundColor: splashBackground(colorMode),
     icon: path.join(__dirname, 'assets', 'icon.ico'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -206,7 +250,7 @@ function createStartupSplash(
     clearTimeout(deadline);
     if (contents.isDestroyed()) throw error;
     onError?.(error);
-    await window.loadURL(splashFallbackUrl);
+    await window.loadURL(colorMode === 'dark' ? splashFallbackUrl + '#dark' : splashFallbackUrl);
     if (!canPresent()) return;
     // A cancelled or error document can already have consumed ready-to-show.
     await contents.executeJavaScript(
@@ -223,7 +267,7 @@ function createStartupSplash(
     painted = true;
     if (loaded && !recovering) present();
   });
-  void window.loadFile(path.join(__dirname, 'splash.html')).then(() => {
+  void window.loadFile(path.join(__dirname, 'splash.html'), { hash: colorMode }).then(() => {
     onMilestone?.('splash-local-load-complete');
     loaded = true;
     if (painted && !recovering) present();
@@ -242,7 +286,7 @@ async function waitForStartupSplash(window, signal, timeoutMs = 2_500) {
   }
 }
 
-function createHiddenMainWindow(BrowserWindow, apiOrigin, appOrigin) {
+function createHiddenMainWindow(BrowserWindow, apiOrigin, appOrigin, colorMode = 'light') {
   return new BrowserWindow({
     width: 1280,
     height: 800,
@@ -251,7 +295,7 @@ function createHiddenMainWindow(BrowserWindow, apiOrigin, appOrigin) {
     title: 'Clowder AI',
     icon: path.join(__dirname, 'assets', 'icon.ico'),
     show: false,
-    backgroundColor: '#fffbf6',
+    backgroundColor: splashBackground(colorMode),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       additionalArguments: [`--cat-cafe-api-origin=${apiOrigin}`, `--cat-cafe-app-origin=${appOrigin}`],

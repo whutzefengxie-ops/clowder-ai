@@ -196,7 +196,7 @@ test('a pending local splash shows the current stage and notice in its visible f
   let updateStatus;
   let showSlowHint;
   let failureShown = false;
-  const script = fallbackHtml.match(/<script>(.*?)<\/script>/s)[1];
+  const script = [...fallbackHtml.matchAll(/<script>(.*?)<\/script>/gs)].at(-1)[1];
   runInNewContext(script, {
     document: {
       getElementById: (id) => ({ status, detail, notice })[id],
@@ -221,9 +221,9 @@ test('a pending local splash shows the current stage and notice in its visible f
   assert.equal(notice.textContent, temporaryStorage);
   assert.equal(notice.hidden, false);
   showSlowHint();
-  assert.equal(detail.textContent, '这次启动用时较长，工作区仍在加载。');
+  assert.equal(detail.textContent, '这次启动较慢，完成后会自动打开工作区。');
   updateStatus({ stage: 'interface', notice: temporaryStorage });
-  assert.equal(status.textContent, '正在打开工作区界面');
+  assert.equal(status.textContent, '正在打开工作区');
   assert.equal(notice.textContent, temporaryStorage);
   updateStatus({ stage: 'failed', notice: temporaryStorage });
   assert.equal(status.textContent, '启动失败');
@@ -247,6 +247,35 @@ test('waits for startup splash show before allowing synchronous preflight', asyn
   await preflight;
   assert.deepEqual(events, ['splash-show', 'preflight']);
   assert.equal(window.listenerCount('show'), 0);
+});
+
+test('the stored dark mode reaches the window, local splash and missing-file fallback', async () => {
+  const { createHiddenMainWindow, createStartupSplash } = require('./visible-renderer');
+  const window = createWindow();
+  window.center = () => {};
+  window.isDestroyed = () => false;
+  window.webContents.isDestroyed = () => false;
+  window.webContents.executeJavaScript = async () => {};
+  let localOptions;
+  let fallback;
+  let splashOptions;
+  window.loadFile = async (_file, options) => {
+    localOptions = options;
+    throw new Error('missing local splash');
+  };
+  window.loadURL = async (url) => { fallback = decodeURIComponent(url); };
+  window.show = () => {};
+  await new Promise((resolve, reject) => {
+    createStartupSplash(function Fixture(options) { splashOptions = options; return window; }, 'http://localhost:3004', {
+      colorMode: 'dark', onVisible: resolve, onFatal: reject,
+    });
+  });
+  const main = createHiddenMainWindow(function Fixture(options) { return options; },
+    'http://localhost:3004', 'http://localhost:3003', 'dark');
+  assert.equal(splashOptions.backgroundColor, '#181715');
+  assert.equal(main.backgroundColor, '#181715');
+  assert.deepEqual(localOptions, { hash: 'dark' });
+  assert.match(fallback, /<\/html>#dark$/);
 });
 
 test('bounds the splash wait and releases it immediately on shutdown', async () => {

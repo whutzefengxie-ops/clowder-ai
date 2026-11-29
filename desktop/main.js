@@ -22,6 +22,8 @@ const {
 } = require('./renderer-link-policy');
 const { safeErrorMessage } = require('./update-network-diagnostics');
 const { createStartupFailureHandler } = require('./startup-failure-handler');
+const { installStartupAppearance } = require('./startup-appearance');
+const { createStartupSplashStatus } = require('./startup-splash-status');
 const { createShutdownController } = require('./shutdown-controller');
 const { DESKTOP_APP_ID } = require('./app-identity');
 const { createDesktopUpdateRuntime } = require('./desktop-update-runtime');
@@ -36,9 +38,7 @@ const {
   installMacApplicationMenu,
   showAboutDialog,
 } = require('./desktop-update-menu');
-if (process.platform === 'win32') {
-  app.setAppUserModelId(DESKTOP_APP_ID);
-}
+if (process.platform === 'win32') app.setAppUserModelId(DESKTOP_APP_ID);
 const PROJECT_ROOT = resolveProjectRootFromDir(__dirname);
 const desktopRuntime = resolveDesktopRuntime();
 const FRONTEND_PORT = desktopRuntime.frontendPort;
@@ -71,7 +71,8 @@ appLifecycle.logRuntimeIdentity({ dbg, app, projectRoot: PROJECT_ROOT });
 let mainWindow = null;
 let mainWindowPresentable = false;
 let splashWindow = null;
-let splashStatus = { stage: 'preparing', notice: '' };
+const { getStatus, sendSplashStatus, onStartupService } = createStartupSplashStatus(() => splashWindow, desktopRuntime);
+let startupAppearance;
 let tray = null;
 let services = null;
 let updater = null;
@@ -112,8 +113,7 @@ async function createMainWindow() {
   // the first frame. Use the same owned child handles at both boundaries.
   const activeServices = services;
   activeServices.assertStartupProcessesRunning();
-  mainWindow = createHiddenMainWindow(BrowserWindow, API_ORIGIN, APP_ORIGIN);
-
+  mainWindow = createHiddenMainWindow(BrowserWindow, API_ORIGIN, APP_ORIGIN, startupAppearance?.colorMode());
   mainWindow.setMenu(null);
   installRendererNavigation({
     window: mainWindow,
@@ -153,11 +153,11 @@ async function createMainWindow() {
         const splash = splashWindow;
         splashWindow = null;
         if (splash && !splash.isDestroyed()) splash.close();
+        startupAppearance?.requestSavedMode();
       },
     }),
   );
 }
-
 const shutdown = createShutdownController({
   app,
   startupController,
@@ -189,13 +189,6 @@ const serviceOptions = {
   onUnexpectedExit: createServiceFailureHandler({ dialog, getState: getLifecycleState, requestQuit, dbg }),
 };
 appLifecycle.installAppLifecycleDiagnostics({ app, lifecycle, requestQuit, shutdown, getState: getLifecycleState });
-
-function sendSplashStatus(stage = splashStatus.stage, notice = splashStatus.notice) {
-  splashStatus = { stage, notice };
-  if (!splashWindow || splashWindow.isDestroyed()) return;
-  const contents = splashWindow.webContents;
-  if (!contents.isDestroyed()) contents.send('splash-status', splashStatus);
-}
 
 const handleStartupFailure = createStartupFailureHandler({
   isQuitting: () => isQuitting,
@@ -257,9 +250,10 @@ app.on('ready', async () => {
     await requestQuit('installer');
     return;
   }
-
+  startupAppearance = installStartupAppearance(electron, userDataRoot, getPresentableMainWindow, APP_ORIGIN, dbg);
   splashWindow = createStartupSplash(BrowserWindow, API_ORIGIN, {
-    getStatus: () => splashStatus,
+    colorMode: startupAppearance?.colorMode(),
+    getStatus,
     onVisible: (source) => startupTimeline.mark('splash-visible', { source }),
     onMilestone: startupTimeline.mark,
     onError: (error) => lifecycle('splash-load-failed', { message: safeErrorMessage(error) }),
@@ -297,7 +291,7 @@ app.on('ready', async () => {
   }
   installMacApplicationMenu({ app, Menu, onManualUpdate: checkForUpdatesManually, showAbout });
 
-  services = new ServiceManager(PROJECT_ROOT, { ...serviceOptions, onStartupStage: sendSplashStatus });
+  services = new ServiceManager(PROJECT_ROOT, { ...serviceOptions, onStartupStage: sendSplashStatus, onStartupService });
   ({ updater, updatePrompt } = createDesktopUpdateRuntime({
     app,
     net,

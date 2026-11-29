@@ -20,6 +20,10 @@ it('offers a way to reload the current page while the chat shell suspends', () =
     </ChatLayout>,
   );
 
+  expect(html).toContain('正在打开工作区');
   expect(html).toContain('正在加载会话界面…');
   expect(html).toMatch(/<button[^>]*>重新加载界面<\/button>/);
+  const themeBootstrap = html.indexOf('<script id="pdl-startup-theme">');
+  expect(themeBootstrap).toBeGreaterThanOrEqual(0);
+  expect(themeBootstrap).toBeLessThan(html.indexOf('正在打开工作区'));
 });

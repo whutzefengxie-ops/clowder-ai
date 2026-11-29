@@ -150,6 +150,7 @@ class ServiceManager {
       redisPort = 6399,
       onStatus,
       onStartupStage,
+      onStartupService,
       onUnexpectedExit,
       allowMemoryFallback = false,
       pluginNetworkFetch,
@@ -161,6 +162,7 @@ class ServiceManager {
     this.redisPort = redisPort;
     this.onStatus = onStatus || (() => {});
     this.onStartupStage = onStartupStage;
+    this.onStartupService = onStartupService;
     this.onUnexpectedExit = onUnexpectedExit || (() => {});
     this.running = false;
     this.procs = {};
@@ -188,6 +190,18 @@ class ServiceManager {
     }
   }
 
+  async _runStartupService(name, phase, action) {
+    this.onStartupService?.(name, 'starting');
+    try {
+      const result = await this.timeline.runPhase(phase, action);
+      if (name !== 'Redis' || !this.memoryMode) this.onStartupService?.(name, 'ready');
+      return result;
+    } catch (error) {
+      this.onStartupService?.(name, this.startupAbort.signal.aborted ? 'cancelled' : 'failed');
+      throw error;
+    }
+  }
+
   async _startAll() {
     const userPathReady = IS_WIN
       ? windowsUserPath.readWindowsPath(this.startupAbort.signal).catch(() => null)
@@ -204,9 +218,15 @@ class ServiceManager {
         return listeners.some(Boolean) ? `${label} ${port}` : null;
       }),
     );
-    if (occupied.some(Boolean)) throw occupiedDesktopPorts(occupied.filter(Boolean).join('、'));
+    if (occupied.some(Boolean)) {
+      occupied.forEach((value, index) => {
+        if (value) this.onStartupService?.(endpoints[index][0], 'failed', '端口已被占用');
+      });
+      throw occupiedDesktopPorts(occupied.filter(Boolean).join('、'));
+    }
     const { instanceRoot, dataRoot } = resolveDesktopRuntime();
     if ((instanceRoot || dataRoot) && (await this._isPortOpen(this.redisPort))) {
+      this.onStartupService?.('Redis', 'failed', '端口已被占用');
       throw new Error(`${instanceRoot ? 'Isolated' : 'Persistent'} desktop port ${this.redisPort} is already occupied`);
     }
 
@@ -251,23 +271,25 @@ class ServiceManager {
     // ---- Redis ----
     this.onStartupStage?.('storage');
     this.onStatus('Starting Redis...');
-    await this.timeline.runPhase('redis-ready', () => this._startRedis(userDataDir));
-    if (resolveDesktopRuntime().instanceRoot && this.memoryMode)
-      throw new Error('Isolated desktop requires its own persistent Redis');
+    await this._runStartupService('Redis', 'redis-ready', async () => {
+      await this._startRedis(userDataDir);
+      if (resolveDesktopRuntime().instanceRoot && this.memoryMode)
+        throw new Error('Isolated desktop requires its own persistent Redis');
+    });
     log(`Redis phase complete. memoryMode=${this.memoryMode}`);
 
+    this.onStartupStage?.('services');
     this.windowsPath = await userPathReady;
     this.startupAbort.signal.throwIfAborted();
     if (IS_WIN && !this.windowsPath) log('Windows PATH recovery unavailable; keeping the inherited PATH');
     await this._startPluginNetworkBridge();
-    this.onStartupStage?.('services');
     this.onStatus('Starting API and Web...');
     await prepareStartupServices({
       controller: this.startupAbort,
       api: (signal) =>
-        this.timeline.runPhase('api-port-ready', () => this._startApiWithFallback(nodeExe, userDataDir, signal)),
+        this._runStartupService('API', 'api-port-ready', () => this._startApiWithFallback(nodeExe, userDataDir, signal)),
       web: (signal) =>
-        this.timeline.runPhase('web-http-ready', async () => {
+        this._runStartupService('Web', 'web-http-ready', async () => {
           this._startNextJs();
           log(`Web process spawned, waiting for HTTP on port ${this.frontendPort}`);
           await this._waitForHttpReady(this.frontendPort, 'Web', signal);
@@ -281,7 +303,10 @@ class ServiceManager {
         if (!(await this._isPortOpen(port, '::1'))) return;
         const startupId = startupIds.get(this.procs[label.toLowerCase()]);
         const outcome = await probeStartupResponse('::1', port, startupPaths[label], startupId);
-        if (outcome !== 'ready') throw occupiedDesktopPorts(`${label} ${port} (::1)`);
+        if (outcome !== 'ready') {
+          this.onStartupService?.(label, 'failed', '端口归属校验未通过');
+          throw occupiedDesktopPorts(`${label} ${port} (::1)`);
+        }
       }),
     );
     this.assertStartupProcessesRunning();
@@ -290,8 +315,14 @@ class ServiceManager {
 
   assertStartupProcessesRunning() {
     this.startupAbort?.signal.throwIfAborted();
-    assertStartupProcess(this.procs.api, 'API', this.apiPort, LOG_FILE);
-    assertStartupProcess(this.procs.web, 'Web', this.frontendPort, LOG_FILE);
+    for (const [name, port] of [['API', this.apiPort], ['Web', this.frontendPort]]) {
+      try {
+        assertStartupProcess(this.procs[name.toLowerCase()], name, port, LOG_FILE);
+      } catch (error) {
+        this.onStartupService?.(name, 'failed', '进程未保持运行');
+        throw error;
+      }
+    }
   }
 
   get webStartupId() {
@@ -678,6 +709,7 @@ class ServiceManager {
     const notice = 'Redis 不可用，已按你的选择使用临时内存存储（重启后数据不会保留）';
     this.onStatus(notice);
     this.onStartupStage?.(undefined, notice);
+    this.onStartupService?.('Redis', 'degraded');
   }
 
   _testRedisBinary(exe, cwd) {

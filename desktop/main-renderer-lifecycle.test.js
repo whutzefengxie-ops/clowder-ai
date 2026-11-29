@@ -128,6 +128,7 @@ function mainWindowFixture({
     services: { assertStartupProcessesRunning: assertServices, webStartupId: 'owned-fixture' },
     mainWindow: null,
     mainWindowPresentable: false,
+    startupAppearance: { colorMode: () => 'dark', requestSavedMode: () => events.push({ name: 'theme-requested' }) },
     splashWindow: withSplash
       ? { isDestroyed: () => false, close: () => events.push({ name: 'splash-closed' }) }
       : null,
@@ -183,7 +184,7 @@ test('keeps the startup surface until the owned main window is shown', async () 
   assert.deepEqual(fixture.events.map(({ name }) => name), ['loadURL']);
   fixture.signalFirstFrame();
   await started;
-  assert.deepEqual(fixture.events.map(({ name }) => name), ['loadURL', 'show', 'splash-closed']);
+  assert.deepEqual(fixture.events.map(({ name }) => name), ['loadURL', 'show', 'splash-closed', 'theme-requested']);
 });
 
 test('the actual main window invalidates update readiness when its renderer exits', async () => {
@@ -282,7 +283,7 @@ test('second launch and tray cannot show the pending renderer', async () => {
   tray.emit('double-click');
   assert.deepEqual(
     events.map(({ name }) => name),
-    ['loadURL', 'show', 'show', 'show'],
+    ['loadURL', 'show', 'theme-requested', 'show', 'show'],
   );
 });
 

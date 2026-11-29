@@ -93,6 +93,8 @@
       "api-startup-probe.mjs",
       "api-startup-read-ahead.mjs",
       "startup-failure-handler.js",
+      "startup-appearance.js",
+      "startup-splash-status.js",
       "startup-error-diagnostics.js",
       "startup-state.js",
       "startup-timing.js",
