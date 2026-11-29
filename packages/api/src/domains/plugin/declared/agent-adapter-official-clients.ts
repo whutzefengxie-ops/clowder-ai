@@ -8,9 +8,17 @@ export const officialDshClient = {
   command: 'dsh',
 } as const;
 export const dshDesktopAdapterRef = 'plugin:official.agent-dsh/dsh';
-// This one reviewed archive can use the local Owner installation path before its catalog release.
-const approvedDshDesktopArchiveDigest =
-  'sha512-RCizrilKZxGxU4nQX4SvhlJ4//7wphwHZ0QZznYRs7Zbhzhr6ua6Qf6UMnf7EING6d6/xn8SPiS6v/RHn94bGQ==';
+// Exact Owner-installed archives approved for local use before catalog release.
+const approvedLocalArchiveDigests = new Map([
+  [
+    officialDshClient.pluginId,
+    'sha512-RCizrilKZxGxU4nQX4SvhlJ4//7wphwHZ0QZznYRs7Zbhzhr6ua6Qf6UMnf7EING6d6/xn8SPiS6v/RHn94bGQ==',
+  ],
+  [
+    'official.agent-codex',
+    'sha512-PELJjju5nFEhNNWzHwWR7CFnSz8/CU0BJUkomNMf6n8uf7ENUnOXRwMR/JU4NUcuKQEXKRtR8XJBZhseiyhoSA==',
+  ],
+]);
 
 export const officialNativeClients = [
   {
@@ -64,14 +72,14 @@ export function matchesOfficialAgentSource(
   source: PluginPackageProvenance | undefined,
   packageDigest: string,
 ) {
-  return (
-    matchesOfficialAgentCatalog(client, source) ||
-    (ref.pluginId === officialDshClient.pluginId &&
-      ref.contributionId === officialDshClient.contributionId &&
-      client.catalogId === officialDshClient.catalogId &&
-      client.packageName === officialDshClient.packageName &&
-      source?.kind === 'local-archive' &&
-      source.packageName === officialDshClient.packageName &&
-      packageDigest === approvedDshDesktopArchiveDigest)
+  if (matchesOfficialAgentCatalog(client, source)) return true;
+  if (source?.kind !== 'local-archive' || approvedLocalArchiveDigests.get(ref.pluginId) !== packageDigest) return false;
+  return officialNativeClients.some(
+    (official) =>
+      official.pluginId === ref.pluginId &&
+      official.contributionId === ref.contributionId &&
+      official.catalogId === client.catalogId &&
+      official.packageName === client.packageName &&
+      source.packageName === official.packageName,
   );
 }

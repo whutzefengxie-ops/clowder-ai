@@ -83,6 +83,29 @@ test('only the reviewed DSH local archive can obtain the native inspection grant
   }
 });
 
+test('the reviewed Codex local archive can detect without gaining account or process authority', () => {
+  const request = {
+    pluginId: 'official.agent-codex',
+    contributionId: 'codex',
+    pluginInstanceId: 'pi_codex_local',
+    packageDigest: 'sha512-PELJjju5nFEhNNWzHwWR7CFnSz8/CU0BJUkomNMf6n8uf7ENUnOXRwMR/JU4NUcuKQEXKRtR8XJBZhseiyhoSA==',
+    packageProvenance: { kind: 'local-archive', packageName: '@clowder-ai/agent-codex' },
+    activationSignal: new AbortController().signal,
+    action: 'detect',
+  };
+  assert.deepEqual(Object.keys(grantAgentAdapterNativeRuntime(request) ?? {}), ['inspect']);
+  for (const mismatch of [
+    { packageDigest: 'sha512-other' },
+    { contributionId: 'other' },
+    { packageProvenance: { kind: 'local-directory', packageName: request.packageProvenance.packageName } },
+    { packageProvenance: { kind: 'local-archive', packageName: '@other/agent-codex' } },
+    { action: 'openSession' },
+    { action: 'startTurn' },
+  ]) {
+    assert.equal(grantAgentAdapterNativeRuntime({ ...request, ...mismatch }), undefined);
+  }
+});
+
 test('quota authorization requires the selected account generation and fixed terminal input', async (t) => {
   const request = {
     pluginId: 'official.agent-kimi',
