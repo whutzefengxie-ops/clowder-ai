@@ -5415,6 +5415,38 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
       }
 
       if (msg.type === 'done') {
+        // The provider accepted this turn and the terminal metadata carries the
+        // native id. Bind only the logical record determined when this turn
+        // started; never re-resolve a replacement record and never trust a
+        // rejected start or older history.
+        const turnRecord = activeSessionRecordForResume;
+        if (
+          msg.metadata?.provider === 'acp' &&
+          msg.metadata.sessionStarted === true &&
+          msg.metadata.sessionId &&
+          turnRecord &&
+          !turnRecord.cliSessionId &&
+          deps.sessionChainStore
+        ) {
+          try {
+            const bindIfUnbound = deps.sessionChainStore.bindCliSessionIdIfUnbound;
+            if (typeof bindIfUnbound === 'function') {
+              const bound = await bindIfUnbound.call(
+                deps.sessionChainStore,
+                turnRecord.id,
+                msg.metadata.sessionId,
+              );
+              if (bound) {
+                await deps.sessionChainStore.update(bound.id, {
+                  ...sessionWorkspaceBinding,
+                  updatedAt: Date.now(),
+                });
+              }
+            }
+          } catch (err) {
+            log.warn({ catId, threadId, invocationId, err }, 'Native session binding from terminal metadata failed');
+          }
+        }
         // === CAT_RESPONDED / CAT_ERROR 审计 (fire-and-forget) ===
         // P1 fix: when error was yielded during stream, emit CAT_ERROR instead of CAT_RESPONDED
         const durationMs = Date.now() - startTime;

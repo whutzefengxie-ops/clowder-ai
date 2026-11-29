@@ -144,6 +144,8 @@ export interface MessageMetadata {
   provider: string;
   model: string;
   sessionId?: string;
+  /** True only after the provider accepted this turn; a rejected start must not claim a native id. */
+  sessionStarted?: boolean;
   /**
    * F198 Bug #3: bg carrier surfaces the daemon's freshly-forked conversation
    * UUID after a `--bg --resume` turn (read from state.resumeSessionId). The

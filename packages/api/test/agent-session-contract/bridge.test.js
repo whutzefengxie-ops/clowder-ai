@@ -285,6 +285,15 @@ test('pending native binding projects session_init, preserves frozen prompt, and
   assert.equal(provider.calls.open.length, 1);
 });
 
+test('an open-bound native session carries its id on the terminal metadata', async () => {
+  const { bridge, provider } = fixture();
+  provider.binding = { state: 'bound', nativeSessionId: 'native-open' };
+  provider.events = [turn('done', { outcome: 'completed' })];
+  const messages = await collect(bridge.invoke('frozen', options()));
+  assert.deepEqual(messages.map((m) => m.type), ['done']);
+  assert.equal(messages[0].metadata.sessionId, 'native-open');
+});
+
 test('simultaneous first calls share open; active turn is busy without second start', async () => {
   const { bridge, provider } = fixture();
   provider.openGate = deferred();
