@@ -84,6 +84,7 @@ import {
 } from '../config/cat-config-loader.js';
 import { getCatModel } from '../config/cat-models.js';
 import { reconcileCatRegistry } from '../config/cat-registry-reconciliation.js';
+import { assertNativeCodexAccountReady } from '../config/codex-account-binding.js';
 import { configEventBus, createChangeSetId } from '../config/config-event-bus.js';
 import { getConfiguredMemberWindowSetting, resolveContextCapacity } from '../config/context-capacity.js';
 import { readLocalAccountSelection } from '../config/local-account-selection.js';
@@ -113,6 +114,7 @@ import {
   setRuntimeOverride,
 } from '../config/session-strategy-overrides.js';
 import type { InvocationCapacitySnapshot } from '../domains/cats/services/agents/invocation/invocation-capacity-snapshot.js';
+import { codexAdapterRef } from '../domains/plugin/declared/agent-adapter-official-clients.js';
 import { resolveActiveProjectRoot } from '../utils/active-project-root.js';
 import { saveSpan } from '../utils/member-save-diagnostics.js';
 import { findMonorepoRoot } from '../utils/monorepo-root.js';
@@ -712,8 +714,13 @@ async function validateAccountBindingOrThrow(
   accountRef?: string | null,
   defaultModel?: string | null,
   providerName?: string | null,
-  options?: { legacyCompat?: boolean; nativeTool?: boolean },
+  options?: { legacyCompat?: boolean; nativeTool?: boolean; agentProvider?: string | null },
 ): Promise<void> {
+  const codexAdapter = client === 'acp' && options?.agentProvider === codexAdapterRef;
+  if (codexAdapter) {
+    client = 'openai';
+    if (!accountRef?.trim()) throw new Error('请为 Codex 插件成员选择 Codex 账号。');
+  }
   if (options?.nativeTool) {
     if (!catClientSupportsNativeTool(client))
       throw new Error('此客户端暂不支持本机工具模式，请使用指定服务账号或受支持的 ACP 适配器');
@@ -732,6 +739,7 @@ async function validateAccountBindingOrThrow(
   if (!runtimeProfile) {
     throw new Error(`provider "${trimmedAccountRef}" not found`);
   }
+  if (codexAdapter && runtimeProfile.client !== 'openai') throw new Error('请为 Codex 插件成员选择 Codex 账号。');
   if (
     options?.nativeTool &&
     runtimeProfile.authType === 'oauth' &&
@@ -752,6 +760,7 @@ async function validateAccountBindingOrThrow(
   if (compatibilityError) {
     throw new Error(compatibilityError);
   }
+  if (codexAdapter) assertNativeCodexAccountReady(projectRoot, runtimeProfile);
   const modelFormatError = validateModelFormatForProvider(client, defaultModel, runtimeProfile.authType, providerName, {
     ...options,
     accountModels: runtimeProfile.models,
@@ -1214,7 +1223,7 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
           accountRef,
           body.defaultModel,
           providerNameForValidation,
-          { nativeTool: body.configurationSource === 'native_tool' },
+          { nativeTool: body.configurationSource === 'native_tool', agentProvider: body.agentProvider },
         );
         validateServiceTierMutationOrThrow(
           projectRoot,
@@ -1621,7 +1630,8 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
         body.defaultModel !== undefined ||
         targetAccountRef !== undefined ||
         body.accountBindingMode !== undefined ||
-        body.provider !== undefined;
+        body.provider !== undefined ||
+        (body.agentProvider === codexAdapterRef && body.agentProvider !== currentCat.agentProvider);
 
       if (providerConfigTouched && !restoringBuiltinCloudIdentity) {
         try {
@@ -1648,7 +1658,11 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
             effectiveAccountRef,
             effectiveDefaultModel,
             effectiveProviderName,
-            { legacyCompat, nativeTool },
+            {
+              legacyCompat,
+              nativeTool,
+              agentProvider: body.agentProvider === undefined ? currentCat.agentProvider : body.agentProvider,
+            },
           );
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);

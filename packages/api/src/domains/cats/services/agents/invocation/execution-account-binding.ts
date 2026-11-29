@@ -31,6 +31,7 @@ import {
 import { type CodexLaunchPolicy, captureCodexLaunchPolicy } from '../../../../../config/codex-cli.js';
 import { codexExecutionAccountSnapshot } from '../../../../../config/codex-execution-account.js';
 import { resolveActiveProjectRoot } from '../../../../../utils/active-project-root.js';
+import { codexAdapterRef } from '../../../../plugin/declared/agent-adapter-official-clients.js';
 import type { AgentService, AgentServiceOptions } from '../../types.js';
 import {
   captureMemberExecutionPreferences,
@@ -159,6 +160,8 @@ export function freezeExecutionAccountBinding(input: {
     : undefined;
   const provider = catConfig?.clientId;
   const client = provider ? resolveBuiltinClientForProvider(provider) : null;
+  const codexAdapter =
+    provider === 'acp' && catConfig?.carrier === 'acp' && catConfig.agentProvider === codexAdapterRef;
   const projectRoot = resolveActiveProjectRoot(process.cwd());
   const effectiveAccountRef = resolveBoundAccountRefForCat(projectRoot, input.catId, catConfig);
   let account: RuntimeProviderProfile | null = null;
@@ -215,8 +218,11 @@ export function freezeExecutionAccountBinding(input: {
     throw new Error('F320 AGY 文件登录目前用于 Native；ACP 请继续使用其独立官方登录');
   const accountEnv = captureExecutionEnvironment(catConfig, resolvedAccount, input.model);
   const codexAccountLaunch =
-    provider === 'openai' && resolvedAccount
-      ? resolveCodexAccountLaunch(resolvedAccount, { cwd: input.workspace.workingProjectRoot })
+    resolvedAccount && (provider === 'openai' || (codexAdapter && resolvedAccount.client === 'openai'))
+      ? resolveCodexAccountLaunch(resolvedAccount, {
+          cwd: input.workspace.workingProjectRoot ?? (codexAdapter ? input.workspace.workingDirectory : undefined),
+          ...(codexAdapter ? { authMode: resolvedAccount.authType } : {}),
+        })
       : undefined;
   let executionAccount =
     resolvedAccount && codexAccountLaunch
@@ -251,7 +257,7 @@ export function freezeExecutionAccountBinding(input: {
   return Object.freeze({
     catConfig,
     ...(input.providerOptions ? { providerOptions: deepFreeze(input.providerOptions) } : {}),
-    ...(provider === 'openai' ? { codexLaunchPolicy: captureCodexLaunchPolicy() } : {}),
+    ...(provider === 'openai' || codexAdapter ? { codexLaunchPolicy: captureCodexLaunchPolicy() } : {}),
     ...(catConfig
       ? { executionPreferences: captureMemberExecutionPreferences(input.catId, catConfig, input.model) }
       : {}),

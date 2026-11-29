@@ -1,8 +1,12 @@
-import { mkdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { access, mkdir, realpath, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { AgentAdapterNativeRuntime } from '@clowder-ai/agent-contract';
 import { resolveByAccountRef, validateRuntimeProviderBinding } from '../../../../config/account-resolver.js';
 import { finalizeCodexAccountEnvironment } from '../../../../config/codex-account-environment.js';
+import { inspectCodexLogin } from '../../../../config/codex-account-identity.js';
 import {
   codexApiSharesConversationState,
   codexCanonicalPath,
@@ -10,14 +14,15 @@ import {
   resolveCodexApiExecutionHome,
 } from '../../../../config/codex-account-launch.js';
 import { codexGatewayCredentialVersion } from '../../../../config/codex-execution-account.js';
+import { resolveCatCafeDataRoot } from '../../../../utils/cli-process-ownership.js';
 import { resolveCliCommand } from '../../../../utils/cli-resolve.js';
 import type { AgentAdapterRuntimeGrant } from '../agent-adapter-access.js';
 import { createAgentAdapterNativeProcess } from './agent-adapter-native-process.js';
 
 const nativeId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
-const activations = new WeakMap<AbortSignal, Map<string, { home: string; credentialVersion: string }>>();
+const activations = new WeakMap<AbortSignal, Map<string, { cwd: string; home: string; credentialVersion: string }>>();
 
-/** API-gateway exec uses a private state home. Shared accounts and interactive approval require other carriers. */
+/** Exec owns a fixed read-only tool surface. OAuth retains the selected native credential store. */
 export function grantAgentAdapterCodexExec(
   request: Parameters<AgentAdapterRuntimeGrant>[0],
 ): AgentAdapterNativeRuntime | undefined {
@@ -37,14 +42,9 @@ export function grantAgentAdapterCodexExec(
     !options ||
     !account ||
     !captured ||
-    account.authType !== 'api_key' ||
-    captured.authMode !== 'api_key' ||
-    captured.managed ||
-    !options.codexGatewayCredentialVersion ||
+    captured.authMode !== account.authType ||
     captured.accountRef !== account.accountRef ||
     captured.accountRevision !== account.accountRevision ||
-    options.codexLaunchPolicy?.sandboxMode !== 'read-only' ||
-    options.codexLaunchPolicy.approvalPolicy !== 'never' ||
     options.pluginNativeLaunch ||
     options.toolExecutionPolicy ||
     options.boundedWatcher ||
@@ -56,18 +56,46 @@ export function grantAgentAdapterCodexExec(
   )
     return;
 
+  const oauth = captured.authMode === 'oauth';
+  if (
+    oauth
+      ? !options.executionAccountProjectRoot || !isAbsolute(options.executionAccountProjectRoot)
+      : captured.managed ||
+        !options.codexGatewayCredentialVersion ||
+        options.codexLaunchPolicy?.sandboxMode !== 'read-only' ||
+        options.codexLaunchPolicy.approvalPolicy !== 'never'
+  )
+    return;
+
   const model = options.executionPreferences?.model ?? scope.model;
   const cwd = codexCanonicalPath(scope.cwd, scope.cwd);
   const readAccount = () => {
-    const profile = resolveByAccountRef(captured.accountOwnerRoot, account.accountRef);
+    const profile = resolveByAccountRef(
+      options.executionAccountProjectRoot ?? captured.accountOwnerRoot,
+      account.accountRef,
+    );
     if (
       profile?.client !== 'openai' ||
-      profile.authType !== 'api_key' ||
-      profile.syntheticNative ||
-      !profile.apiKey ||
-      !profile.baseUrl ||
+      profile.authType !== account.authType ||
       validateRuntimeProviderBinding('openai', profile, model)
     )
+      throw new Error('Codex execution account is unavailable');
+    const launch = resolveCodexAccountLaunch(profile, { cwd, ...(oauth ? { authMode: 'oauth' as const } : {}) });
+    if (launch.accountRevision !== captured.accountRevision || launch.accountOwnerRoot !== captured.accountOwnerRoot)
+      throw new Error('Codex execution account changed');
+    if (oauth) {
+      if (profile.baseUrl || profile.apiKey) throw new Error('Codex OAuth requires the native OpenAI login');
+      const login = inspectCodexLogin(launch.credentialHome, cwd);
+      if (login.status !== 'ready') throw new Error('codex_oauth_login_unavailable');
+      return {
+        launch,
+        credentialVersion: createHash('sha256')
+          .update(JSON.stringify([login.identity.userId, login.identity.workspaceId]))
+          .digest('hex'),
+        workspaceId: login.identity.workspaceId,
+      };
+    }
+    if (profile.syntheticNative || !profile.apiKey || !profile.baseUrl)
       throw new Error('Codex gateway account is unavailable');
     const url = new URL(profile.baseUrl);
     if (
@@ -80,14 +108,8 @@ export function grantAgentAdapterCodexExec(
       codexApiSharesConversationState(profile.authType, profile.baseUrl)
     )
       throw new Error('Codex gateway account is unavailable');
-    const launch = resolveCodexAccountLaunch(profile, { cwd });
     const credentialVersion = codexGatewayCredentialVersion(profile.baseUrl, profile.apiKey);
-    if (
-      launch.accountRevision !== captured.accountRevision ||
-      launch.accountOwnerRoot !== captured.accountOwnerRoot ||
-      credentialVersion !== options.codexGatewayCredentialVersion
-    )
-      throw new Error('Codex execution account changed');
+    if (credentialVersion !== options.codexGatewayCredentialVersion) throw new Error('Codex execution account changed');
     return {
       launch,
       baseUrl: profile.baseUrl,
@@ -96,6 +118,16 @@ export function grantAgentAdapterCodexExec(
       loopback: url.protocol === 'http:',
     };
   };
+  // Native OAuth shares the account's history. Only resume IDs observed for this saved member,
+  // conversation, account and physical workspace, including across a plugin activation.
+  const bindingsRoot = join(resolveCatCafeDataRoot(process.env.CAT_CAFE_DATA_DIR, homedir()), 'codex-adapter-bindings');
+  const bindingPath = (credentialVersion: string, id: string) =>
+    join(
+      bindingsRoot,
+      createHash('sha256')
+        .update(JSON.stringify([key, scope.instructions, cwd, captured.accountRevision, credentialVersion, id]))
+        .digest('hex'),
+    );
 
   if (request.action === 'openSession') {
     return {
@@ -110,13 +142,29 @@ export function grantAgentAdapterCodexExec(
         )
           throw new Error('Codex session request is outside the Host grant');
         const { launch, baseUrl, credentialVersion } = readAccount();
-        const home = resolveCodexApiExecutionHome(launch, baseUrl, cwd, {});
-        await mkdir(join(home, 'tmp'), { recursive: true, mode: 0o700 });
+        const home = baseUrl ? resolveCodexApiExecutionHome(launch, baseUrl, cwd, {}) : launch.credentialHome;
+        if (oauth) {
+          if ((await realpath(scope.cwd)) !== cwd) throw new Error('Codex workspace changed');
+          const resume = input.resumeNativeSessionId;
+          if (
+            resume &&
+            !(await access(bindingPath(credentialVersion, resume)).then(
+              () => true,
+              (error: NodeJS.ErrnoException) => {
+                if (error.code === 'ENOENT') return false;
+                throw error;
+              },
+            ))
+          )
+            return {};
+        } else {
+          await mkdir(join(home, 'tmp'), { recursive: true, mode: 0o700 });
+        }
         signal.throwIfAborted();
         request.activationSignal.throwIfAborted();
         sessions ??= activations.get(request.activationSignal);
         if (!sessions) activations.set(request.activationSignal, (sessions = new Map()));
-        sessions.set(key, { home, credentialVersion });
+        sessions.set(key, { cwd, home, credentialVersion });
         return input.resumeNativeSessionId ? { nativeSessionId: input.resumeNativeSessionId } : {};
       },
     };
@@ -147,10 +195,11 @@ export function grantAgentAdapterCodexExec(
     )
       throw new Error('Codex process request is outside the Host grant');
     launched = true;
-    const { launch, baseUrl, apiKey, credentialVersion, loopback } = readAccount();
-    const home = resolveCodexApiExecutionHome(launch, baseUrl, cwd, {});
-    if (home !== session.home || credentialVersion !== session.credentialVersion)
+    const { launch, baseUrl, apiKey, credentialVersion, loopback, workspaceId } = readAccount();
+    const home = baseUrl ? resolveCodexApiExecutionHome(launch, baseUrl, cwd, {}) : launch.credentialHome;
+    if (home !== session.home || cwd !== session.cwd || credentialVersion !== session.credentialVersion)
       throw new Error('Codex session account or workspace changed');
+    if (oauth && scope.nativeSessionId) await access(bindingPath(credentialVersion, scope.nativeSessionId));
     const command = resolveCliCommand('codex');
     if (!command) throw new Error('Codex executable is unavailable');
     const hostArgs = [
@@ -170,25 +219,60 @@ export function grantAgentAdapterCodexExec(
       'approval_policy="never"',
       '-c',
       'features.shell_tool=false',
+      ...(oauth
+        ? [
+            '--disable',
+            'unified_exec',
+            '--disable',
+            'apps',
+            '--disable',
+            'browser_use',
+            '--disable',
+            'multi_agent',
+            '--disable',
+            'multi_agent_v2',
+            '--disable',
+            'skill_mcp_dependency_install',
+          ]
+        : []),
       '-c',
       'web_search="disabled"',
       '-c',
-      'mcp_servers={}',
+      oauth
+        ? `mcp_servers={clowder_workspace={command=${JSON.stringify(process.execPath)},args=${JSON.stringify([
+            fileURLToPath(new URL('./codex-workspace-read-server.js', import.meta.url)),
+            cwd,
+          ])},enabled_tools=["read_workspace_file"]}}`
+        : 'mcp_servers={}',
       '-c',
       'apps._default.enabled=false',
       ...(loopback ? ['-c', 'features.respect_system_proxy=false'] : []),
-      '-c',
-      'model_provider="custom"',
-      '-c',
-      'model_providers.custom.name="Custom API Key"',
-      '-c',
-      `model_providers.custom.base_url=${JSON.stringify(baseUrl)}`,
-      '-c',
-      'model_providers.custom.wire_api="responses"',
-      '-c',
-      'model_providers.custom.env_key="OPENAI_API_KEY"',
-      '-c',
-      'model_providers.custom.requires_openai_auth=false',
+      ...(oauth
+        ? [
+            '--ignore-rules',
+            '-c',
+            'model_provider="openai"',
+            '-c',
+            'forced_login_method="chatgpt"',
+            '-c',
+            'cli_auth_credentials_store="file"',
+            '-c',
+            `forced_chatgpt_workspace_id=${JSON.stringify(workspaceId)}`,
+          ]
+        : [
+            '-c',
+            'model_provider="custom"',
+            '-c',
+            'model_providers.custom.name="Custom API Key"',
+            '-c',
+            `model_providers.custom.base_url=${JSON.stringify(baseUrl)}`,
+            '-c',
+            'model_providers.custom.wire_api="responses"',
+            '-c',
+            'model_providers.custom.env_key="OPENAI_API_KEY"',
+            '-c',
+            'model_providers.custom.requires_openai_auth=false',
+          ]),
       ...(model ? ['--model', model] : []),
       '--',
       '-',
@@ -199,17 +283,18 @@ export function grantAgentAdapterCodexExec(
         SystemRoot: process.env.SystemRoot ?? null,
         ComSpec: process.env.ComSpec ?? null,
         PATHEXT: process.env.PATHEXT ?? null,
-        HOME: dirname(home),
-        USERPROFILE: dirname(home),
-        TEMP: join(home, 'tmp'),
-        TMP: join(home, 'tmp'),
-        TMPDIR: join(home, 'tmp'),
+        HOME: oauth ? homedir() : dirname(home),
+        USERPROFILE: oauth ? homedir() : dirname(home),
+        TEMP: oauth ? (process.env.TEMP ?? null) : join(home, 'tmp'),
+        TMP: oauth ? (process.env.TMP ?? null) : join(home, 'tmp'),
+        TMPDIR: oauth ? (process.env.TMPDIR ?? null) : join(home, 'tmp'),
+        ...(oauth ? { ProgramData: process.env.ProgramData ?? null } : {}),
         ...(loopback ? { NO_PROXY: '127.0.0.1,localhost,::1' } : {}),
       },
-      selectedApiEnv: { OPENAI_API_KEY: apiKey },
+      ...(apiKey ? { selectedApiEnv: { OPENAI_API_KEY: apiKey } } : {}),
       cwd,
       args: hostArgs,
-      executionHome: home,
+      ...(!oauth ? { executionHome: home } : {}),
     });
     await options.beforeProviderLaunch?.({
       v: 1,
@@ -232,17 +317,35 @@ export function grantAgentAdapterCodexExec(
       args: hostArgs,
       stdinInput: stdin,
       invocationId: options.invocationId,
-      assertLaunchCurrent() {
+      async assertLaunchCurrent() {
         request.activationSignal.throwIfAborted();
         const current = readAccount();
-        if (current.baseUrl !== baseUrl || current.apiKey !== apiKey)
-          throw new Error('Codex gateway credential changed');
+        if (current.credentialVersion !== credentialVersion || codexCanonicalPath(scope.cwd, scope.cwd) !== cwd)
+          throw new Error('Codex execution account or workspace changed');
       },
     };
   });
   return {
-    run(input, signal) {
-      return run(input, AbortSignal.any([signal, request.activationSignal]));
+    async run(input, signal) {
+      const lifetime = AbortSignal.any([signal, request.activationSignal]);
+      const stream = await run(input, lifetime);
+      if (!oauth || scope.nativeSessionId) return stream;
+      return (async function* () {
+        for await (const frame of stream) {
+          if (frame.kind === 'record' && !lifetime.aborted) {
+            const event = frame.value as { type?: string; thread_id?: string } | null;
+            if (
+              event?.type === 'thread.started' &&
+              typeof event.thread_id === 'string' &&
+              nativeId.test(event.thread_id)
+            ) {
+              await mkdir(bindingsRoot, { recursive: true, mode: 0o700 });
+              await writeFile(bindingPath(session.credentialVersion, event.thread_id), '', { mode: 0o600 });
+            }
+          }
+          yield frame;
+        }
+      })();
     },
   };
 }
