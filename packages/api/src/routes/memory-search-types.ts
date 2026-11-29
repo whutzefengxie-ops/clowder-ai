@@ -48,4 +48,7 @@ export function checkMemorySearchExecution(execution: SearchExecution) {
     throw new DOMException('Search deadline exceeded', 'TimeoutError');
 }
 
-export const isMemoryIndexPath = (path: string) => /(?:^|\/)(?:private\/taste|taste\/vignettes)(?:\/|$)/.test(path);
+export const isMemoryIndexPath = (path: string) =>
+  /(?:^|\/)(?:private\/taste|taste\/vignettes)(?:\/|$)/.test(
+    process.platform === 'win32' ? path.replaceAll('\\', '/').toLowerCase() : path,
+  );
