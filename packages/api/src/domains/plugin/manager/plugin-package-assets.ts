@@ -3,7 +3,7 @@ import { type PackageLoadStage, type RequestStageTracker, trackStage } from '../
 import { fetchOfficialPackageArchive } from '../bundled-package-source.js';
 import { FilesystemVerifiedPluginPackageLocator } from '../external-runtime/filesystem-package-locator.js';
 import type { PluginManifestValidator } from '../external-runtime/package-staging.js';
-import type { PackageLocatePhase } from '../external-runtime/package-staging-diagnostics.js';
+import type { PackageLocatePhase, PackageTreeSize } from '../external-runtime/package-staging-diagnostics.js';
 import type { VerifiedPluginPackage, VerifiedPluginPackageLocator } from '../external-runtime/types.js';
 import type { PluginInventoryStore } from '../host-inventory/ports.js';
 import type { PluginPackageRecord } from '../host-inventory/types.js';
@@ -52,6 +52,7 @@ type PluginConsoleFiles = { pdl?: PluginPdlFragment } & Pick<PluginPdlFragment, 
 interface ConsoleLoadProgress {
   readonly id: number;
   active: { name: PackageLoadStage; startedAt: number } | undefined;
+  tree?: Readonly<PackageTreeSize>;
   locate:
     | {
         name: PackageLocatePhase;
@@ -61,6 +62,8 @@ interface ConsoleLoadProgress {
     | undefined;
 }
 
+// Leave a slot for healthy reads while two cold archives are still staging.
+const CONSOLE_LOAD_CONCURRENCY = 3;
 let consoleLoadSequence = 0;
 
 export class PluginManagerPackageAssetService
@@ -73,6 +76,9 @@ export class PluginManagerPackageAssetService
     string,
     { result: Promise<PluginConsoleFiles>; progress: ConsoleLoadProgress }
   >();
+
+  private activeConsoleLoads = 0;
+  private readonly consoleLoadWaiters: (() => void)[] = [];
 
   constructor(private readonly options: PluginManagerPackageAssetServiceOptions) {
     this.fetchArchive = options.fetchArchive ?? fetchOfficialPackageArchive;
@@ -169,6 +175,18 @@ export class PluginManagerPackageAssetService
     }
   }
 
+  private async withConsoleLoadSlot<T>(read: () => Promise<T>): Promise<T> {
+    if (this.activeConsoleLoads < CONSOLE_LOAD_CONCURRENCY) this.activeConsoleLoads++;
+    else await new Promise<void>((resolve) => this.consoleLoadWaiters.push(resolve));
+    try {
+      return await read();
+    } finally {
+      const next = this.consoleLoadWaiters.shift();
+      if (next) next();
+      else this.activeConsoleLoads--;
+    }
+  }
+
   /** The installed package's console files (app.js, i18n), read beside its manifest's pdl section. */
   async readConsole(pluginId: string, stage?: RequestStageTracker): Promise<PluginConsoleFiles> {
     const snapshot = await trackStage(stage, 'console_inventory', () => this.options.inventory.snapshot({ pluginId }));
@@ -185,7 +203,7 @@ export class PluginManagerPackageAssetService
     if (!load) {
       const progress: ConsoleLoadProgress = {
         id: ++consoleLoadSequence,
-        active: { name: 'locate', startedAt: performance.now() },
+        active: { name: 'queued', startedAt: performance.now() },
         locate: undefined,
       };
       const advance = (name: PackageLoadStage) => {
@@ -199,15 +217,18 @@ export class PluginManagerPackageAssetService
         if (previous) completed.push({ name: previous.name, ms: Math.round(now - previous.startedAt) });
         progress.locate = { name, startedAt: now, completed };
       };
-      const result = (async () => {
-        const located = await this.options.packages.resolveInstalledPackage(packageDigest, advanceLocate);
+      const result = this.withConsoleLoadSlot(async () => {
+        advance('locate');
+        const located = await this.options.packages.resolveInstalledPackage(packageDigest, advanceLocate, (tree) => {
+          progress.tree = tree;
+        });
         try {
           return await readVerifiedConsole(located, inventoryIdentity(installed), advance);
         } finally {
           advance('release');
           await located.release();
         }
-      })().then(
+      }).then(
         (files) => {
           progress.active = undefined;
           return files;
@@ -233,6 +254,9 @@ export class PluginManagerPackageAssetService
         if (!active) return undefined;
         return {
           id: progress.id,
+          pluginId,
+          packageDigest,
+          ...(progress.tree === undefined ? {} : { tree: { ...progress.tree } }),
           state,
           current: { name: active.name, elapsedMs: Math.max(0, Math.round(now - active.startedAt)) },
           ...(locate === undefined

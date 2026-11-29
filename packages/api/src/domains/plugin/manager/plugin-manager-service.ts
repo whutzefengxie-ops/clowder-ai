@@ -307,18 +307,28 @@ export class PluginManagerService {
   }
 
   /**
-   * Installed plugins' indexes; each names the revision of its subtree, which is read on first projection.
+   * Legacy aggregate API for callers that need all indexes in one response.
+   * The bundled console uses pdlIndex so an individual load cannot block other entries.
    * `stage` is the optional #2102 cold-read timeline: only fixed stage names/numbers, never payload.
    */
   async pdl(stage?: RequestStageTracker): Promise<PluginPdlResponse> {
     const fragments: PluginPdlResponse['fragments'] = {};
     for (const [pluginId, fragment] of await this.installedFragments(undefined, stage)) {
-      await trackStage(stage, 'pdl_assemble', () => {
-        const { index, subtree } = pluginPdlSplit(fragment);
-        fragments[pluginId] = { ...index, subtree: createHash('sha256').update(JSON.stringify(subtree)).digest('hex') };
-      });
+      fragments[pluginId] = await trackStage(stage, 'pdl_assemble', () => this.pdlIndexFragment(fragment));
     }
     return { fragments };
+  }
+
+  async pdlIndex(pluginId: string, stage?: RequestStageTracker): Promise<{ fragment: PluginPdlFragment | null }> {
+    const fragment = (await this.installedFragments(pluginId, stage)).get(pluginId);
+    return {
+      fragment: fragment ? await trackStage(stage, 'pdl_assemble', () => this.pdlIndexFragment(fragment)) : null,
+    };
+  }
+
+  private pdlIndexFragment(fragment: PluginPdlFragment): PluginPdlFragment {
+    const { index, subtree } = pluginPdlSplit(fragment);
+    return { ...index, subtree: createHash('sha256').update(JSON.stringify(subtree)).digest('hex') };
   }
 
   async pdlSubtree(pluginId: string): Promise<PluginPdlSubtree> {

@@ -653,7 +653,8 @@ window.clowderChat = {
         }
         if (name === 'tree:open') {
           if (data.l === 'wcFiles') {
-            const threadId = port.threadId, worktreeId = S.ws.wt;
+            const threadId = port.threadId,
+              worktreeId = S.ws.wt;
             const scope = JSON.stringify([threadId, worktreeId, data.p]);
             if (workspaceTreeReads.has(scope)) return;
             workspaceTreeReads.add(scope);
@@ -1612,7 +1613,7 @@ window.clowderChat = {
       }
     });
     bindAppearance();
-    const pluginsReady = bindPluginSpaces();
+    const openWhenPluginReady = bindPluginSpaces();
     bindPluginRequests();
     bindOwnerProjections();
     bindProject();
@@ -1649,8 +1650,8 @@ window.clowderChat = {
           go(threadPage);
           const fallbackUrl = location.href;
           // A plugin deep link may become available after boot. Keep a conversation the user chose meanwhile.
-          void pluginsReady().then(function () {
-            if (location.href === fallbackUrl) go(address, options);
+          openWhenPluginReady(function () {
+            return location.href !== fallbackUrl || go(address, options) !== false;
           });
         }
       } else go(threadPage);

@@ -13,6 +13,7 @@ import { PLUGIN_ARCHIVE_BUDGET, preflightPluginArchive } from './archive-preflig
 import {
   type PackageLocatePhase,
   type PackageStagingPhase,
+  type PackageTreeSize,
   recordPackageStagingPhase,
 } from './package-staging-diagnostics.js';
 import { sealStaticPackage } from './static-package-seal.js';
@@ -49,6 +50,7 @@ interface StageVerifiedPackageArchiveInput {
   readonly signal?: AbortSignal;
   readonly validateManifest?: PluginManifestValidator;
   readonly onLocatePhase?: (phase: PackageLocatePhase) => void;
+  readonly onTreeProgress?: (size: Readonly<PackageTreeSize>) => void;
 }
 
 function runtimeError(message: string, cause?: unknown): ExternalPluginRuntimeError {
@@ -142,7 +144,7 @@ async function inspectPackageTreePath(
   };
 }
 
-async function snapshotPackageTree(rootDir: string): Promise<PackageTreeSnapshot> {
+async function snapshotPackageTree(rootDir: string, size?: PackageTreeSize): Promise<PackageTreeSnapshot> {
   const rootStat = await lstat(rootDir);
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
     throw runtimeError('staged package root must be a real directory');
@@ -154,6 +156,7 @@ async function snapshotPackageTree(rootDir: string): Promise<PackageTreeSnapshot
     const directory = pending.pop();
     if (!directory) break;
     const entries = (await readdir(directory)).sort((left, right) => left.localeCompare(right));
+    if (size) size.directoriesVisited++;
     for (const entry of entries) {
       const path = resolve(directory, entry);
       const inspected = await inspectPackageTreePath(rootDir, path);
@@ -161,7 +164,13 @@ async function snapshotPackageTree(rootDir: string): Promise<PackageTreeSnapshot
         directories.push(inspected.directory);
         pending.push(path);
       }
-      if (inspected.file) files.push(inspected.file);
+      if (inspected.file) {
+        files.push(inspected.file);
+        if (size) {
+          size.filesHashed++;
+          size.bytesHashed += inspected.file.size;
+        }
+      }
     }
   }
   directories.sort((left, right) => left.localeCompare(right));
@@ -274,7 +283,9 @@ export async function stageVerifiedPackageContent(
       signal: input.signal,
     });
     enter('tree');
-    const admittedSnapshot = await snapshotPackageTree(partialRoot);
+    const size = input.onTreeProgress ? { directoriesVisited: 0, filesHashed: 0, bytesHashed: 0 } : undefined;
+    if (size) input.onTreeProgress?.(size);
+    const admittedSnapshot = await snapshotPackageTree(partialRoot, size);
     await rename(partialRoot, readyRoot);
 
     const verifyIntegrity = async () => {

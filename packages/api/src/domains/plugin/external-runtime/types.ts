@@ -5,7 +5,7 @@ import type { HostBrokerControlPlane } from '../host-broker/control-plane.js';
 import type { PluginInventoryStore } from '../host-inventory/ports.js';
 import type { PluginRuntimeErrorCode } from '../host-inventory/types.js';
 import type { PluginRuntimeConfigurationPort } from '../manifest-configuration-projection.js';
-import type { PackageLocatePhase } from './package-staging-diagnostics.js';
+import type { PackageLocatePhase, PackageTreeSize } from './package-staging-diagnostics.js';
 
 export type ExternalPluginRuntimeErrorCode =
   | 'INSTANCE_NOT_RUNNABLE'
@@ -51,6 +51,7 @@ export interface VerifiedPluginPackageLocator {
   resolveInstalledPackage(
     packageDigest: string,
     onLocatePhase?: (phase: PackageLocatePhase) => void,
+    onTreeProgress?: (size: Readonly<PackageTreeSize>) => void,
   ): Promise<VerifiedPluginPackage>;
   /** Read inert static bytes from the admitted archive without granting executable tree authority. */
   readInstalledStaticFile?(

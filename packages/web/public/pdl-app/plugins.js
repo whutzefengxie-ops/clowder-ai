@@ -1,11 +1,13 @@
 /* Project-owned package declarations. Rendering stays in the existing PDL tables and page.plug. */
 'use strict';
 function bindPluginSpaces() {
-  let fragments = {},
-    loaded = false,
+  const fragments = {};
+  const indexes = new Map();
+  const inflightIndexes = new Set();
+  let loaded = false,
     load = 'loading',
     started = false,
-    initialRead,
+    deferredOpen,
     pendingRead,
     startupRecoveryTimer;
   // plugin id → the fragment it is registered with: install, update and uninstall re-register only what changed
@@ -179,6 +181,42 @@ function bindPluginSpaces() {
     S.plugins = next;
     return true;
   }
+  function readIndexes() {
+    // Two slow packages can occupy slots while the third keeps serving the rest of the list.
+    for (const [id, entry] of indexes) {
+      if (inflightIndexes.size >= 3) break;
+      if (entry.state !== 'queued' || inflightIndexes.has(id)) continue;
+      inflightIndexes.add(id);
+      entry.state = 'loading';
+      void api
+        .get('/api/plugin-manager/pdl/' + encodeURIComponent(id) + '/index')
+        .then(
+          function (result) {
+            if (indexes.get(id) !== entry) return;
+            if (result.fragment) fragments[id] = result.fragment;
+            entry.state = 'ready';
+          },
+          function () {
+            if (indexes.get(id) === entry) entry.state = 'error';
+          },
+        )
+        .finally(function () {
+          inflightIndexes.delete(id);
+          if (started && indexes.get(id) === entry) {
+            if (register() && deferredOpen?.()) deferredOpen = undefined;
+            void chatDataRender();
+          }
+          readIndexes();
+        });
+    }
+  }
+  A.pluginPdlRetry = function (args) {
+    const entry = indexes.get(args.id);
+    if (!entry || entry.state !== 'error') return;
+    entry.state = 'queued';
+    readIndexes();
+    void chatDataRender();
+  };
   function read(startupAttempt) {
     if (pendingRead) return pendingRead;
     clearTimeout(startupRecoveryTimer);
@@ -207,30 +245,43 @@ function bindPluginSpaces() {
     let changed;
     try {
       await chatPort.action('settingsPluginsRead', {});
-      changed = receivePlugins(placementData().plugins.plugins) || load !== '';
-      fragments = placementData().pluginFragments;
-      loaded = true;
-      load = '';
-      if (started) changed = register() || changed;
     } catch (error) {
+      if (loaded) return; // A temporary inventory failure leaves the available entries usable.
       const transient = error?.name === 'PdlReadError' && ['TimeoutError', 'TypeError'].includes(error.cause?.name);
       if (startupAttempt === 'first' && transient) return readPlugins('retry');
-      changed = receivePlugins([]) || load !== 'error';
-      fragments = {};
-      loaded = false;
+      changed = load !== 'error';
       load = 'error';
-      // Package verification can outlive the first delayed read. Allow two quiet windows, then leave manual retry.
+      // Keep the bounded startup recovery for the inventory transport.
       if (transient && (startupAttempt === 'retry' || startupAttempt === 'recovery')) {
         startupRecoveryTimer = setTimeout(function () {
           retryPlugins(startupAttempt === 'retry' ? 'recovery' : undefined);
         }, 30_000);
       }
+      if (started && changed) render();
+      return;
     }
-    if (started && changed) render();
+    const rows = pluginRows();
+    changed = receivePlugins(rows) || load !== '';
+    const installed = new Map(
+      rows.filter((plugin) => plugin.artifact === 'installed').map((plugin) => [plugin.pluginId, plugin]),
+    );
+    for (const [id, entry] of indexes) {
+      const plugin = installed.get(id);
+      if (plugin && plugin.packageDigest === entry.digest) continue;
+      indexes.delete(id);
+      delete fragments[id];
+    }
+    for (const [id, plugin] of installed) {
+      if (!indexes.has(id)) indexes.set(id, { digest: plugin.packageDigest, state: 'queued' });
+    }
+    loaded = true;
+    load = '';
+    readIndexes();
+    if (started && (register() || changed)) render();
   }
   onStart('data', function () {
     // Optional plugin contributions must not delay the ordinary conversation shell.
-    initialRead = settleHold(read('first'));
+    settleHold(read('first'));
   });
   // A plugin's contributions that did not take effect in this theme (host key, missed insert)
   function skipLines(id) {
@@ -263,6 +314,13 @@ function bindPluginSpaces() {
       frames(id);
       changed = true;
     });
+    if (changed) {
+      const order = new Map(pluginRows().map((plugin, i) => [plugin.pluginId, i]));
+      const rank = (id) => order.get(id) ?? -1;
+      PDL_PLUGINS.sort((a, b) => rank(a) - rank(b));
+      Object.values(PDL_REPLACES).forEach((items) => items.sort((a, b) => rank(a.pk) - rank(b.pk)));
+      Object.values(PDL_SLOT_ITEMS).forEach((items) => items.sort((a, b) => rank(a.plugin) - rank(b.plugin)));
+    }
     return changed;
   }
   onStart('pdl', function () {
@@ -281,7 +339,7 @@ function bindPluginSpaces() {
   function frames(id) {
     Object.keys(fragments[id].views || {}).forEach(function (key) {
       const frame = PDL_VIEWS[key];
-      if (frame.type !== 'frame') return;
+      if (frame?.type !== 'frame') return;
       // Whether it opens as a tab is decided by the entry that opens it (pdlOpenOf); this only gives the content
       PANELS[key] = function () {
         return pdlView('page.plug');
@@ -402,6 +460,7 @@ function bindPluginSpaces() {
                 : detailFailed[chosen.pluginId]
                   ? 'error'
                   : 'loading',
+            pdlLoad: indexes.get(chosen.pluginId)?.state ?? '',
             name: chosen.displayName,
             icon: chosen.icon,
             publisher: chosen.publisher,
@@ -1016,8 +1075,8 @@ function bindPluginSpaces() {
       );
     },
   };
-  return function () {
-    return initialRead;
+  return function (open) {
+    if (!open()) deferredOpen = open;
   };
 }
 /*

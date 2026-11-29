@@ -9,6 +9,7 @@ import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { type PluginPdlFragment } from '@cat-cafe/shared';
+import type { FastifyRequest } from 'fastify';
 import { FilesystemVerifiedPluginPackageLocator } from '../src/domains/plugin/external-runtime/filesystem-package-locator.js';
 import { packageStagingPhase } from '../src/domains/plugin/external-runtime/package-staging-diagnostics.js';
 import { HostInventoryControlPlane, MemoryPluginInventoryStore } from '../src/domains/plugin/host-inventory/index.js';
@@ -16,7 +17,7 @@ import { StaticOfficialPluginCatalog } from '../src/domains/plugin/manager/offic
 import { PluginManagerService } from '../src/domains/plugin/manager/plugin-manager-service.js';
 import { PluginManagerPackageAssetService } from '../src/domains/plugin/manager/plugin-package-assets.js';
 import { registerPluginManagerRoutes } from '../src/routes/plugin-manager-routes.js';
-import type { RequestStageSnapshot } from '../src/utils/request-stage-progress.js';
+import { type RequestStageSnapshot, requestStageProgress } from '../src/utils/request-stage-progress.js';
 import { connectionDiagnosticsFixture as fixture } from './helpers/connection-diagnostics-fixture.js';
 
 const manifest = {
@@ -312,7 +313,9 @@ test(
       );
       for (const load of loads) {
         assert.ok(load?.current && load.current.elapsedMs >= 0);
-        assert.deepEqual(Object.keys(load).sort(), ['current', 'id', 'state']);
+        assert.deepEqual(Object.keys(load).sort(), ['current', 'id', 'packageDigest', 'pluginId', 'state']);
+        assert.equal(load.pluginId, manifest.pluginId);
+        assert.match(load.packageDigest, /^sha512-/);
         assert.deepEqual(Object.keys(load.current).sort(), ['elapsedMs', 'name']);
       }
       releaseGate.resolve();
@@ -442,13 +445,28 @@ test(
     await fs.mkdir(artifact, { recursive: true });
     await fs.writeFile(archive, bytes);
     const copy = Promise.withResolvers<void>();
+    const walkConsole = Promise.withResolvers<void>();
+    const reachedTree = Promise.withResolvers<void>();
     const manifestRead = Promise.withResolvers<void>();
     const reachedManifest = Promise.withResolvers<void>();
     const open = fs.open;
+    const readdir = fs.readdir;
     const readFile = fs.readFile;
     const openMock = context.mock.method(fs, 'open', async (...args: Parameters<typeof open>) => {
       if (args[0] === archive) await copy.promise;
       return open(...args);
+    });
+    const treeMock = context.mock.method(fs, 'readdir', async (...args: Parameters<typeof readdir>) => {
+      const directory = args[0];
+      if (
+        typeof directory === 'string' &&
+        basename(directory) === 'console' &&
+        basename(dirname(directory)) === 'partial'
+      ) {
+        reachedTree.resolve();
+        await walkConsole.promise;
+      }
+      return readdir(...args);
     });
     const readMock = context.mock.method(fs, 'readFile', async (...args: Parameters<typeof readFile>) => {
       const file = args[0];
@@ -467,13 +485,17 @@ test(
     const firstId = randomUUID();
     const retryId = randomUUID();
     const firstPending = Promise.withResolvers<PackageLoad>();
+    let firstRequest: FastifyRequest | undefined;
     const retryPending = Promise.withResolvers<PackageLoad>();
     const { app, records } = await fixture((record) => {
       if (record.event !== 'connection_diagnostic' || record.state !== 'pending') return;
       const load = (record.stages as RequestStageSnapshot | undefined)?.current?.packageLoad;
       if (load?.current.name !== 'locate' || load.current.elapsedMs < 5) return;
-      if (record.clientRequestId === firstId) firstPending.resolve(load);
+      if (record.clientRequestId === firstId && load.locate?.current.name === 'copy') firstPending.resolve(load);
       if (record.clientRequestId === retryId) retryPending.resolve(load);
+    });
+    app.addHook('onRequest', async (request) => {
+      if (request.headers['x-clowder-client-request'] === firstId) firstRequest = request;
     });
     const assets = new PluginManagerPackageAssetService({
       inventory,
@@ -506,12 +528,30 @@ test(
       assert.ok(copying.locate.current.elapsedMs > 0);
       assert.equal(copying.state, 'new');
       copy.resolve();
+      await observedWithin(reachedTree.promise, 'console directory walk', records);
+      assert.ok(firstRequest);
+      const hashing = requestStageProgress(firstRequest)?.current?.packageLoad;
+      assert.equal(hashing?.locate?.current.name, 'tree');
+      assert.equal(hashing.id, copying.id);
+      assert.deepEqual(hashing.tree, {
+        directoriesVisited: 1,
+        filesHashed: 1,
+        bytesHashed: Buffer.byteLength(JSON.stringify(manifest)),
+      });
+      walkConsole.resolve();
 
       await observedWithin(reachedManifest.promise, 'real archive manifest read', records);
       const retry = read(retryId);
       const readingManifest = await observedWithin(retryPending.promise, 'shared manifest diagnostic', records);
       assert.equal(readingManifest.id, copying.id);
       assert.equal(readingManifest.state, 'shared');
+      assert.equal(readingManifest.pluginId, manifest.pluginId);
+      assert.equal(readingManifest.packageDigest, digest);
+      assert.deepEqual(readingManifest.tree, {
+        directoriesVisited: 2,
+        filesHashed: 2,
+        bytesHashed: Buffer.byteLength(JSON.stringify(manifest)) + Buffer.byteLength(JSON.stringify(pdl)),
+      });
       const locate = readingManifest.locate;
       assert.ok(locate);
       assert.equal(locate.current.name, 'manifest');
@@ -537,10 +577,12 @@ test(
       assert.equal(responses[1].json().fragments[manifest.pluginId].id, pdl.id);
     } finally {
       copy.resolve();
+      walkConsole.resolve();
       manifestRead.resolve();
       await Promise.allSettled(requests);
       await app.close();
       openMock.mock.restore();
+      treeMock.mock.restore();
       readMock.mock.restore();
       syncBuiltinESMExports();
     }

@@ -35,7 +35,7 @@ async function boot(
     console: typeof window,
     next: Record<string, unknown>,
   ) => void,
-  readPluginManifest: () => { fragments: object } | Promise<{ fragments: object }> = () => ({ fragments: {} }),
+  readPluginInventory: () => unknown[] | Promise<unknown[]> = () => plugins,
   configureWindow?: (window: Window) => void,
 ) {
   const dom = new JSDOM('<!doctype html><div id="app"></div>', {
@@ -84,8 +84,9 @@ async function boot(
       return builtinThemes.read(name.slice('/api/console-themes/packages/'.length));
     if (name === '/api/config/chat-background') return { threads: {} };
     if (name === '/api/config/chat-background/images') return { images: [] };
-    if (name === '/api/plugin-manager/plugins') return { plugins };
-    if (name === '/api/plugin-manager/pdl') return readPluginManifest();
+    if (name === '/api/plugin-manager/plugins') return { plugins: await readPluginInventory() };
+    if (name === '/api/plugin-manager/pdl/startup.plugin/index') return { fragment: { id: 'startup-plugin' } };
+    if (name.startsWith('/api/plugin-manager/pdl/') && name.endsWith('/index')) return { fragment: null };
     if (name === '/api/dossier') return { meta: { dossierCoverage: 0, totalCats: 0, totalModels: 0 }, modelGroups: [] };
     if (name === '/api/capabilities') return { skills: [], mcps: [] };
     if (name === '/api/skills') return { skills: [] };
@@ -161,12 +162,11 @@ async function boot(
         return true;
       }
       if (args[0] === 'settingsPluginsRead') {
-        const plugins = await get('/api/plugin-manager/plugins'),
-          pdl = (await get('/api/plugin-manager/pdl')) as { fragments: object };
+        const plugins = await get('/api/plugin-manager/plugins');
         const project = port.data.project as Record<string, object>;
         port.data = {
           ...port.data,
-          project: { ...project, settings: { ...project.settings, plugins, pluginFragments: pdl.fragments } },
+          project: { ...project, settings: { ...project.settings, plugins } },
         };
         return true;
       }
@@ -407,7 +407,7 @@ it('publishes plugin receipts into the held snapshot during startup before the f
   });
   try {
     expect(get).toHaveBeenCalledWith('/api/plugin-manager/plugins');
-    expect(get).toHaveBeenCalledWith('/api/plugin-manager/pdl');
+    expect(get).not.toHaveBeenCalledWith('/api/plugin-manager/pdl');
     expect(w.eval('chatDataSnapshot.project.settings.plugins.plugins')).toEqual([plugin]);
     expect(w.eval('S.plugins["startup.plugin"]')).toEqual({ installed: true, on: true });
     expect(port.models).not.toHaveBeenCalled();
@@ -478,7 +478,7 @@ it('skips three identical inventory redraws and redraws when a theme entry chang
     await refresh();
     await refresh();
     await refresh();
-    expect(get.mock.calls.filter(([url]) => url === '/api/plugin-manager/pdl')).toHaveLength(3);
+    expect(get.mock.calls.filter(([url]) => url === '/api/plugin-manager/plugins')).toHaveLength(3);
     expect(redraws()).toBe(0);
 
     title = 'Updated entry';
@@ -506,11 +506,11 @@ it('skips three identical inventory redraws and redraws when a theme entry chang
   }
 });
 
-it('redraws failed and recovered inventory while keeping repeated failures quiet', async () => {
+it('keeps loaded inventory usable through repeated refresh failures', async () => {
   let failed = false;
   const { dom, w } = await boot([], undefined, () => {
-    if (failed) throw new Error('manifest unavailable');
-    return { fragments: {} };
+    if (failed) throw new Error('inventory unavailable');
+    return [];
   });
   w.eval("go('ext')");
   await w.__settled();
@@ -523,15 +523,15 @@ it('redraws failed and recovered inventory while keeping repeated failures quiet
   try {
     failed = true;
     await refresh();
-    expect(w.eval('VM.ext().load')).toBe('error');
-    expect(redraws()).toBe(1);
+    expect(w.eval('VM.ext().load')).toBe('');
+    expect(redraws()).toBe(0);
     await refresh();
-    expect(redraws()).toBe(1);
+    expect(redraws()).toBe(0);
 
     failed = false;
     await refresh();
     expect(w.eval('VM.ext().load')).toBe('');
-    expect(redraws()).toBe(2);
+    expect(redraws()).toBe(0);
   } finally {
     dom.window.close();
   }
@@ -548,16 +548,15 @@ it('retries the plugin page once per click and restores retry after a failed rea
     config: 'ready',
     actions: {},
   };
-  const fragments = { [plugin.pluginId]: { id: 'startup-plugin' } };
-  const cause = Object.assign(new Error('manifest read timed out'), { name: 'TimeoutError' });
+  const cause = Object.assign(new Error('inventory read timed out'), { name: 'TimeoutError' });
   const timeout = Object.assign(new Error(cause.message, { cause }), { name: 'PdlReadError' });
   let attempts = 0;
-  const pending = Promise.withResolvers<{ fragments: object }>();
+  const pending = Promise.withResolvers<unknown[]>();
   const { dom, w, errors } = await boot([plugin], undefined, () => {
     attempts++;
     if (attempts < 3) throw timeout;
     if (attempts === 3) return pending.promise;
-    return { fragments };
+    return [plugin];
   });
   try {
     w.eval("go('ext')");
@@ -617,7 +616,7 @@ it.each([
     actions: {},
   };
   const timeout = Object.assign(
-    new Error('manifest timed out', { cause: Object.assign(new Error(), { name: 'TimeoutError' }) }),
+    new Error('inventory timed out', { cause: Object.assign(new Error(), { name: 'TimeoutError' }) }),
     { name: 'PdlReadError' },
   );
   let reads = 0;
@@ -630,7 +629,7 @@ it.each([
       ++reads;
       if (test.forbidden && reads === 3) throw new Error('forbidden');
       if (reads !== test.successAt) throw timeout;
-      return { fragments: { [plugin.pluginId]: { id: 'startup-plugin' } } };
+      return [plugin];
     },
     (window) => {
       const schedule = window.setTimeout.bind(window);

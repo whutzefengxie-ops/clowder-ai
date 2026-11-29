@@ -21,6 +21,7 @@ const path = '/api/plugin-manager/pdl';
 async function coldReader(
   context: TestContext,
   work: Partial<Record<'locate' | 'verify' | 'release', (slot: number) => Promise<void>>>,
+  pdlSlots = new Set([0, 1, 2, 3, 4, 5]),
 ) {
   // The same 22 installed packages and 6 console/pdl.yaml files as the #2102 replay.
   const root = await mkdtemp(join(tmpdir(), 'pdl-cold-read-'));
@@ -49,7 +50,7 @@ async function coldReader(
     const packageRoot = join(root, `plugin-${index}`);
     const consoleRoot = join(packageRoot, 'console');
     await mkdir(consoleRoot, { recursive: true });
-    if (index < 6) {
+    if (pdlSlots.has(index)) {
       withPdl.add(pluginId);
       await writeFile(
         join(consoleRoot, 'pdl.yaml'),
@@ -111,7 +112,10 @@ async function coldReader(
   const read = () =>
     app.inject({ url: path, headers: { cookie, 'x-clowder-client-request': requestId } }).then((reply) => reply);
   const expected = snapshot.instances.filter(({ pluginId }) => withPdl.has(pluginId)).map(({ pluginId }) => pluginId);
-  return { app, read, records, requestId, expected, starts, finishes, released, counts };
+  const pluginIds = snapshot.instances.map(({ pluginId }) => pluginId);
+  const readIndex = (slot: number) => app.inject({ url: `${path}/${pluginIds[slot]}/index`, headers: { cookie } });
+  const clickEntry = (slot: number) => app.inject({ url: `${path}/${pluginIds[slot]}`, headers: { cookie } });
+  return { app, read, readIndex, clickEntry, records, requestId, expected, starts, finishes, released, counts };
 }
 
 test('cold PDL overlaps two of 22 package loads and keeps the six fragments in inventory order', async (context) => {
@@ -160,7 +164,7 @@ test('cold PDL overlaps two of 22 package loads and keeps the six fragments in i
   assert.ok(pending.some((load) => load?.current.name === 'locate' && load.current.elapsedMs >= 60));
 });
 
-test('a failed middle package preserves the first error and leaves later packages unstarted', async (context) => {
+test('legacy aggregate PDL preserves the first error and leaves later packages unstarted', async (context) => {
   const peerEntered = Promise.withResolvers<void>();
   const fail = Promise.withResolvers<void>();
   const peer = Promise.withResolvers<void>();
@@ -196,7 +200,7 @@ test('a failed middle package preserves the first error and leaves later package
   assert.equal(fixture.counts.active, 0);
 });
 
-test('an earlier inventory error still wins when its peer fails first', async (context) => {
+test('legacy aggregate PDL preserves inventory error order when its peer fails first', async (context) => {
   const earlier = Promise.withResolvers<void>();
   const fixture = await coldReader(context, {
     async verify(slot) {
@@ -222,5 +226,72 @@ test('an earlier inventory error still wins when its peer fails first', async (c
     earlier.resolve();
     await reply;
   }
+  assert.equal(fixture.counts.active, 0);
+});
+
+test('isolated PDL exposes a later healthy index and subtree while reads 4 and 14 are held', async (context) => {
+  const fourth = Promise.withResolvers<void>();
+  const fourteenth = Promise.withResolvers<void>();
+  const fixture = await coldReader(
+    context,
+    {
+      verify(slot) {
+        return slot === 3 ? fourth.promise : slot === 13 ? fourteenth.promise : Promise.resolve();
+      },
+    },
+    new Set([0, 1, 3, 13, 18, 21]),
+  );
+  assert.equal((await fixture.app.inject(`${path}/dev.clowder.pdl-fixture-0/index`)).statusCode, 401);
+  assert.deepEqual(fixture.starts, []);
+  const reads = Array.from({ length: 22 }, (_, slot) => fixture.readIndex(slot).then((response) => response));
+  try {
+    const healthy = await Promise.race([
+      reads[21],
+      delay(2_000, null, { ref: false }).then(() => assert.fail('the last healthy plugin waited on the held packages')),
+    ]);
+    assert.ok(healthy);
+    assert.equal(healthy.statusCode, 200);
+    assert.ok(healthy.json().fragment.subtree);
+    assert.ok(fixture.starts.includes(3) && fixture.starts.includes(13));
+    assert.equal(
+      fixture.finishes.some(({ slot }) => slot === 3 || slot === 13),
+      false,
+    );
+    const subtree = await fixture.clickEntry(21);
+    assert.equal(subtree.statusCode, 200);
+    assert.equal(subtree.json().views['fixture.view'].route, 'fixture-view');
+    assert.equal(fixture.counts.peak, 3);
+  } finally {
+    fourth.resolve();
+    fourteenth.resolve();
+    await Promise.allSettled(reads);
+  }
+  assert.equal((await reads[3])?.statusCode, 200);
+  assert.equal((await reads[13])?.statusCode, 200);
+  assert.deepEqual((await reads[10])?.json(), { fragment: null });
+  assert.equal(fixture.starts.length, 22);
+});
+
+test('a failed plugin index can be retried without reloading the other plugins', async (context) => {
+  let failFirstVerification = true;
+  const fixture = await coldReader(
+    context,
+    {
+      async verify(slot) {
+        if (slot === 3 && failFirstVerification) {
+          failFirstVerification = false;
+          throw new Error('synthetic bad archive');
+        }
+      },
+    },
+    new Set([3, 21]),
+  );
+  const [failed, healthy] = await Promise.all([fixture.readIndex(3), fixture.readIndex(21)]);
+  assert.equal(failed.statusCode, 500);
+  assert.equal(healthy.statusCode, 200);
+  assert.equal((await fixture.readIndex(3)).statusCode, 200);
+  assert.equal((await fixture.clickEntry(21)).statusCode, 200);
+  assert.equal(fixture.starts.filter((slot) => slot === 3).length, 2);
+  assert.equal(fixture.starts.filter((slot) => slot === 21).length, 1);
   assert.equal(fixture.counts.active, 0);
 });

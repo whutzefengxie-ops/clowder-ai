@@ -1,10 +1,17 @@
 import type { FastifyRequest } from 'fastify';
-import type { PackageLocatePhase } from '../domains/plugin/external-runtime/package-staging-diagnostics.js';
+import type {
+  PackageLocatePhase,
+  PackageTreeSize,
+} from '../domains/plugin/external-runtime/package-staging-diagnostics.js';
 
-export type PackageLoadStage = 'locate' | 'verify' | 'read' | 'release';
+export type PackageLoadStage = 'queued' | 'locate' | 'verify' | 'read' | 'release';
 
 interface PackageLoadSnapshot {
   readonly id: number;
+  readonly pluginId: string;
+  readonly packageDigest: string;
+  /** First verified tree walk, without entry names or paths. */
+  readonly tree?: Readonly<PackageTreeSize>;
   readonly state: 'new' | 'shared';
   readonly current: { readonly name: PackageLoadStage; readonly elapsedMs: number };
   /** Archive steps observed during locate. Absent before the verified copy starts or after locate ends. */
@@ -24,8 +31,8 @@ type SnapshotPackageLoad = (now: number) => PackageLoadSnapshot | undefined;
  * records, so an unfinished request names the fixed stage it is inside plus
  * the completed stages and their counts. Nothing is logged on the fast path:
  * the snapshot only materializes when a diagnostic is already being emitted.
- * Stage names and numbers are the only data recorded — never request bodies
- * or plugin content.
+ * Package loads include the installed plugin ID, archive digest and tree counts.
+ * Never record request bodies, archive paths or plugin content.
  */
 export interface RequestStageSnapshot {
   /** The innermost stage of the first active read in inventory order. Later concurrent reads are omitted. */
