@@ -23,6 +23,14 @@ const approvedLocalArchiveDigests = new Map([
     'official.agent-claude-code',
     'sha512-wAnbBIcOb73/KLMGObk5ltJb8pVyIeeDA7z0147e87r7oJD/odCcg6hfSVjYOeztB8/8GMtCxtSGTrLbJcGiEQ==',
   ],
+  [
+    'official.agent-kimi',
+    'sha512-BGvOPCPp/ecLP5CyWF8iIarXWk9XTigi+2Ox4m17z2VX5STuQ/x4w7+X1/rRB4lHRoqcArjeIe0LN+M4hmaywg==',
+  ],
+  [
+    'official.agent-agy',
+    'sha512-xP2z513dMsWAhdfGj9dRvcJqEk3adcJpASu0VYnBKKI4goujtSOJwZyRLDaSPKVEoiQ2CO+l3Frv47QPaPKpmQ==',
+  ],
 ]);
 
 export const officialNativeClients = [

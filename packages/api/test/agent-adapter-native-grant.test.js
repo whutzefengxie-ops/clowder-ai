@@ -129,6 +129,43 @@ test('the reviewed Claude Code local archive can detect without gaining account 
   }
 });
 
+for (const reviewed of [
+  {
+    pluginId: 'official.agent-kimi',
+    contributionId: 'kimi',
+    packageName: '@clowder-ai/agent-kimi',
+    digest: 'sha512-BGvOPCPp/ecLP5CyWF8iIarXWk9XTigi+2Ox4m17z2VX5STuQ/x4w7+X1/rRB4lHRoqcArjeIe0LN+M4hmaywg==',
+  },
+  {
+    pluginId: 'official.agent-agy',
+    contributionId: 'agy',
+    packageName: '@clowder-ai/agent-agy',
+    digest: 'sha512-xP2z513dMsWAhdfGj9dRvcJqEk3adcJpASu0VYnBKKI4goujtSOJwZyRLDaSPKVEoiQ2CO+l3Frv47QPaPKpmQ==',
+  },
+]) {
+  test(`the reviewed ${reviewed.pluginId} local archive can detect only through its exact identity`, () => {
+    const request = {
+      pluginId: reviewed.pluginId,
+      contributionId: reviewed.contributionId,
+      pluginInstanceId: 'pi_' + reviewed.contributionId + '_local',
+      packageDigest: reviewed.digest,
+      packageProvenance: { kind: 'local-archive', packageName: reviewed.packageName },
+      activationSignal: new AbortController().signal,
+      action: 'detect',
+    };
+    assert.deepEqual(Object.keys(grantAgentAdapterNativeRuntime(request) ?? {}), ['inspect']);
+    for (const mismatch of [
+      { packageDigest: 'sha512-other' },
+      { pluginId: 'other.agent' },
+      { contributionId: 'other' },
+      { packageProvenance: { kind: 'local-directory', packageName: reviewed.packageName } },
+      { packageProvenance: { kind: 'local-archive', packageName: '@other/agent' } },
+    ]) {
+      assert.equal(grantAgentAdapterNativeRuntime({ ...request, ...mismatch }), undefined);
+    }
+  });
+}
+
 test('quota authorization requires the selected account generation and fixed terminal input', async (t) => {
   const request = {
     pluginId: 'official.agent-kimi',
