@@ -7169,7 +7169,7 @@ it.each(['sys:1', 'pkg:v2'])('keeps manual DSH setup usable after a failed read 
   ];
   const calls: { op: string; value: Record<string, unknown> }[] = [];
   const catalogReads: unknown[] = [];
-  const requests: { path: string; timeout: number | undefined }[] = [];
+  const requests: { path: string; timeout: number | null | undefined }[] = [];
   const fetchMock = vi.mocked(apiFetch);
   const { dom, w } = await boot(
     undefined,
