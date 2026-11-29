@@ -55,7 +55,14 @@ export interface AcpLease {
   release(): Promise<boolean>;
 }
 
+export interface AcpPoolStartup {
+  readonly revision: string;
+  createInitializedClient(signal?: AbortSignal): Promise<AcpPoolClient>;
+}
+
 export interface AcpAcquireOptions {
+  /** Optional process-bound configuration. Persisted session identity is independent of this revision. */
+  startup?: AcpPoolStartup;
   /** Existing ACP session id that should resume on the client that owns it. */
   sessionId?: string;
   /** Bounded admission wait, also checked before a single-flight carrier launches. */
@@ -112,6 +119,7 @@ interface AcpPoolVariantConfig {
 
 interface PoolEntry {
   client: AcpPoolClient;
+  startupRevision?: string;
   poolKey: PoolKey;
   leaseCount: number;
   /** Bumped on stale-lease force-release so old lease closures become no-ops (#992). */
@@ -119,7 +127,7 @@ interface PoolEntry {
   /** Session affinity can outlive this lease and cannot establish current single-flight ownership. */
   singleFlightLease?: { lease: AcpLease; sessionIds: string[] };
   lastUsedAt: number;
-  state: 'initializing' | 'ready' | 'closing';
+  state: 'ready' | 'closing';
   /** Stop admission after failed session cleanup; existing peers drain before retirement. */
   turnCloseFailed?: boolean;
   idleTimer: ReturnType<typeof setTimeout> | null;
@@ -206,6 +214,8 @@ export class AcpProcessPool {
     await this.waitForRetirement(key, options);
     let entries = this.entries.get(key) ?? [];
     const sessionId = options.sessionId?.trim();
+    const startup = options.startup;
+    const pendingKey = startup ? JSON.stringify([key, startup.revision]) : key;
     let canResumeRequestedSession = true;
 
     // #1203: Retire ready processes whose bootstrap cwd was deleted after spawn.
@@ -229,7 +239,12 @@ export class AcpProcessPool {
         log.warn({ poolKey, sessionId }, 'ACP session is sealed; acquiring carrier for a fresh replacement session');
       } else {
         const owner = this.sessionOwners.get(sessionKey);
-        if (owner && !owner.turnCloseFailed && owner.state === 'ready' && owner.client.isAlive) {
+        const reusableOwner = owner && !owner.turnCloseFailed && owner.state === 'ready' && owner.client.isAlive;
+        if (reusableOwner && owner.startupRevision !== startup?.revision && owner.leaseCount > 0)
+          throw new Error(
+            'ACP session is still running with its previous configuration; retry after the active turn finishes',
+          );
+        if (reusableOwner && owner.startupRevision === startup?.revision) {
           if (this.rejectActiveSessionLease && owner.leaseCount > 0)
             throw new Error('ACP session has an active lease; refusing concurrent ownership');
           const ownsActiveSession = owner.singleFlightLease?.sessionIds.includes(sessionId);
@@ -256,13 +271,14 @@ export class AcpProcessPool {
             }
           }
         }
-        if (owner) this.sessionOwners.delete(sessionKey);
+        if (!reusableOwner) this.sessionOwners.delete(sessionKey);
       }
     }
 
     // 1. Try warm reuse. Single-flight carriers may reuse only idle processes.
     const warm = entries.find(
       (e) =>
+        e.startupRevision === startup?.revision &&
         !e.turnCloseFailed &&
         e.state === 'ready' &&
         e.client.isAlive &&
@@ -274,7 +290,7 @@ export class AcpProcessPool {
 
     // 2. Coalesce in-flight spawns only for carriers that permit concurrent prompts.
     if (this.supportsMultiplexing) {
-      const pending = this.pendingSpawns.get(key);
+      const pending = this.pendingSpawns.get(pendingKey);
       if (pending) {
         const entry = await pending;
         entry.leaseCount++;
@@ -297,17 +313,23 @@ export class AcpProcessPool {
     // 4. Reserve slot atomically (sync) before async spawn
     this._metrics.liveProcessCount++;
 
-    const pendingKey = this.supportsMultiplexing ? key : undefined;
     // A single-flight startup belongs to this caller. A multiplexed startup can have other waiters.
     const startupSignal = this.supportsMultiplexing ? undefined : options.retirementSignal;
-    const spawnPromise = this.doSpawn(poolKey, key, pendingKey, retirement, startupSignal);
+    const spawnPromise = this.doSpawn(
+      poolKey,
+      key,
+      this.supportsMultiplexing ? pendingKey : undefined,
+      retirement,
+      startupSignal,
+      startup,
+    );
     this.inFlightSpawns.add(spawnPromise);
     const completed = () => {
       this.inFlightSpawns.delete(spawnPromise);
       this.checkRetirementDrained();
     };
     void spawnPromise.then(completed, completed);
-    if (this.supportsMultiplexing) this.pendingSpawns.set(key, spawnPromise);
+    if (this.supportsMultiplexing) this.pendingSpawns.set(pendingKey, spawnPromise);
 
     const entry = await spawnPromise;
     return this.createLease(entry, poolKey, canResumeRequestedSession, sessionId);
@@ -395,12 +417,13 @@ export class AcpProcessPool {
     pendingKey?: string,
     retirement?: Promise<void> | null,
     startupSignal?: AbortSignal,
+    startup?: AcpPoolStartup,
   ): Promise<PoolEntry> {
     try {
       if (retirement) await retirement;
       if (this.closed) throw new Error('Pool is closed');
       startupSignal?.throwIfAborted();
-      const entry = await this.spawnEntry(poolKey, startupSignal);
+      const entry = await this.spawnEntry(poolKey, startupSignal, startup);
       if (this.closed) {
         await entry.client.close();
         throw new Error('Pool is closed');
@@ -655,24 +678,30 @@ export class AcpProcessPool {
     }
   }
 
-  private async spawnEntry(poolKey: PoolKey, startupSignal?: AbortSignal): Promise<PoolEntry> {
-    const client = this.clientFactory();
+  private async spawnEntry(
+    poolKey: PoolKey,
+    startupSignal?: AbortSignal,
+    startup?: AcpPoolStartup,
+  ): Promise<PoolEntry> {
+    const client = startup ? await startup.createInitializedClient(startupSignal) : this.clientFactory();
+    if (!startup) {
+      try {
+        await client.initialize(startupSignal);
+      } catch (err) {
+        await client.close().catch(() => {});
+        throw err;
+      }
+    }
     const entry: PoolEntry = {
       client,
+      startupRevision: startup?.revision,
       poolKey,
       leaseCount: 0, // doSpawn claims the admitted acquire before publishing
       leaseGeneration: 0,
       lastUsedAt: Date.now(),
-      state: 'initializing',
+      state: 'ready',
       idleTimer: null,
     };
-    try {
-      await client.initialize(startupSignal);
-    } catch (err) {
-      await client.close().catch(() => {});
-      throw err;
-    }
-    entry.state = 'ready';
     log.info({ poolKey }, 'ACP process spawned (cold start)');
     return entry;
   }

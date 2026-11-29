@@ -45,6 +45,7 @@ export interface DeclaredScheduleTaskRunner {
 export interface DeclaredRuntimeContributionHost {
   readonly agentSessionProviders?: AgentSessionProviderLifecycle;
   readonly memoryProvider?: import('../host-surface/memory-plugin-host.js').MemoryPluginHost;
+  readonly registerAgentAdapterSession?: (admission: PluginRuntimeAdmission) => (() => void) | undefined;
   readonly packages: VerifiedPluginPackageLocator;
   readonly limbRegistry?: LimbRegistry;
   readonly taskRunner?: DeclaredScheduleTaskRunner;
@@ -56,6 +57,7 @@ export interface DeclaredRuntimeContributionHost {
 
 interface ActiveRuntimeContributions {
   readonly releaseAgentProvider?: () => Promise<void>;
+  readonly releaseAgentAdapterSession?: () => void;
   readonly lifetime: AbortController;
   readonly pluginId: string;
   readonly pluginInstanceId: string;
@@ -118,6 +120,7 @@ export class DeclaredRuntimeContributions {
     const scheduleTaskIds: string[] = [];
     const cloudHostLeases: CloudConversationHostLease[] = [];
     const cloudHostRegistry = this.host.cloudConversationHosts;
+    let releaseAgentAdapterSession: (() => void) | undefined;
     let releaseAgentProvider: (() => Promise<void>) | undefined;
     try {
       await this.host.memoryProvider?.admit(admission, actions);
@@ -137,7 +140,9 @@ export class DeclaredRuntimeContributions {
       }
       registerCloudConversationHosts(admission, cloudHosts, cloudHostRegistry, actions, cloudHostLeases);
       releaseAgentProvider = await this.host.agentSessionProviders?.activate(admission);
+      releaseAgentAdapterSession = this.host.registerAgentAdapterSession?.(admission);
       this.#active.set(pluginInstanceId, {
+        releaseAgentAdapterSession,
         releaseAgentProvider,
         lifetime: new AbortController(),
         pluginId: admission.packageRecord.pluginId,
@@ -153,6 +158,7 @@ export class DeclaredRuntimeContributions {
       });
     } catch (error) {
       this.host.memoryProvider?.deactivate(pluginInstanceId);
+      releaseAgentAdapterSession?.();
       await releaseAgentProvider?.();
       this.#remove({ limbNodeIds, scheduleTaskIds, cloudHostLeases });
       throw error;
@@ -165,6 +171,7 @@ export class DeclaredRuntimeContributions {
     if (!active) return;
     this.#active.delete(pluginInstanceId);
     active.lifetime.abort();
+    active.releaseAgentAdapterSession?.();
     this.#remove(active);
     await active.releaseAgentProvider?.();
   }

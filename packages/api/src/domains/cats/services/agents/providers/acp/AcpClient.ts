@@ -1567,3 +1567,6 @@ export class AcpClient {
     }
   }
 }
+
+export { ACP_CHILD_SHUTDOWN_GRACE_MS, type AcpChildConnection } from '@clowder-ai/agent-access/runtime/acp/AcpClient';
+export { launchAcpChild } from './AcpChildLauncher.js';
