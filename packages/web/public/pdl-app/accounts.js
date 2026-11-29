@@ -30,10 +30,12 @@ function bindAccounts() {
           }),
         ),
       );
-    if (values[0].status === 'fulfilled') providers = values[0].value.providers;
+    if (values[0].status === 'fulfilled' && Array.isArray(values[0].value?.providers))
+      providers = values[0].value.providers;
     tools.forEach(function (tool, i) {
       const v = values[i + 1];
-      selections[tool] = v.status === 'fulfilled' ? v.value.selection : selections[tool] || { members: [] };
+      selections[tool] =
+        v.status === 'fulfilled' && v.value?.selection ? v.value.selection : selections[tool] || { members: [] };
     });
     load = values[0].status === 'fulfilled' || load === '' ? '' : 'error';
     arm();
