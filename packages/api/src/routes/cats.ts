@@ -114,7 +114,7 @@ import {
   setRuntimeOverride,
 } from '../config/session-strategy-overrides.js';
 import type { InvocationCapacitySnapshot } from '../domains/cats/services/agents/invocation/invocation-capacity-snapshot.js';
-import { codexAdapterRef } from '../domains/plugin/declared/agent-adapter-official-clients.js';
+import { agyAdapterRef, codexAdapterRef } from '../domains/plugin/declared/agent-adapter-official-clients.js';
 import { resolveActiveProjectRoot } from '../utils/active-project-root.js';
 import { saveSpan } from '../utils/member-save-diagnostics.js';
 import { findMonorepoRoot } from '../utils/monorepo-root.js';
@@ -716,6 +716,11 @@ async function validateAccountBindingOrThrow(
   providerName?: string | null,
   options?: { legacyCompat?: boolean; nativeTool?: boolean; agentProvider?: string | null },
 ): Promise<void> {
+  const agyAdapter = client === 'acp' && options?.agentProvider === agyAdapterRef;
+  if (agyAdapter) {
+    client = 'google';
+    if (!accountRef?.trim()) throw new Error('请为 AGY 插件成员选择受管 AGY OAuth 账号。');
+  }
   const codexAdapter = client === 'acp' && options?.agentProvider === codexAdapterRef;
   if (codexAdapter) {
     client = 'openai';
@@ -739,6 +744,8 @@ async function validateAccountBindingOrThrow(
   if (!runtimeProfile) {
     throw new Error(`provider "${trimmedAccountRef}" not found`);
   }
+  if (agyAdapter && (runtimeProfile.client !== 'google' || runtimeProfile.authType !== 'oauth' || !runtimeProfile.agy))
+    throw new Error('请为 AGY 插件成员选择受管 AGY OAuth 账号。');
   if (codexAdapter && runtimeProfile.client !== 'openai') throw new Error('请为 Codex 插件成员选择 Codex 账号。');
   if (
     options?.nativeTool &&
@@ -1631,7 +1638,8 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
         targetAccountRef !== undefined ||
         body.accountBindingMode !== undefined ||
         body.provider !== undefined ||
-        (body.agentProvider === codexAdapterRef && body.agentProvider !== currentCat.agentProvider);
+        ((body.agentProvider === codexAdapterRef || body.agentProvider === agyAdapterRef) &&
+          body.agentProvider !== currentCat.agentProvider);
 
       if (providerConfigTouched && !restoringBuiltinCloudIdentity) {
         try {
