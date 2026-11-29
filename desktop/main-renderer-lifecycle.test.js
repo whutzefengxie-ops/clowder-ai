@@ -18,6 +18,10 @@ function mainWindowFixture({
   isQuitting = false,
   platform = 'win32',
   withSplash = false,
+  entryTiming,
+  loadEntryObserver = () => {
+    throw new Error('unexpected QA observer load');
+  },
 } = {}) {
   const source = fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8');
   const start = source.indexOf('function getPresentableMainWindow()');
@@ -63,6 +67,7 @@ function mainWindowFixture({
   const recoveries = [];
   let invalidations = 0;
   let window;
+  const startupTimeline = { runPhase: (_name, action) => action(), mark() {} };
   const context = vm.createContext({
     BrowserWindow: class extends EventEmitter {
       constructor() {
@@ -110,6 +115,8 @@ function mainWindowFixture({
     },
     path,
     __dirname,
+    process: { env: { CLOWDER_QA_ENTRY_TIMING: entryTiming } },
+    require: loadEntryObserver,
     API_ORIGIN: 'http://localhost:3200',
     APP_ORIGIN: 'http://localhost:5200',
     APP_URL: url ?? 'http://localhost:5200',
@@ -119,7 +126,7 @@ function mainWindowFixture({
     installMainWindowLifecycle: (options) => installMainWindowLifecycle({ ...options, platform }),
     lifecycle: (name, details) => events.push({ name, details }),
     updatePrompt: { markRendererUnavailable: () => invalidations++, presentPending: () => false },
-    startupTimeline: { runPhase: (_name, action) => action(), mark() {} },
+    startupTimeline,
     createHiddenMainWindow,
     showVisibleRenderer: useVisibleRenderer ? showVisibleRenderer : async () => {},
     createVersionedRendererUrl: (url) => url,
@@ -144,12 +151,43 @@ function mainWindowFixture({
     events,
     recoveries,
     webContents,
+    startupTimeline,
     start: () => vm.runInContext(`${source.slice(start, end)}\ncreateMainWindow();`, context),
+    reopen: () => vm.runInContext('createMainWindow()', context),
     signalFirstFrame: () => window?.emit('ready-to-show'),
     invalidations: () => invalidations,
     publishedWindow: () => vm.runInContext('getPresentableMainWindow()', context),
   };
 }
+
+test('only an explicit QA startup samples the owned main renderer on the existing timeline', async () => {
+  for (const entryTiming of [undefined, '0', '1']) {
+    const calls = [];
+    const fixture = mainWindowFixture({
+      useVisibleRenderer: true, entryTiming,
+      loadEntryObserver(id) {
+        assert.equal(id, './startup-plugin-entries');
+        return (window, origin, timeline) => calls.push({ window, origin, timeline });
+      },
+    });
+    const starting = fixture.start();
+    await new Promise(setImmediate);
+    assert.equal(calls.length, 0);
+    fixture.signalFirstFrame();
+    await starting;
+    assert.equal(calls.length, entryTiming === '1' ? 1 : 0);
+    if (calls.length) {
+      assert.equal(calls[0].window, fixture.publishedWindow());
+      assert.equal(calls[0].origin, 'http://localhost:5200');
+      assert.equal(calls[0].timeline, fixture.startupTimeline);
+      const reopened = fixture.reopen();
+      await new Promise(setImmediate);
+      fixture.signalFirstFrame();
+      await reopened;
+      assert.equal(calls.length, 1);
+    }
+  }
+});
 
 test('late IPv6 Web response cannot present a window while the verified IPv4 Web is still alive', async (t) => {
   const owned = http.createServer((_request, response) => {

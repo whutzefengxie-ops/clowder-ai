@@ -108,6 +108,7 @@ function getPresentableMainWindow() {
   // Keep early renderer IPC identity separate from permission to show the window.
   return mainWindowPresentable ? mainWindow : null;
 }
+let startupEntriesObserved = false;
 async function createMainWindow() {
   // Service readiness can expire while resolving preview origins or loading
   // the first frame. Use the same owned child handles at both boundaries.
@@ -154,6 +155,10 @@ async function createMainWindow() {
         splashWindow = null;
         if (splash && !splash.isDestroyed()) splash.close();
         startupAppearance?.requestSavedMode();
+        if (!startupEntriesObserved && process.env.CLOWDER_QA_ENTRY_TIMING === '1') {
+          startupEntriesObserved = true;
+          void require('./startup-plugin-entries')(mainWindow, APP_ORIGIN, startupTimeline);
+        }
       },
     }),
   );
