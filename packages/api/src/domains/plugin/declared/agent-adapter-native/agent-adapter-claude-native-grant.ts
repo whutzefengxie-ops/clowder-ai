@@ -2,7 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { resolveByAccountRef, validateRuntimeProviderBinding } from '../../../../config/account-resolver.js';
-import { claudeExecutionAccountSnapshot } from '../../../../config/claude-token-account.js';
+import {
+  assertClaudeAdapterAccount,
+  claudeExecutionAccountSnapshot,
+  redactClaudeLaunchToken,
+} from '../../../../config/claude-token-account.js';
 import { resolveCatCafeDataRoot } from '../../../../utils/cli-process-ownership.js';
 import { resolveCliCommand } from '../../../../utils/cli-resolve.js';
 import type { AgentAdapterRuntimeGrant } from '../agent-adapter-access.js';
@@ -16,7 +20,7 @@ function cleanup(session: Session) {
   return rm(session.dir, { recursive: true, force: true, maxRetries: 2 });
 }
 
-/** Tool-free print mode for an explicitly selected catalog API key and gateway. */
+/** Tool-free print mode under an explicitly selected gateway or Host-managed subscription. */
 export const grantAgentAdapterClaudePrint: AgentAdapterRuntimeGrant = (request) => {
   const scope = request.hostSession;
   if (!scope || !request.catId || request.activationSignal.aborted) return;
@@ -38,7 +42,7 @@ export const grantAgentAdapterClaudePrint: AgentAdapterRuntimeGrant = (request) 
     !projectRoot ||
     !isAbsolute(projectRoot) ||
     !isAbsolute(scope.cwd) ||
-    account?.authType !== 'api_key' ||
+    !account ||
     options.pluginNativeLaunch ||
     options.toolExecutionPolicy ||
     options.boundedWatcher ||
@@ -50,18 +54,22 @@ export const grantAgentAdapterClaudePrint: AgentAdapterRuntimeGrant = (request) 
     return;
 
   const model = options.executionPreferences?.model ?? scope.model;
-  const readAccount = () => {
+  const readAccount = (): { env: Record<string, string>; token?: string; baseUrl?: string } => {
     const profile = resolveByAccountRef(projectRoot, account.accountRef);
+    if (!profile || profile.authType !== account.authType)
+      throw new Error('Claude Code account is unavailable or changed');
+    assertClaudeAdapterAccount(profile);
     if (
-      profile?.client !== 'anthropic' ||
-      profile.authType !== 'api_key' ||
-      profile.syntheticNative ||
-      !profile.apiKey ||
-      !profile.baseUrl ||
       validateRuntimeProviderBinding('anthropic', profile, model) ||
       claudeExecutionAccountSnapshot(profile).accountRevision !== account.accountRevision
     )
-      throw new Error('Claude Code gateway account is unavailable or changed');
+      throw new Error('Claude Code account is unavailable or changed');
+    if (profile.authType === 'oauth') {
+      const token = profile.envVars?.CLAUDE_CODE_OAUTH_TOKEN;
+      if (!token) throw new Error('Claude Code subscription is unavailable');
+      return { token, env: { CLAUDE_CODE_OAUTH_TOKEN: token } };
+    }
+    if (!profile.baseUrl || !profile.apiKey) throw new Error('Claude Code gateway account is unavailable');
     const url = new URL(profile.baseUrl);
     const loopback = ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
     if (
@@ -72,7 +80,14 @@ export const grantAgentAdapterClaudePrint: AgentAdapterRuntimeGrant = (request) 
       url.hash
     )
       throw new Error('Claude Code gateway address is unavailable');
-    return { apiKey: profile.apiKey, baseUrl: profile.baseUrl, loopback };
+    return {
+      baseUrl: profile.baseUrl,
+      env: {
+        ANTHROPIC_API_KEY: profile.apiKey,
+        ANTHROPIC_BASE_URL: profile.baseUrl,
+        ...(loopback ? { NO_PROXY: '127.0.0.1,localhost,::1' } : {}),
+      },
+    };
   };
 
   if (request.action === 'openSession') {
@@ -91,7 +106,7 @@ export const grantAgentAdapterClaudePrint: AgentAdapterRuntimeGrant = (request) 
         const cwd = await realpath(scope.cwd);
         const home = join(
           resolveCatCafeDataRoot(),
-          'claude-api-execution',
+          account.authType === 'oauth' ? 'claude-oauth-execution' : 'claude-api-execution',
           createHash('sha256')
             .update(JSON.stringify([projectRoot, account.accountRevision, baseUrl, cwd]))
             .digest('hex'),
@@ -180,7 +195,7 @@ export const grantAgentAdapterClaudePrint: AgentAdapterRuntimeGrant = (request) 
     if ((await realpath(scope.cwd)) !== session.cwd) throw new Error('Claude Code workspace changed');
     const command = resolveCliCommand('claude');
     if (!command) throw new Error('Claude Code executable is unavailable');
-    const { baseUrl, apiKey, loopback } = readAccount();
+    const { env, token } = readAccount();
     const newSessionId = scope.nativeSessionId ? undefined : randomUUID();
     await options.beforeProviderLaunch?.({
       v: 1,
@@ -210,12 +225,11 @@ export const grantAgentAdapterClaudePrint: AgentAdapterRuntimeGrant = (request) 
         TEMP: session.home,
         TMP: session.home,
         CLAUDE_CONFIG_DIR: session.home,
-        ANTHROPIC_BASE_URL: baseUrl,
-        ANTHROPIC_API_KEY: apiKey,
+        ...env,
         DISABLE_TELEMETRY: '1',
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
-        ...(loopback ? { NO_PROXY: '127.0.0.1,localhost,::1' } : {}),
       },
+      ...(token ? { redactRecord: (value: unknown) => redactClaudeLaunchToken(value, token) } : {}),
       args: [
         ...expected,
         ...(model && !scope.model ? ['--model', model] : []),

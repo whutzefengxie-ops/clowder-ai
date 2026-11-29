@@ -24,7 +24,10 @@ import { resolveBoundAccountRefForCat } from '../../../../../config/cat-account-
 import { getRegisteredAcpConfig } from '../../../../../config/cat-config-loader.js';
 import { resolveCatRuntimeAccount } from '../../../../../config/cat-runtime-account.js';
 import { nativeClaudeQuotaSourceKnown } from '../../../../../config/claude-quota-source.js';
-import { claudeExecutionAccountSnapshot } from '../../../../../config/claude-token-account.js';
+import {
+  assertClaudeAdapterAccount,
+  claudeExecutionAccountSnapshot,
+} from '../../../../../config/claude-token-account.js';
 import {
   type CodexAccountLaunchDescriptor,
   resolveCodexAccountLaunch,
@@ -32,7 +35,11 @@ import {
 import { type CodexLaunchPolicy, captureCodexLaunchPolicy } from '../../../../../config/codex-cli.js';
 import { codexExecutionAccountSnapshot } from '../../../../../config/codex-execution-account.js';
 import { resolveActiveProjectRoot } from '../../../../../utils/active-project-root.js';
-import { agyAdapterRef, codexAdapterRef } from '../../../../plugin/declared/agent-adapter-official-clients.js';
+import {
+  agyAdapterRef,
+  claudeAdapterRef,
+  codexAdapterRef,
+} from '../../../../plugin/declared/agent-adapter-official-clients.js';
 import type { AgentService, AgentServiceOptions } from '../../types.js';
 import {
   captureMemberExecutionPreferences,
@@ -164,6 +171,8 @@ export function freezeExecutionAccountBinding(input: {
   const agyAdapter = provider === 'acp' && catConfig?.carrier === 'acp' && catConfig.agentProvider === agyAdapterRef;
   const codexAdapter =
     provider === 'acp' && catConfig?.carrier === 'acp' && catConfig.agentProvider === codexAdapterRef;
+  const claudeAdapter =
+    provider === 'acp' && catConfig?.carrier === 'acp' && catConfig.agentProvider === claudeAdapterRef;
   const projectRoot = resolveActiveProjectRoot(process.cwd());
   const effectiveAccountRef = resolveBoundAccountRefForCat(projectRoot, input.catId, catConfig);
   let account: RuntimeProviderProfile | null = null;
@@ -195,9 +204,14 @@ export function freezeExecutionAccountBinding(input: {
       throw new Error('selected native account is unavailable');
     if (effectiveAccountRef && (client || provider === 'acp') && !account)
       throw new Error(`bound account "${effectiveAccountRef}" not found`);
+    if (claudeAdapter && account) assertClaudeAdapterAccount(account);
     const error =
       provider && account
-        ? validateRuntimeProviderBinding(provider, account, input.model ?? catConfig?.defaultModel)
+        ? validateRuntimeProviderBinding(
+            claudeAdapter ? 'anthropic' : provider,
+            account,
+            input.model ?? catConfig?.defaultModel,
+          )
         : null;
     if (error) throw new Error(error);
   } catch (error) {
@@ -227,7 +241,11 @@ export function freezeExecutionAccountBinding(input: {
     (catConfig?.agyProfile?.carrier !== 'native' || catConfig.carrier === 'acp')
   )
     throw new Error('F320 AGY 文件登录目前用于 Native；ACP 请继续使用其独立官方登录');
-  const accountEnv = captureExecutionEnvironment(catConfig, resolvedAccount, input.model);
+  const accountEnv = captureExecutionEnvironment(
+    catConfig,
+    claudeAdapter && resolvedAccount?.claude ? null : resolvedAccount,
+    input.model,
+  );
   const codexAccountLaunch =
     resolvedAccount && (provider === 'openai' || (codexAdapter && resolvedAccount.client === 'openai'))
       ? resolveCodexAccountLaunch(resolvedAccount, {
@@ -238,7 +256,7 @@ export function freezeExecutionAccountBinding(input: {
   let executionAccount =
     resolvedAccount && codexAccountLaunch
       ? codexExecutionAccountSnapshot(resolvedAccount, codexAccountLaunch)
-      : provider === 'anthropic' && resolvedAccount
+      : (provider === 'anthropic' || claudeAdapter) && resolvedAccount
         ? claudeExecutionAccountSnapshot(resolvedAccount)
         : resolvedAccount
           ? providerProfileAccountSnapshot(provider!, resolvedAccount)

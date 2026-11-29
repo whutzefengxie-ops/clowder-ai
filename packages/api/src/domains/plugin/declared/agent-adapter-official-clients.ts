@@ -10,6 +10,7 @@ export const officialDshClient = {
 export const dshDesktopAdapterRef = 'plugin:official.agent-dsh/dsh';
 export const agyAdapterRef = 'plugin:official.agent-agy/agy';
 export const codexAdapterRef = 'plugin:official.agent-codex/codex';
+export const claudeAdapterRef = 'plugin:official.agent-claude-code/claude-code';
 // Exact Owner-installed archives approved for local use before catalog release.
 const approvedLocalArchiveDigests = new Map([
   [

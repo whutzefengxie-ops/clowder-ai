@@ -3,7 +3,9 @@ import { isCliError, isCliTimeout, isLivenessWarning, spawnCli } from '../../../
 import type { CliSpawnOptions } from '../../../../utils/cli-types.js';
 
 type NativeRun = NonNullable<AgentAdapterNativeRuntime['run']>;
-type ApprovedLaunch = Omit<CliSpawnOptions, 'signal' | 'inheritParentEnv' | 'outputMode'>;
+type ApprovedLaunch = Omit<CliSpawnOptions, 'signal' | 'inheritParentEnv' | 'outputMode'> & {
+  redactRecord?: (value: unknown) => unknown;
+};
 
 /** The caller derives executable, cwd, argv and the account environment from a Host-approved grant. */
 export function createAgentAdapterNativeProcess(
@@ -11,7 +13,7 @@ export function createAgentAdapterNativeProcess(
 ): NativeRun {
   return async (input, signal) => {
     signal.throwIfAborted();
-    const launch = await approveLaunch(input);
+    const { redactRecord, ...launch } = await approveLaunch(input);
     signal.throwIfAborted();
     return (async function* () {
       signal.throwIfAborted();
@@ -21,7 +23,8 @@ export function createAgentAdapterNativeProcess(
           yield { kind: 'exit' as const, code: exitCode };
           return;
         }
-        if (!isLivenessWarning(value)) yield { kind: 'record' as const, value };
+        if (!isLivenessWarning(value))
+          yield { kind: 'record' as const, value: redactRecord ? redactRecord(value) : value };
       }
       yield { kind: 'exit' as const, code: signal.aborted ? null : 0 };
     })();

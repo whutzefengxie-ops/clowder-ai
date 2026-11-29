@@ -84,6 +84,7 @@ import {
 } from '../config/cat-config-loader.js';
 import { getCatModel } from '../config/cat-models.js';
 import { reconcileCatRegistry } from '../config/cat-registry-reconciliation.js';
+import { assertClaudeAdapterAccount } from '../config/claude-token-account.js';
 import { assertNativeCodexAccountReady } from '../config/codex-account-binding.js';
 import { configEventBus, createChangeSetId } from '../config/config-event-bus.js';
 import { getConfiguredMemberWindowSetting, resolveContextCapacity } from '../config/context-capacity.js';
@@ -114,7 +115,11 @@ import {
   setRuntimeOverride,
 } from '../config/session-strategy-overrides.js';
 import type { InvocationCapacitySnapshot } from '../domains/cats/services/agents/invocation/invocation-capacity-snapshot.js';
-import { agyAdapterRef, codexAdapterRef } from '../domains/plugin/declared/agent-adapter-official-clients.js';
+import {
+  agyAdapterRef,
+  claudeAdapterRef,
+  codexAdapterRef,
+} from '../domains/plugin/declared/agent-adapter-official-clients.js';
 import { resolveActiveProjectRoot } from '../utils/active-project-root.js';
 import { saveSpan } from '../utils/member-save-diagnostics.js';
 import { findMonorepoRoot } from '../utils/monorepo-root.js';
@@ -722,6 +727,8 @@ async function validateAccountBindingOrThrow(
     if (!accountRef?.trim()) throw new Error('请为 AGY 插件成员选择受管 AGY OAuth 账号。');
   }
   const codexAdapter = client === 'acp' && options?.agentProvider === codexAdapterRef;
+  const claudeAdapter = client === 'acp' && options?.agentProvider === claudeAdapterRef;
+  if (claudeAdapter) client = 'anthropic';
   if (codexAdapter) {
     client = 'openai';
     if (!accountRef?.trim()) throw new Error('请为 Codex 插件成员选择 Codex 账号。');
@@ -747,8 +754,10 @@ async function validateAccountBindingOrThrow(
   if (agyAdapter && (runtimeProfile.client !== 'google' || runtimeProfile.authType !== 'oauth' || !runtimeProfile.agy))
     throw new Error('请为 AGY 插件成员选择受管 AGY OAuth 账号。');
   if (codexAdapter && runtimeProfile.client !== 'openai') throw new Error('请为 Codex 插件成员选择 Codex 账号。');
+  if (claudeAdapter) assertClaudeAdapterAccount(runtimeProfile);
   if (
     options?.nativeTool &&
+    !(claudeAdapter && runtimeProfile.claude) &&
     runtimeProfile.authType === 'oauth' &&
     trimmedAccountRef !== builtinAccountIdForClient(client)
   ) {
