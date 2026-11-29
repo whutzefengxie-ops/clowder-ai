@@ -106,6 +106,29 @@ test('the reviewed Codex local archive can detect without gaining account or pro
   }
 });
 
+test('the reviewed Claude Code local archive can detect without gaining account or process authority', () => {
+  const request = {
+    pluginId: 'official.agent-claude-code',
+    contributionId: 'claude-code',
+    pluginInstanceId: 'pi_claude_code_local',
+    packageDigest: 'sha512-wAnbBIcOb73/KLMGObk5ltJb8pVyIeeDA7z0147e87r7oJD/odCcg6hfSVjYOeztB8/8GMtCxtSGTrLbJcGiEQ==',
+    packageProvenance: { kind: 'local-archive', packageName: '@clowder-ai/agent-claude-code' },
+    activationSignal: new AbortController().signal,
+    action: 'detect',
+  };
+  assert.deepEqual(Object.keys(grantAgentAdapterNativeRuntime(request) ?? {}), ['inspect']);
+  for (const mismatch of [
+    { packageDigest: 'sha512-other' },
+    { contributionId: 'other' },
+    { packageProvenance: { kind: 'local-directory', packageName: request.packageProvenance.packageName } },
+    { packageProvenance: { kind: 'local-archive', packageName: '@other/agent-claude-code' } },
+    { action: 'openSession' },
+    { action: 'startTurn' },
+  ]) {
+    assert.equal(grantAgentAdapterNativeRuntime({ ...request, ...mismatch }), undefined);
+  }
+});
+
 test('quota authorization requires the selected account generation and fixed terminal input', async (t) => {
   const request = {
     pluginId: 'official.agent-kimi',

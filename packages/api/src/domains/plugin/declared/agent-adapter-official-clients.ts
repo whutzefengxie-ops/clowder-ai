@@ -19,6 +19,10 @@ const approvedLocalArchiveDigests = new Map([
     'official.agent-codex',
     'sha512-PELJjju5nFEhNNWzHwWR7CFnSz8/CU0BJUkomNMf6n8uf7ENUnOXRwMR/JU4NUcuKQEXKRtR8XJBZhseiyhoSA==',
   ],
+  [
+    'official.agent-claude-code',
+    'sha512-wAnbBIcOb73/KLMGObk5ltJb8pVyIeeDA7z0147e87r7oJD/odCcg6hfSVjYOeztB8/8GMtCxtSGTrLbJcGiEQ==',
+  ],
 ]);
 
 export const officialNativeClients = [
