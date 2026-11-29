@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
 // @vitest-environment node
 import { readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
