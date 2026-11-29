@@ -2,8 +2,53 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { waitForNativeReady } from './native-team-startup-ready.mjs';
+
+async function matchesSegmentId(handle, id) {
+  const buffer = Buffer.alloc(128);
+  const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+  const header = /^\[[^\]\r\n]{24}\] \[desktop\] Managed desktop\.log segment ([0-9a-f-]{36})\n/.exec(
+    buffer.toString('utf8', 0, bytesRead),
+  );
+  return header?.[1] === id;
+}
+
+async function readLaunchEvents(logRoot, startedAt) {
+  const entries = (await fs.readdir(logRoot, { withFileTypes: true })).filter((entry) => entry.isFile());
+  const archives = entries
+    .flatMap(({ name }) => {
+      const match = /^desktop\.log\.([1-9]\d{0,14})\.([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.log$/.exec(name);
+      return match ? [{ name, sequence: Number(match[1]), id: match[2] }] : [];
+    })
+    .sort((a, b) => a.sequence - b.sequence);
+  const logs = entries.some((entry) => entry.name === 'desktop.log')
+    ? [...archives, { name: 'desktop.log' }]
+    : archives;
+  const prefix = '[api-startup-read-ahead] ';
+  const events = [];
+  for (const { name, id } of logs) {
+    const handle = await fs.open(path.join(logRoot, name), 'r');
+    try {
+      if ((await handle.stat()).mtimeMs < startedAt) continue;
+      if (id && !(await matchesSegmentId(handle, id))) continue;
+      const lines = createInterface({
+        input: handle.createReadStream({ encoding: 'utf8', start: 0, autoClose: false }),
+        crlfDelay: Infinity,
+      });
+      for await (const line of lines) {
+        const time = /^\[([^\]]+)\]/.exec(line)?.[1];
+        if (Date.parse(time) >= startedAt && line.includes(prefix)) {
+          events.push(JSON.parse(line.slice(line.indexOf(prefix) + prefix.length)));
+        }
+      }
+    } finally {
+      await handle.close();
+    }
+  }
+  return events;
+}
 
 // Explicit installed-artifact lane, never a default fixture or model simulation.
 // Observes the exact launch's durable output; does not start an app or warm files
@@ -28,15 +73,7 @@ test(
         .digest('hex'),
       manifest.entrySha256,
     );
-    const log = await fs.readFile(path.join(launch.instance, 'data/logs/desktop.log'), 'utf8');
-    const prefix = '[api-startup-read-ahead] ';
-    const events = log
-      .split('\n')
-      .filter((line) => {
-        const time = /^\[([^\]]+)\]/.exec(line)?.[1];
-        return Date.parse(time) >= Date.parse(launch.started) && line.includes(prefix);
-      })
-      .map((line) => JSON.parse(line.slice(line.indexOf(prefix) + prefix.length)));
+    const events = await readLaunchEvents(path.join(launch.instance, 'data/logs'), Date.parse(launch.started));
     assert.equal(events.length, 1, 'Exactly one API read-ahead result belongs to this launch');
     const [actual] = events;
     assert.equal(actual.status, 'ready', 'A healthy API fallback cannot pass performance-fix acceptance');
