@@ -24,6 +24,7 @@ import { type RequestStageTracker, trackStage } from '../../../utils/request-sta
 import type { PluginInventoryStore } from '../host-inventory/ports.js';
 import type { PluginInventorySnapshot } from '../host-inventory/types.js';
 import { MEMORY_PLUGIN_ID } from '../host-surface/memory-plugin-host.js';
+import type { OfficialPluginReleaseFence } from '../official-package-installer.js';
 import type { PluginAddressedTargets } from './addressing/plugin-addressed-targets.js';
 import { connectorPermissionsProjection } from './connector-settings.js';
 import {
@@ -65,6 +66,7 @@ export interface PluginManagerMutationResult {
 }
 
 export interface PluginManagerInstallPort {
+  retainedRelease?(pluginId: string): Promise<OfficialPluginReleaseFence | undefined>;
   install(input: {
     readonly request: PluginManagerInstallRequest;
     readonly candidate?: PluginManagerCatalogCandidate;
@@ -411,12 +413,17 @@ export class PluginManagerService {
         revision: target.addressRevision,
         ...(target.icon ? { icon: target.icon } : {}),
       };
+    const retainedRollback =
+      detail.artifact === 'installed' && detail.source.kind === 'catalog'
+        ? await this.options.installer?.retainedRelease?.(pluginId)
+        : undefined;
     const configurationFields = await this.options.configuration?.fields(pluginId);
     return {
-      plugin:
-        configurationFields === undefined
-          ? detail
-          : { ...detail, configFields: configurationFields.map((field) => structuredClone(field)) },
+      plugin: {
+        ...detail,
+        ...(retainedRollback && { retainedRollback }),
+        ...(configurationFields && { configFields: configurationFields.map((field) => structuredClone(field)) }),
+      },
       catalog: result.response.catalog,
     };
   }
