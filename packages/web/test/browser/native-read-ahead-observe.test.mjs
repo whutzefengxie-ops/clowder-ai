@@ -6,8 +6,15 @@ import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { waitForNativeReady } from './native-team-startup-ready.mjs';
 
-async function matchesSegmentId(handle, id) {
-  const buffer = Buffer.alloc(128);
+const archiveHeaderBytes = 128;
+// One active segment, four archives, and four extra header probes at the writer's defaults.
+const launchLogByteBudget = 5 * 32 * 1024 * 1024 + 4 * archiveHeaderBytes;
+
+async function matchesSegmentId(handle, { name, id }, size, reserve) {
+  if (!id) return true;
+  const headerBytes = Math.min(archiveHeaderBytes, size);
+  reserve(headerBytes, name);
+  const buffer = Buffer.alloc(headerBytes);
   const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
   const header = /^\[[^\]\r\n]{24}\] \[desktop\] Managed desktop\.log segment ([0-9a-f-]{36})\n/.exec(
     buffer.toString('utf8', 0, bytesRead),
@@ -28,13 +35,25 @@ async function readLaunchEvents(logRoot, startedAt) {
     : archives;
   const prefix = '[api-startup-read-ahead] ';
   const events = [];
-  for (const { name, id } of logs) {
+  let remaining = launchLogByteBudget;
+  const reserve = (bytes, name) => {
+    assert.ok(
+      bytes <= remaining,
+      `Startup log read budget exceeded before ${name} (${launchLogByteBudget} bytes total)`,
+    );
+    remaining -= bytes;
+  };
+  for (const log of logs) {
+    const { name } = log;
     const handle = await fs.open(path.join(logRoot, name), 'r');
     try {
-      if ((await handle.stat()).mtimeMs < startedAt) continue;
-      if (id && !(await matchesSegmentId(handle, id))) continue;
+      const { mtimeMs, size } = await handle.stat();
+      if (mtimeMs < startedAt || size === 0) continue;
+      if (!(await matchesSegmentId(handle, log, size, reserve))) continue;
+      // Preserve the exactly-once check by rejecting over-budget logs instead of silently clipping them.
+      reserve(size, name);
       const lines = createInterface({
-        input: handle.createReadStream({ encoding: 'utf8', start: 0, autoClose: false }),
+        input: handle.createReadStream({ encoding: 'utf8', start: 0, end: size - 1, autoClose: false }),
         crlfDelay: Infinity,
       });
       for await (const line of lines) {
