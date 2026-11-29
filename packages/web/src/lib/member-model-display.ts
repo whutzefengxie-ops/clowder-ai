@@ -50,13 +50,18 @@ export function memberModelValueLabel(
   return label !== value ? `${label} · ${english ? 'Model ID' : '模型 ID'}` : value;
 }
 
+const DSH_DESKTOP_ADAPTER_REF = 'plugin:official.agent-dsh/dsh';
+
 export function isDshMember(
   cat: Pick<CatData, 'clientId' | 'acp' | 'agentProvider'>,
   runtimes: readonly RuntimeChoice[] = [],
 ) {
-  const agentProvider = cat.agentProvider !== undefined ? cat.agentProvider : cat.acp?.agentProvider;
-  if (agentProvider || cat.clientId !== 'acp' || !cat.acp || (cat.acp.transport ?? 'stdio') !== 'stdio') return false;
+  if (cat.clientId !== 'acp' || !cat.acp || (cat.acp.transport ?? 'stdio') !== 'stdio') return false;
   const acp = cat.acp;
+  const agentProvider = cat.agentProvider !== undefined ? cat.agentProvider : acp.agentProvider;
+  // The official DSH adapter is the only provider binding the Host exposes as a DSH Desktop member (#258). A
+  // generic plugin that still carries an old dsh launch is not the DSH member; only an unbound native launch is.
+  if (agentProvider) return agentProvider === DSH_DESKTOP_ADAPTER_REF;
   if (isDshLauncher(acp.command, acp.startupArgs)) return true;
   // Both profile discovery and setup support are backend-verified, including supported --patch launches.
   return runtimes.some(

@@ -40,6 +40,63 @@ const CLAUDE_MEMBER = {
   mentionPatterns: ['@sonnet'],
 };
 
+const PLUGIN_DSH_ID = 'dsh-plugin-acceptance-1129';
+/** The official DSH plugin hosts the Desktop adapter; the member keeps the real dsh launch. */
+const PLUGIN_DSH_MEMBER = {
+  id: PLUGIN_DSH_ID,
+  nickname: 'DSH 插件验收',
+  name: 'DSH 插件验收',
+  clientId: 'acp',
+  carrier: 'acp',
+  configurationSource: 'native_tool',
+  agentProvider: 'plugin:official.agent-dsh/dsh',
+  configurationRevision: 'plugin-1',
+  defaultModel: DSH_STORED,
+  cliEffort: '',
+  mentionPatterns: ['@dsh-plugin-acceptance-1129'],
+  acp: { command: DSH_COMMAND, startupArgs: DSH_ARGS, transport: 'stdio' },
+};
+
+const NATIVE_DSH_RUNTIME = {
+  id: 'dsh',
+  label: 'DSH',
+  clientId: 'acp',
+  dshDesktop: true,
+  installed: true,
+  models: [],
+  acp: { command: DSH_COMMAND, startupArgs: ['--profile', 'acp'], transport: 'stdio' },
+  form: {
+    clientId: 'acp',
+    carrier: 'acp',
+    acpCommand: DSH_COMMAND,
+    // The discovered tool row carries the template launch, never a member's --patch arguments.
+    acpStartupArgs: '--profile acp',
+    acpTransport: 'stdio',
+    defaultModel: '',
+    accountRef: '',
+  },
+};
+/** A discovered/undiscovered adapter runtime for the official DSH plugin member. */
+function adapterRuntime(discovered: boolean, command = DSH_COMMAND) {
+  return {
+    ...NATIVE_DSH_RUNTIME,
+    id: 'plugin:official.agent-dsh/dsh',
+    discoveredId: 'plugin:official.agent-dsh/dsh',
+    dshDesktop: discovered,
+    acp: {
+      ...NATIVE_DSH_RUNTIME.acp,
+      ...(discovered
+        ? { command }
+        : { agentProvider: 'plugin:official.agent-dsh/dsh', command: 'plugin-agent', startupArgs: [] }),
+    },
+    form: {
+      ...NATIVE_DSH_RUNTIME.form,
+      acpAgentProvider: 'plugin:official.agent-dsh/dsh',
+      ...(discovered ? { acpCommand: command } : { acpCommand: 'plugin-agent', acpStartupArgs: '' }),
+    },
+  };
+}
+
 const CODE_MEMBER = {
   acp: undefined as { command: string; startupArgs: string[]; transport: string } | undefined,
   id: 'codex',
@@ -84,9 +141,22 @@ type BootOptions = {
   effort?: string;
   /** Which client the detail page opens for the Fast state cases. */
   client?: 'dsh' | 'codex-oauth' | 'codex-api-key' | 'claude';
+  /** Runtime choices the PDL reads; defaults to the discovered native DSH Desktop. */
+  runtimes?: unknown[];
+  /** Extra member fixtures (e.g. a non-DSH declarative plugin client). */
+  cats?: unknown[];
 };
 
-function boot({ catalog, route = 'members', param = '', fast = '', effort = '', client = 'dsh' }: BootOptions) {
+function boot({
+  catalog,
+  route = 'members',
+  param = '',
+  fast = '',
+  effort = '',
+  client = 'dsh',
+  runtimes,
+  cats,
+}: BootOptions) {
   const requested: string[] = [];
   const heldKeys = new Set<string>();
   const projectionNeeded = new Set<string>();
@@ -109,6 +179,7 @@ function boot({ catalog, route = 'members', param = '', fast = '', effort = '', 
     cliEffort: string;
     mentionPatterns: string[];
     acp?: { command: string; startupArgs: string[]; transport: string };
+    agentProvider?: string | null;
     configurationRevision?: string;
     accountRef?: string;
   };
@@ -117,7 +188,7 @@ function boot({ catalog, route = 'members', param = '', fast = '', effort = '', 
     acpCommand: cat.acp?.command ?? '',
     acpStartupArgs: cat.acp ? cat.acp.startupArgs.join(' ') : '',
     acpTransport: cat.acp?.transport ?? 'stdio',
-    acpAgentProvider: null,
+    acpAgentProvider: cat.agentProvider ?? null,
     cliConfigArgs: [],
     codexSpeed: cat.id === DSH_ID || cat.id === 'codex' ? fast : '',
     cliEffort: cat.id === DSH_ID ? effort : '',
@@ -136,34 +207,25 @@ function boot({ catalog, route = 'members', param = '', fast = '', effort = '', 
           }
         : cat;
   const settings = {
-    cats: [DSH_MEMBER, CODE_MEMBER, CLAUDE_MEMBER].map((cat) => ({ ...opened(cat), form: memberForm(opened(cat)) })),
-    runtimes: [
-      {
-        id: 'dsh',
-        label: 'DSH',
-        clientId: 'acp',
-        dshDesktop: true,
-        installed: true,
-        models: [],
-        acp: { command: DSH_COMMAND, startupArgs: ['--profile', 'acp'], transport: 'stdio' },
-        form: {
-          clientId: 'acp',
-          carrier: 'acp',
-          acpCommand: DSH_COMMAND,
-          // The discovered tool row carries the template launch, never a member's --patch arguments.
-          acpStartupArgs: '--profile acp',
-          acpTransport: 'stdio',
-          defaultModel: '',
-          accountRef: '',
-        },
-      },
-    ],
-    dshMembers: [DSH_MEMBER.id],
+    cats: [
+      DSH_MEMBER,
+      CODE_MEMBER,
+      CLAUDE_MEMBER,
+      PLUGIN_DSH_MEMBER,
+      ...((cats as FixtureMember[] | undefined) ?? []),
+    ].map((cat) => ({
+      ...opened(cat),
+      form: memberForm(opened(cat)),
+    })),
+    runtimes: (runtimes as (typeof NATIVE_DSH_RUNTIME)[] | undefined) ?? [NATIVE_DSH_RUNTIME],
+    dshMembers: [DSH_MEMBER.id, PLUGIN_DSH_ID],
     accounts: [
       { id: 'codex-oauth', displayName: 'Codex OAuth', authType: 'oauth', builtin: true },
       { id: 'codex-api-key', displayName: 'Codex key', authType: 'api_key', builtin: true },
     ],
     clients: [],
+    // The Host ships the plugin client libraries; the plugin-bound member reads them on the detail form.
+    libraries: [],
     strategies: [],
     codex: {},
     owner: { name: 'co-creator', mentionPatterns: ['@co-creator'], color: {} },
@@ -533,4 +595,141 @@ it('member edits use the event choice for picks and honor ordinary input with a 
     context,
   );
   expect(draftModel()).toBe('');
+});
+
+it('list row names a plugin-hosted DSH member route instead of the raw tuple', async () => {
+  const { context, settle } = boot({
+    catalog: LIVE_DSH_CATALOG,
+    runtimes: [NATIVE_DSH_RUNTIME, adapterRuntime(true)],
+  });
+  await settle();
+  await settle();
+  const rows = runInContext('VM.members().rows', context) as { id: string; model: string; savedModel: string }[];
+  const plugin = rows.find((row) => row.id === PLUGIN_DSH_ID);
+  // The official DSH plugin member keeps the same stored route as the native one; the card must decode it.
+  expect(plugin?.model).toBe('deepseek-flash · deepseek-official');
+  expect(plugin?.model).not.toContain('["');
+  expect(plugin?.savedModel).toBe(DSH_STORED);
+});
+
+it('detail page reads a plugin-hosted DSH member through its bound adapter', async () => {
+  const { context, settle, requested } = boot({
+    catalog: LIVE_DSH_CATALOG,
+    route: 'member',
+    param: PLUGIN_DSH_ID,
+    runtimes: [NATIVE_DSH_RUNTIME, adapterRuntime(true)],
+  });
+  await settle();
+  await settle();
+  // The catalog is read for the bound adapter ref, never the same-command native Desktop.
+  expect(
+    requested.some((body) => {
+      const request = JSON.parse(body);
+      return request.dshDesktop === true && request.runtimeId === 'plugin:official.agent-dsh/dsh';
+    }),
+  ).toBe(true);
+  expect(requested.some((body) => JSON.parse(body).runtimeId === 'dsh')).toBe(false);
+  const detail = runInContext('VM.member()', context) as {
+    form: {
+      modelDisplay: string;
+      d: { model: string };
+      speedOn: boolean;
+      speedUnreported: boolean;
+      preferences: { modelSource?: string; effortUnset?: boolean; effortLabel?: string };
+    };
+  };
+  expect(detail.form.modelDisplay).toBe('DeepSeek-V4.1-Flash · deepseek-official');
+  expect(detail.form.d.model).toBe(DSH_STORED);
+  expect(detail.form.preferences.modelSource).toBe('member');
+  // A tool-wide effort is not the member's; with no member effort it reads 未设置 like the native member.
+  expect(detail.form.preferences.effortUnset).toBe(true);
+  expect(detail.form.preferences.effortLabel).toBeUndefined();
+  // DSH reports no Fast tier: 未报告, and no editable toggle.
+  expect(detail.form.speedOn).toBe(false);
+  expect(detail.form.speedUnreported).toBe(true);
+});
+
+it('plugin-hosted DSH member keeps its stored label when the bound adapter is not discovered', async () => {
+  const { context, settle, requested } = boot({
+    catalog: LIVE_DSH_CATALOG,
+    route: 'member',
+    param: PLUGIN_DSH_ID,
+    runtimes: [NATIVE_DSH_RUNTIME, adapterRuntime(false)],
+  });
+  await settle();
+  await settle();
+  // Never borrow the same-command native Desktop: no catalog is read for an undiscovered bound adapter.
+  expect(requested.some((body) => JSON.parse(body).dshDesktop === true)).toBe(false);
+  const detail = runInContext('VM.member()', context) as {
+    form: { modelDisplay: string; d: { model: string }; preferences: { catalog: unknown } };
+  };
+  // The stored route stays readable; no foreign candidates are offered.
+  expect(detail.form.modelDisplay).toBe('deepseek-flash · deepseek-official');
+  expect(detail.form.d.model).toBe(DSH_STORED);
+  expect(detail.form.preferences.catalog).toBeNull();
+});
+
+it('does not offer an official DSH adapter whose saved launch moved to another path', async () => {
+  const moved = 'D:/DSH/resources/runtime/cli/bin/dsh.cmd';
+  const { context, settle, requested } = boot({
+    catalog: LIVE_DSH_CATALOG,
+    route: 'member',
+    param: PLUGIN_DSH_ID,
+    runtimes: [NATIVE_DSH_RUNTIME, adapterRuntime(true, moved)],
+  });
+  await settle();
+  await settle();
+  // The save still requires the member's saved launch; a same-ref runtime at another path is not the source.
+  expect(requested.some((body) => JSON.parse(body).dshDesktop === true)).toBe(false);
+  const detail = runInContext('VM.member()', context) as {
+    form: { modelDisplay: string; preferences: { catalog: unknown } };
+  };
+  expect(detail.form.modelDisplay).toBe('deepseek-flash · deepseek-official');
+  expect(detail.form.preferences.catalog).toBeNull();
+});
+
+it.each([
+  'plugin:official.agent-codex/codex',
+  'plugin:official.agent-claude-code/claude-code',
+  'plugin:official.agent-kimi/kimi',
+  'plugin:official.agent-agy/agy',
+])('keeps a non-DSH declarative plugin catalog on its ref (%s)', async (ref) => {
+  const member = {
+    id: 'plugin-client-1',
+    nickname: 'Plugin Client',
+    name: 'Plugin Client',
+    clientId: 'acp',
+    carrier: 'acp',
+    configurationSource: 'native_tool',
+    agentProvider: ref,
+    defaultModel: 'plugin-model',
+    cliEffort: '',
+    mentionPatterns: ['@plugin-client-1'],
+    acp: { command: 'plugin-agent', startupArgs: [] as string[], transport: 'stdio' },
+  };
+  const runtime = {
+    ...NATIVE_DSH_RUNTIME,
+    id: ref,
+    dshDesktop: false,
+    acp: { agentProvider: ref, command: 'plugin-agent', startupArgs: [] as string[] },
+    form: {
+      ...NATIVE_DSH_RUNTIME.form,
+      acpAgentProvider: ref,
+      acpCommand: 'plugin-agent',
+      acpStartupArgs: '',
+    },
+  };
+  const { context, settle, requested } = boot({
+    catalog: null,
+    route: 'member',
+    param: 'plugin-client-1',
+    runtimes: [NATIVE_DSH_RUNTIME, runtime],
+    cats: [member],
+  });
+  await settle();
+  await settle();
+  // A declarative plugin that is not the official DSH adapter keeps its own ref catalog.
+  expect(requested.some((body) => JSON.parse(body).ref === ref)).toBe(true);
+  const detail = runInContext('VM.member()', context) as { form: { d: { model: string } } };
+  expect(detail.form.d.model).toBe('plugin-model');
 });
