@@ -791,6 +791,7 @@ function bindPluginSpaces() {
     );
   };
   A.pluginRetainedRollback = function (d) {
+    if (ops[d.k] === 'rollback') return;
     const plugin = placementData().pluginDetails[d.k];
     if (!plugin?.retainedRollback || plugin.source.kind !== 'catalog') return;
     const path = '/api/plugin-manager/plugins/install';

@@ -8202,6 +8202,10 @@ it(
       displayName: plugin.displayName,
     };
     const calls: unknown[] = [];
+    let releaseOffer = () => {};
+    const pendingOffer = new Promise<void>((resolve) => {
+      releaseOffer = resolve;
+    });
     const { dom, w } = await boot(undefined, undefined, undefined, {}, (port) => {
       const original = port.get;
       port.get = async (path, params) =>
@@ -8213,7 +8217,9 @@ it(
       port.post = async (path, _params, body) => {
         expect(path).toBe('/api/plugin-manager/plugins/install');
         calls.push(body);
-        if ([1, 2, 4].includes(calls.length))
+        const call = calls.length;
+        if (call === 1) await pendingOffer;
+        if ([1, 2, 4].includes(call))
           throw Object.assign(new Error('Review retained release'), {
             status: 409,
             code: 'ARCHIVE_REPLACEMENT_CONFIRMATION_REQUIRED',
@@ -8230,7 +8236,10 @@ it(
       const button = () => w.document.querySelector('[data-act="pluginRetainedRollback"]');
       expect(button()).not.toBeNull();
       button().click();
+      button().click();
+      releaseOffer();
       await w.__settled();
+      expect(calls).toHaveLength(1);
       expect(w.eval('S.dialog.kind')).toBe('pluginRetainedRollback');
       expect(w.document.querySelector('[role="dialog"]').textContent).toContain(retained.version);
       expect(w.document.querySelector('[role="dialog"]').textContent).toContain(version);
