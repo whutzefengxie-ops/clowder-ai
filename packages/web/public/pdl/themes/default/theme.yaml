@@ -27229,6 +27229,7 @@ pdl:
       blocks: []
     file.body:
       vm: filePage
+      loading: t:common.loading
       error:
         of: $.readError
         map:

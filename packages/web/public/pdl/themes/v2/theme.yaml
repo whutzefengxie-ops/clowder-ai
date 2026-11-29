@@ -24929,6 +24929,7 @@ pdl:
       bare: true
     file.body:
       vm: filePage
+      loading: t:common.loading
       error:
         of: $.readError
         map:

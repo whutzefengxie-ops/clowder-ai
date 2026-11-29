@@ -1168,6 +1168,7 @@ describe('#2067 follow-up fixes across default and v2 themes', () => {
         await select(pptx.path);
         // The tab already names the PPTX, but the last snapshot still belongs to the PDF.
         expect(evalIn('projectFiles[S.panel].p')).toBe(pptx.path);
+        expect(panel().textContent).toContain('加载中…');
         expect.soft(openButton()?.dataset.path).toBeUndefined();
         expect.soft(panel().textContent).not.toContain(pdf.mime);
         expect.soft(panel().textContent).not.toContain('205.4 KB');
