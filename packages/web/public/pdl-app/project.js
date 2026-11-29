@@ -429,9 +429,10 @@ function bindProject() {
   VM.filePage = function () {
     const selected = projectFiles[S.panel];
     let model = filePage();
+    // The requested tab can switch before the host publishes that file's snapshot.
+    if (selected && (model?.filePath !== selected.p || model.worktreeId !== selected.w)) model = null;
     if (inlineXlsx(selected)) {
-      if (model?.filePath !== selected.p || model.worktreeId !== selected.w)
-        model = { path: selected.p, name: selected.p.split('/').pop(), filePath: selected.p, worktreeId: selected.w };
+      model ??= { path: selected.p, name: selected.p.split('/').pop(), filePath: selected.p, worktreeId: selected.w };
       if (model.load !== 'error') model = Object.assign({}, model, { inlineXlsx: true, documentFrame: null });
     }
     const docs = documentModels();

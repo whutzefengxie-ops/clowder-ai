@@ -1132,8 +1132,60 @@ describe('#2067 follow-up fixes across default and v2 themes', () => {
       }
     });
 
+    it(`waits for the selected Office file before rendering its metadata and actions (${themeId})`, async () => {
+      const { dom, w, evalIn } = await bootConsole(themeId);
+      const pdf = { path: 'office-samples/report.pdf', mime: 'application/pdf', size: 210368, app: 'WPS PDF' };
+      const pptx = {
+        path: 'office-samples/deck.pptx',
+        mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        size: 30598,
+        app: 'WPS Office',
+      };
+      const bench = fixtureWorkbenchSource();
+      const publish = ({ path, mime, size, app }: typeof pdf) => {
+        w.clowderChat.pushProject({
+          workbench: {
+            ...bench,
+            opened: { worktreeId: 'wt', file: { path, mime, size, binary: true } },
+            fileInfo: {
+              scope: JSON.stringify(['wt', path]),
+              info: { local: true, canOpen: true, defaultApplication: app },
+            },
+          },
+        });
+        evalIn('render(true)');
+      };
+      const select = (path: string) => evalIn('A.wsFile({ p: ' + JSON.stringify(path) + ', w: "wt" })');
+      const panel = () => w.document.querySelector('aside.panel .panel-body:not(.layer-covered)');
+      const openButton = () => panel()?.querySelector('button[data-act="fileAction"][data-op="open"]');
+      try {
+        w.clowderChat.pushProject({ workbench: bench });
+        await select(pdf.path);
+        publish(pdf);
+        expect(openButton()?.dataset.path).toBe(pdf.path);
+        expect(panel().textContent).toContain(pdf.mime);
+
+        await select(pptx.path);
+        // The tab already names the PPTX, but the last snapshot still belongs to the PDF.
+        expect(evalIn('projectFiles[S.panel].p')).toBe(pptx.path);
+        expect.soft(openButton()?.dataset.path).toBeUndefined();
+        expect.soft(panel().textContent).not.toContain(pdf.mime);
+        expect.soft(panel().textContent).not.toContain('205.4 KB');
+        expect.soft(panel().querySelector('iframe[src*="report.pdf"]')).toBeNull();
+
+        publish(pptx);
+        expect(openButton()?.dataset.path).toBe(pptx.path);
+        expect(openButton()?.textContent).toContain(pptx.app);
+        expect(panel().textContent).toContain(pptx.mime);
+      } finally {
+        await w.__settled();
+        dom.window.close();
+      }
+    });
+
     it(`preserves #2031 documentFrame wiring and marks tall PDF/PPTX frames in workbench (${themeId})`, async () => {
       const { w, evalIn } = await bootConsole(themeId);
+      const panel = () => w.document.querySelector('aside.panel .panel-body:not(.layer-covered)');
       const benchBase = {
         ...fixtureWorkbenchSource(),
         workspace: {
@@ -1178,7 +1230,7 @@ describe('#2067 follow-up fixes across default and v2 themes', () => {
       await evalIn(`A.wsFile({ p: 'deck.pptx', w: 'wt' })`);
       pushOpened('deck.pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation', 'slides', 1);
       evalIn(`render(true)`);
-      const pptxFrame = w.document.querySelector('aside.panel iframe') as HTMLIFrameElement | null;
+      const pptxFrame = panel().querySelector('iframe') as HTMLIFrameElement | null;
       expect(pptxFrame).not.toBeNull();
       expect(pptxFrame?.getAttribute('src')).toBe('/workspace-document?worktreeId=wt&path=deck.pptx');
       expect(pptxFrame?.classList.contains('tall')).toBe(true);
@@ -1192,7 +1244,7 @@ describe('#2067 follow-up fixes across default and v2 themes', () => {
       await evalIn(`A.wsFile({ p: 'report.pdf', w: 'wt' })`);
       pushOpened('report.pdf', 'application/pdf', 'pages', 1);
       evalIn(`render(true)`);
-      const pdfFrame = w.document.querySelector('aside.panel iframe') as HTMLIFrameElement | null;
+      const pdfFrame = panel().querySelector('iframe') as HTMLIFrameElement | null;
       expect(pdfFrame).not.toBeNull();
       expect(pdfFrame?.getAttribute('src')).toBe('/workspace-document?worktreeId=wt&path=report.pdf');
       expect(pdfFrame?.classList.contains('tall')).toBe(true);
@@ -1204,13 +1256,13 @@ describe('#2067 follow-up fixes across default and v2 themes', () => {
       await evalIn(`A.wsFile({ p: 'spec.docx', w: 'wt' })`);
       pushOpened('spec.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'pages', 1);
       evalIn(`render(true)`);
-      expect(w.document.querySelector('aside.panel iframe')).toBeNull();
-      const editBtn = w.document.querySelector('aside.panel [data-act="fileOffice"]') as HTMLButtonElement | null;
+      expect(panel().querySelector('iframe')).toBeNull();
+      const editBtn = panel().querySelector('[data-act="fileOffice"]') as HTMLButtonElement | null;
       expect(editBtn).not.toBeNull();
       expect(editBtn?.textContent?.trim()).toBe('协作编辑');
       editBtn!.click();
       evalIn(`render(true)`);
-      const docxFrame = w.document.querySelector('aside.panel iframe') as HTMLIFrameElement | null;
+      const docxFrame = panel().querySelector('iframe') as HTMLIFrameElement | null;
       expect(docxFrame?.getAttribute('src')).toBe('/workspace-document?worktreeId=wt&path=spec.docx');
       expect(docxFrame?.classList.contains('tall')).toBe(true);
     });
