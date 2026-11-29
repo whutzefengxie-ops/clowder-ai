@@ -37,6 +37,9 @@ async function boot(
   ) => void,
   readPluginInventory: () => unknown[] | Promise<unknown[]> = () => plugins,
   configureWindow?: (window: Window) => void,
+  readPluginIndex = (pluginId: string): { fragment: object | null } => ({
+    fragment: pluginId === 'startup.plugin' ? { id: 'startup-plugin' } : null,
+  }),
 ) {
   const dom = new JSDOM('<!doctype html><div id="app"></div>', {
     url: 'https://pdl.test/',
@@ -85,8 +88,8 @@ async function boot(
     if (name === '/api/config/chat-background') return { threads: {} };
     if (name === '/api/config/chat-background/images') return { images: [] };
     if (name === '/api/plugin-manager/plugins') return { plugins: await readPluginInventory() };
-    if (name === '/api/plugin-manager/pdl/startup.plugin/index') return { fragment: { id: 'startup-plugin' } };
-    if (name.startsWith('/api/plugin-manager/pdl/') && name.endsWith('/index')) return { fragment: null };
+    const pluginIndex = /^\/api\/plugin-manager\/pdl\/([^/]+)\/index$/.exec(name);
+    if (pluginIndex) return readPluginIndex(decodeURIComponent(pluginIndex[1]));
     if (name === '/api/dossier') return { meta: { dossierCoverage: 0, totalCats: 0, totalModels: 0 }, modelGroups: [] };
     if (name === '/api/capabilities') return { skills: [], mcps: [] };
     if (name === '/api/skills') return { skills: [] };
@@ -431,7 +434,7 @@ it.each([
       const cause = Object.assign(new Error('manifest read failed'), { name: test.failure });
       throw Object.assign(new Error(cause.message, { cause }), { name: 'PdlReadError' });
     }
-    return { fragments: { [plugin.pluginId]: { id: 'startup-plugin' } } };
+    return [plugin];
   });
   try {
     expect(attempts).toBe(test.reads);
@@ -444,26 +447,28 @@ it.each([
 });
 
 it('skips three identical inventory redraws and redraws when a theme entry changes', async () => {
-  const plugin = { pluginId: 'dev.inventory', displayName: 'Inventory test', artifact: 'installed', intent: 'enabled' };
+  let plugin = {
+    pluginId: 'dev.inventory',
+    displayName: 'Inventory test',
+    artifact: 'installed',
+    intent: 'enabled',
+    packageDigest: 'initial-archive',
+  };
   const plugins = [plugin];
   let title = 'Initial entry';
-  const { dom, w, get, errors } = await boot(plugins, undefined, () => ({
-    fragments: plugins.length
-      ? {
-          [plugin.pluginId]: {
-            id: 'inventory-test',
-            inserts: [
-              {
-                id: 'inventory',
-                anchor: 'panel.tools',
-                at: 'inside',
-                node: { title, open: { node: 'test.inventory' } },
-              },
-            ],
-            views: { 'test.inventory': { type: 'frame', src: 'https://tool.test/inventory/' } },
-          },
-        }
-      : {},
+  const { dom, w, get, errors } = await boot(plugins, undefined, undefined, undefined, () => ({
+    fragment: {
+      id: 'inventory-test',
+      inserts: [
+        {
+          id: 'inventory',
+          anchor: 'panel.tools',
+          at: 'inside',
+          node: { title, open: { node: 'test.inventory' } },
+        },
+      ],
+      views: { 'test.inventory': { type: 'frame', src: 'https://tool.test/inventory/' } },
+    },
   }));
   const render = vi.spyOn(w, 'render');
   const redraws = () => render.mock.calls.filter(([keep]) => !keep).length;
@@ -482,6 +487,8 @@ it('skips three identical inventory redraws and redraws when a theme entry chang
     expect(redraws()).toBe(0);
 
     title = 'Updated entry';
+    plugin = { ...plugin, packageDigest: 'updated-archive' };
+    plugins[0] = plugin;
     await refresh();
     expect(entry()?.title).toBe(title);
     expect(redraws()).toBe(1);
