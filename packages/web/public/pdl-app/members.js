@@ -266,10 +266,14 @@ function bindMembers() {
             configurationSource: c.configurationSource,
             name: c.nickname || c.displayName,
             handle: c.mentionPatterns[0],
-            model: preferences.model,
+            // A stored DSH route is an opaque tuple; the card shows its readable form. `savedModel` keeps the
+            // exact value the member stores, and the catalog label belongs to the hover card and settings page.
+            model: savedDshMember(c.form, c.id) ? dshRouteLabel(preferences.model) : preferences.model,
+            savedModel: preferences.model,
             modelLabel: preferences.modelLabel,
             modelSource: preferences.modelSource,
             modelStatus: preferences.catalog && preferences.catalog.defaultModelStatus,
+            ...memberTuning(preferences, savedDshMember(c.form, c.id), c.form),
             on: enabled(c),
             availability: projectMemberAvailability(c.id),
             cloud: carrier(c) === 'cloud',
@@ -353,6 +357,46 @@ function bindMembers() {
   function isDshDraft(state, runtime = selectedRuntime(state.form)) {
     return runtime?.dshDesktop || savedDshBinding(state) || (!state.id && dshTemplate(state.form));
   }
+  // A stored DSH route is an opaque ACP [provider, model] tuple. The page reads `模型 · provider` — the order the
+  // settings fixture and every picker use — and the raw tuple never reaches a person. Must stay identical to
+  // packages/web/src/lib/dsh-model-label.ts, which the React surfaces use; this runtime cannot import it.
+  function dshRouteLabel(value) {
+    if (typeof value !== 'string' || value.charAt(0) !== '[') return value;
+    try {
+      const route = JSON.parse(value);
+      return Array.isArray(route) &&
+        route.length === 2 &&
+        route[0] &&
+        route[1] &&
+        typeof route[0] === 'string' &&
+        typeof route[1] === 'string'
+        ? route[1] + ' · ' + route[0]
+        : value;
+    } catch (error) {
+      return value;
+    }
+  }
+  function preferencesVM(cloud, f, catalogState, poolDefault, id) {
+    if (cloud) return null;
+    const preferences = memberPreferences(f, catalogState, poolDefault);
+    return Object.assign(preferences, memberTuning(preferences, savedDshMember(f, id), f));
+  }
+  // A tool-wide default effort or Fast describes the tool, not the member. Only DSH has such fleet defaults to
+  // disown; every other client keeps reporting its own source, including an account-level one.
+  function memberTuning(preferences, isDsh, f) {
+    const memberEffort = preferences.effortSource === 'member';
+    const owned = !isDsh || memberEffort;
+    // Fast is a member-recorded request tier (`cli.serviceTier`). Only Codex OAuth can store one, so elsewhere a
+    // value is legacy state, not an editable member setting. A missing value is neither Standard nor Fast.
+    const memberFast = !!f?.codexSpeed;
+    return {
+      effortLabel: owned ? preferences.effortLabel : undefined,
+      effortSource: owned ? preferences.effortSource : undefined,
+      effortUnset: !memberEffort,
+      fastKnown: memberFast,
+      fastUnset: !memberFast,
+    };
+  }
   const catalogs = new Map();
   // The model a catalog is read for: the one the form had, then each committed model (change: blur, Enter, a picked
   // candidate) — typing alone doesn't read.
@@ -374,6 +418,19 @@ function bindMembers() {
         }))
     );
   }
+  // A member the host already identified as DSH keeps its own ACP runtime: its saved launch carries `--patch`,
+  // so it can never match a template runtime by exact startup args.
+  function savedDshMember(f, id) {
+    return (
+      !!id &&
+      !!meta &&
+      !!meta.dshMembers &&
+      meta.dshMembers.indexOf(id) !== -1 &&
+      f.clientId === 'acp' &&
+      f.carrier === 'acp' &&
+      !f.acpAgentProvider
+    );
+  }
   function runtimeCatalogState(f = draft().form, id = draft().id, runtime = selectedRuntime(f)) {
     const state = id && draft();
     const saved = state && f === state.form && savedDshBinding(state);
@@ -389,18 +446,22 @@ function bindMembers() {
               (dshTemplate(f) || (saved && row.form.acpCommand === f.acpCommand)),
           ));
     if (desktop && !desktop.installed) return null;
-    if (!runtime && !f.acpAgentProvider && !desktop) return null;
+    if (!runtime && !f.acpAgentProvider && !desktop && !savedDshMember(f, id)) return null;
     // Manual or draft entries are not discovered tools: their models are entered by hand, nothing to read.
     if (!f.acpAgentProvider && /^(manual|draft):/.test(runtime?.id)) return null;
     if (!catalogModels.has(f)) commitModel(f);
+    const memberDsh = !desktop && savedDshMember(f, id);
     const request = desktop
       ? { runtimeId: desktop.discoveredId || desktop.id, dshDesktop: true, refresh: false }
       : Object.assign(
-          f.acpAgentProvider ? { ref: f.acpAgentProvider } : { runtimeId: runtime.id, catId: id || undefined },
+          f.acpAgentProvider
+            ? { ref: f.acpAgentProvider }
+            : { runtimeId: memberDsh ? 'acp:' + id : runtime.id, catId: id || undefined },
           {
             accountRef: f.accountRef || undefined,
             model: catalogModels.get(f) || undefined,
-            customStartup: !!f.cliConfigArgs.length,
+            // A DSH member's launch args are managed by the Desktop patch, not typed by hand: never "custom".
+            customStartup: memberDsh ? false : !!f.cliConfigArgs.length,
             refresh: false,
           },
         );
@@ -479,8 +540,13 @@ function bindMembers() {
         catalogRead: !!catalogState,
         acpMaxDefault: poolDefault,
         model: f.defaultModel,
-        modelLabel: f.defaultModel,
+        // Without a catalog the stored route is still readable; the raw tuple stays only in `model`.
+        modelLabel: dshRouteLabel(f.defaultModel),
         modelSource: f.defaultModel ? 'member' : undefined,
+        // The catalog only supplies effort labels and selectable options; a stored value is evidence on its own,
+        // so an explicit cli.effort must still read as the member's own even when no catalog arrived.
+        effortLabel: f.cliEffort || undefined,
+        effortSource: f.cliEffort ? 'member' : undefined,
       };
     const selected = catalog.models.find(function (m) {
       return m.value === f.defaultModel;
@@ -500,7 +566,11 @@ function bindMembers() {
       selectedModel: selected,
       model: f.defaultModel || catalog.defaultModel,
       effort: f.cliEffort || (selectedEffort ? catalog.selectedEffort : catalog.defaultEffort),
-      modelLabel: selected ? selected.label : f.defaultModel || catalog.defaultModelLabel || catalog.defaultModel,
+      modelLabel: selected
+        ? selected.label
+        : f.defaultModel
+          ? dshRouteLabel(f.defaultModel)
+          : catalog.defaultModelLabel || dshRouteLabel(catalog.defaultModel),
       effortLabel: effortOption
         ? effortOption.label
         : f.cliEffort ||
@@ -695,6 +765,10 @@ function bindMembers() {
       runtime = selectedRuntime(f),
       desktop = meta.runtimes.find((row) => row.dshDesktop && !row.acp?.agentProvider),
       isDsh = isDshDraft(state, runtime),
+      // Fast is a Codex/DSH request tier. Only Codex OAuth can store cli.serviceTier (hub-cat-editor.payload.ts);
+      // every other applicable binding shows the recorded value read-only, or 未报告 when it recorded none.
+      fastApplicable = isDsh || f.clientId === 'openai',
+      fastEditable = !isDsh && f.clientId === 'openai' && !!account && account.authType === 'oauth' && f.carrier !== 'acp',
       savedLaunch = savedDshBinding(state) ? f : state.dshBinding,
       legacyDsh =
         savedLaunch && !/\/resources\/runtime\/cli\/bin\/dsh\.cmd$/i.test(savedLaunch.acpCommand.replaceAll('\\', '/')),
@@ -825,9 +899,18 @@ function bindMembers() {
                 !['ready', 'refreshable'].includes(a.agyLoginStatus)),
           };
         }),
-      preferences: cloud
-        ? null
-        : memberPreferences(f, catalogState, runtime ? runtime.acpMaxDefault : client && client.acpMaxDefault),
+      preferences: preferencesVM(
+        cloud,
+        f,
+        catalogState,
+        runtime ? runtime.acpMaxDefault : client && client.acpMaxDefault,
+        state.id,
+      ),
+      // `d.model` stays the exact value a save writes; this is what the control shows the person.
+      modelDisplay: cloud
+        ? cat && cat.defaultModel
+        : memberPreferences(f, catalogState, runtime ? runtime.acpMaxDefault : client && client.acpMaxDefault)
+            .modelLabel,
       dshSetupError:
         catalogState?.request.dshDesktop && (catalogState.value?.message || catalogState.load === 'error')
           ? tcOr('runtime.dshSetupError.' + catalogState.value?.message, 'runtime.dshSetupError.default')
@@ -867,7 +950,12 @@ function bindMembers() {
       handleLock: cloud ? cat.mentionPatterns[0] : d.aliases.length === 1 ? d.aliases[0] : '',
       ctxDirty: !!state.strategy && JSON.stringify(state.strategy) !== JSON.stringify(state.strategyOriginal),
       hybrid: d.ctxStrat === 'hybrid',
-      speedOn: f.clientId === 'openai' && !!account && account.authType === 'oauth' && f.carrier !== 'acp',
+      // Exactly one of three states, and none at all for clients that have no Fast: editable only where the save
+      // path can write it (Codex OAuth), otherwise the recorded tier read-only, otherwise 未报告.
+      speedOn: fastEditable,
+      speedReported: !fastEditable && fastApplicable && !!f.codexSpeed,
+      speedReportedLabel: f.codexSpeed || '',
+      speedUnreported: !fastEditable && fastApplicable && !f.codexSpeed,
       astra: /astra/.test(f.defaultModel),
       invalid: {},
       routing: null,
@@ -896,6 +984,7 @@ function bindMembers() {
       handle: cat.mentionPatterns[0],
       breed: cat.name,
       model: memberForm.cloud ? cat.defaultModel : memberForm.preferences.model,
+      modelLabel: memberForm.cloud ? cat.defaultModel : memberForm.preferences.modelLabel,
       modelSource: memberForm.cloud ? undefined : memberForm.preferences.modelSource,
       on: !cat.roster || cat.roster.available,
       is: { ok: !cat.roster || cat.roster.available },
@@ -968,7 +1057,12 @@ function bindMembers() {
     else if (key === 'cxSandbox' || key === 'cxApproval')
       state.shared[key === 'cxSandbox' ? 'sandboxMode' : 'approvalPolicy'] = e.target.value;
     else if (typeof state.form[key] === 'boolean') state.form[key] = e.target.value === 'true';
-    else state.form[key] = e.target.value;
+    else if (key === 'defaultModel') {
+      const { value, defaultValue, dataset } = e.target;
+      // The display label can replace the input value after typing or picking a provider/model route.
+      const renderedRoute = e.type === 'change' && value === defaultValue ? dataset.cur : undefined;
+      state.form[key] = e.detail?.comboValue ?? renderedRoute ?? value;
+    } else state.form[key] = e.target.value;
     if (e.type === 'change' && (key !== 'defaultModel' || listedModel(state.form))) commitModel(state.form);
     if (key === 'clientId' || key === 'carrier') state.form.acpAgentProvider = null;
     if (key === 'name') state.form.displayName = e.target.value;
