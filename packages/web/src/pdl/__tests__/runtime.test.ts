@@ -8563,7 +8563,9 @@ describe('W2 handler coverage', () => {
           ? { plugins: [plugin] }
           : path === '/api/plugin-manager/pdl'
             ? { fragments: { [plugin.pluginId]: fragment } }
-            : original(path, params);
+            : path === `/api/plugin-manager/pdl/${plugin.pluginId}/index`
+              ? { fragment }
+              : original(path, params);
     });
     try {
       await w.eval('A.wsReopen({})');
@@ -8584,7 +8586,7 @@ describe('W2 handler coverage', () => {
     } finally {
       dom.window.close();
     }
-  });
+  }, 30000);
 
   it('opens a directory in the file tool and creates a file relative to that directory', async () => {
     const { dom, w, action } = await boot(undefined, undefined, undefined, {

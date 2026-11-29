@@ -5,10 +5,9 @@ import type { KnowledgeDiscoverySource } from '../domains/memory/knowledge-disco
 import { documentDiscoverySource } from '../domains/memory/knowledge-document-source.js';
 import { readWorkspaceFilePreview } from '../domains/workspace/workspace-file-read.js';
 import { visibleMemoryCollections } from './memory-library-read.js';
-import { memoryDocumentPath } from './memory-search-document-source.js';
+import { isMemoryIndexSourcePath, memoryDocumentPath } from './memory-search-document-source.js';
 import {
   checkMemorySearchExecution,
-  isMemoryIndexPath,
   type MemorySearchGroup,
   type MemorySearchOptions,
   type MemorySearchQuery,
@@ -86,7 +85,8 @@ export async function searchMemoryDocuments(
     const observed = new Map<string, EvidenceItem>();
     const project = async (item: DocumentCandidate) => {
       checkMemorySearchExecution(execution);
-      if (isMemoryIndexPath(item.sourcePath ?? '') || /^(thread|session)$/.test(item.kind)) return null;
+      if ((await isMemoryIndexSourcePath(manifest, item.sourcePath ?? '')) || /^(thread|session)$/.test(item.kind))
+        return null;
       const canonical = await store.getByAnchor(item.anchor);
       if (
         !canonical ||

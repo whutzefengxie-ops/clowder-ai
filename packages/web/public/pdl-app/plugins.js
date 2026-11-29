@@ -14,9 +14,12 @@ function bindPluginSpaces() {
   const registered = {};
   let companion = { load: 'loading' };
   // The export view has no project data: no plugin identities to resolve.
+  const normalizePluginRows = function (rows) {
+    return Array.isArray(rows) ? rows : rows && Array.isArray(rows.plugins) ? rows.plugins : [];
+  };
   const pluginRows = function () {
     const settings = placementData();
-    return settings && settings.plugins ? settings.plugins.plugins : [];
+    return normalizePluginRows(settings && settings.plugins ? settings.plugins.plugins : []);
   };
   const mutationErrors = {};
   // Install / update / uninstall in flight, per plugin: the button itself shows it until the request settles.
@@ -165,6 +168,7 @@ function bindPluginSpaces() {
   }
   S.plugins = {};
   function receivePlugins(rows) {
+    rows = normalizePluginRows(rows);
     const previous = S.plugins;
     const next = Object.fromEntries(
       rows.map(function (plugin) {
@@ -243,8 +247,9 @@ function bindPluginSpaces() {
   async function readPlugins(startupAttempt) {
     if (chatPort.exportMids !== undefined) return; // the read-only export view has no plugin list
     let changed;
+    let actionRows;
     try {
-      await chatPort.action('settingsPluginsRead', {});
+      actionRows = await chatPort.action('settingsPluginsRead', {});
     } catch (error) {
       if (loaded) return; // A temporary inventory failure leaves the available entries usable.
       const transient = error?.name === 'PdlReadError' && ['TimeoutError', 'TypeError'].includes(error.cause?.name);
@@ -260,7 +265,8 @@ function bindPluginSpaces() {
       if (started && changed) render();
       return;
     }
-    const rows = pluginRows();
+    const actionList = normalizePluginRows(actionRows);
+    const rows = actionList.length ? actionList : pluginRows();
     changed = receivePlugins(rows) || load !== '';
     const installed = new Map(
       rows.filter((plugin) => plugin.artifact === 'installed').map((plugin) => [plugin.pluginId, plugin]),

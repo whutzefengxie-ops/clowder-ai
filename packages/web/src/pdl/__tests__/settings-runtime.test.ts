@@ -111,10 +111,12 @@ async function boot(
         : {},
   );
   const action = vi.fn<(name: string, args: Record<string, string>, element?: HTMLElement) => Promise<unknown>>(
-    async (name) =>
-      name === 'pushClientRead'
+    async (name) => {
+      if (name === 'settingsPluginsRead') return await readPluginInventory();
+      return name === 'pushClientRead'
         ? { isSupported: true, permission: 'granted', isSubscribed: false, worker: 'registered' }
-        : undefined,
+        : undefined;
+    },
   );
   let input = fixtureInput(data) as Record<string, unknown>;
   const port = {
