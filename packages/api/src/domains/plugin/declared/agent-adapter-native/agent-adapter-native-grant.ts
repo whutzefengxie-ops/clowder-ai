@@ -11,6 +11,7 @@ import { grantAgentAdapterAgy } from './agent-adapter-agy-native-grant.js';
 import { grantAgentAdapterClaudePrint } from './agent-adapter-claude-native-grant.js';
 import { grantAgentAdapterCodexExec } from './agent-adapter-codex-native-grant.js';
 import { grantAgentAdapterDshDesktop } from './agent-adapter-dsh-native-grant.js';
+import { grantKimiWorkspaceAcp } from './agent-adapter-kimi-acp-grant.js';
 import { grantAgentAdapterKimiPrint } from './agent-adapter-kimi-native-grant.js';
 
 export const grantAgentAdapterNativeRuntime: AgentAdapterRuntimeGrant = (request) => {
@@ -23,14 +24,19 @@ export const grantAgentAdapterNativeRuntime: AgentAdapterRuntimeGrant = (request
   if (!grant) return;
   if (grant.command === 'dsh') return grantAgentAdapterDshDesktop(request);
 
-  if (grant.command === 'agy' && ['openSession', 'startTurn', 'release'].includes(request.action))
+  if (grant.command === 'agy' && ['openSession', 'startTurn', 'cancel', 'release'].includes(request.action))
     return grantAgentAdapterAgy(request);
   if (grant.command === 'codex' && ['openSession', 'startTurn', 'release'].includes(request.action))
     return grantAgentAdapterCodexExec(request);
   if (grant.command === 'claude' && ['openSession', 'startTurn', 'release'].includes(request.action))
     return grantAgentAdapterClaudePrint(request);
-  if (grant.command === 'kimi' && ['openSession', 'startTurn', 'release'].includes(request.action))
-    return grantAgentAdapterKimiPrint(request);
+  if (grant.command === 'kimi' && ['openSession', 'startTurn', 'cancel', 'release'].includes(request.action)) {
+    const workspace = grantKimiWorkspaceAcp(request);
+    if (!workspace) return grantAgentAdapterKimiPrint(request);
+    if (workspace.acp && request.action === 'openSession')
+      return { ...grantAgentAdapterKimiPrint(request), acp: workspace.acp };
+    return workspace;
+  }
 
   if (request.action === 'quota' && request.account && grant.terminalCommand) {
     const { account } = request;

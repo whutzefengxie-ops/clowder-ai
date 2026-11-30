@@ -316,7 +316,10 @@ function bindMembers() {
       !!f.accountRef
     );
   }
+  const officialAgyAdapter = 'plugin:official.agent-agy/agy';
   function selectedRuntime(form) {
+    if (form.agyAcpEnabled && form.acpAgentProvider === officialAgyAdapter)
+      return meta.runtimes.find((row) => row.form.acpAgentProvider === officialAgyAdapter);
     return meta.runtimes.find(function (row) {
       return (
         row.form.clientId === form.clientId &&
@@ -1137,8 +1140,17 @@ function bindMembers() {
       render(true);
       return;
     }
-    Object.assign(state.form, pdlClone(runtime.form));
-    delete state.form.accountBindingMode;
+    if (
+      runtime.form.acpAgentProvider === officialAgyAdapter &&
+      state.form.clientId === 'google' &&
+      state.form.carrier === 'acp' &&
+      state.form.agyAcpEnabled
+    ) {
+      state.form.acpAgentProvider = runtime.form.acpAgentProvider;
+    } else {
+      Object.assign(state.form, pdlClone(runtime.form));
+      delete state.form.accountBindingMode;
+    }
     commitModel(state.form);
     render(true);
   };
