@@ -41,6 +41,10 @@ const approvedLocalArchiveOwners = new Map([
     'sha512-MsliivGPT8QcJmKhpekAT1nNksOC9Ndgx1C1kkvzWjeIL6mKXN3g6ZVA5XtxWr6O3BjRhQXg7hmt+8gv7FgLXA==',
     'official.agent-agy',
   ],
+  [
+    'sha512-MxS+2ASOVDBpjeqeX5hvZ68YiXsi1a/s6CghKRBV1d2K7y1/xSeUn/WEZvG8RkgUjItBKorndGVJ67Ju5lntyA==',
+    'official.agent-agy',
+  ],
 ]);
 
 export const officialNativeClients = [

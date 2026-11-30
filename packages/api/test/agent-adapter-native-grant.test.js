@@ -155,6 +155,12 @@ const reviewedClientArchives = [
     packageName: '@clowder-ai/agent-agy',
     digest: 'sha512-MsliivGPT8QcJmKhpekAT1nNksOC9Ndgx1C1kkvzWjeIL6mKXN3g6ZVA5XtxWr6O3BjRhQXg7hmt+8gv7FgLXA==',
   },
+  {
+    pluginId: 'official.agent-agy',
+    contributionId: 'agy',
+    packageName: '@clowder-ai/agent-agy',
+    digest: 'sha512-MxS+2ASOVDBpjeqeX5hvZ68YiXsi1a/s6CghKRBV1d2K7y1/xSeUn/WEZvG8RkgUjItBKorndGVJ67Ju5lntyA==',
+  },
 ];
 
 for (const reviewed of reviewedClientArchives) {
