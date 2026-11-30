@@ -6,6 +6,17 @@ export interface MemoryDataLocations {
   readonly eventDbPath: string;
   readonly globalDbPath: string;
   readonly tasteProjectRoot?: string;
+  readonly tasteOwnerUserId?: string;
+  readonly tastePublisherName?: string;
+  readonly projectIndex?: {
+    readonly docsRoot: string;
+    readonly ownerUserId: string;
+    readonly publishedRoot?: string;
+    readonly transcriptDataDir?: string;
+    readonly excludes?: string[];
+    readonly onIndexed?: () => void;
+    readonly listExcludedThreadIds?: () => Promise<string[]>;
+  };
 }
 
 export function resolveMemoryDataLocations(config: {

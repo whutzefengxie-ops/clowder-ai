@@ -92,67 +92,14 @@ test('failed catch-up leaves the HTTP service available and close cancels its re
   assert.equal(attempts, 1);
 });
 
-test('a pre-existing database or recovery sidecar prevents the fresh startup path', () => {
-  const root = mkdtempSync(join(tmpdir(), 'new-evidence-database-'));
-  const path = join(root, 'evidence.sqlite');
-  try {
-    assert.equal(isNewEvidenceDatabase(path), true);
-    assert.equal(isNewEvidenceDatabase(':memory:'), false);
-    writeFileSync(path + '-wal', '');
-    assert.equal(isNewEvidenceDatabase(path), false);
-    rmSync(path + '-wal');
-    writeFileSync(path, '');
-    assert.equal(isNewEvidenceDatabase(path), false);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('a blocked fresh document rebuild does not block HTTP and is drained before closing SQLite', async () => {
-  const app = Fastify();
-  const entered = deferred();
-  const stages = [];
-  app.get('/health', () => ({ ok: true }));
-  app.get('/api/non-memory', () => ({ value: 'visible' }));
-  app.addHook('onClose', async () => {
-    stages.push('sqlite-close');
-  });
-  registerThreadIndexCatchUp(
-    app,
-    {
-      async refreshThreadIndex() {
-        assert.fail('aborted documents must not start history catch-up');
-      },
-      startPassageEmbeddingWarmup() {
-        assert.fail('aborted documents must not start vector catch-up');
-      },
-    },
-    undefined,
-    async (signal) => {
-      assert.equal(app.server.listening, true);
-      entered.resolve();
-      await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
-      stages.push('documents-drained');
-      signal.throwIfAborted();
-    },
-  );
-  try {
-    const address = await app.listen({ port: 0, host: '127.0.0.1' });
-    await entered.promise;
-    assert.equal((await fetch(address + '/health')).status, 200);
-    assert.deepEqual(await (await fetch(address + '/api/non-memory')).json(), { value: 'visible' });
-  } finally {
-    await app.close();
-  }
-  assert.deepEqual(stages, ['documents-drained', 'sqlite-close']);
-});
-
-test('production keeps the existing database pass before the background listener', () => {
+test('the Host signals project index activation and never executes a startup scanner', () => {
   const source = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
-  assert.match(source, /isNewEvidenceDatabase\(evidenceDbPath\)[\s\S]*?openHostSchedulerDatabase\(evidenceDbPath\)/);
-  assert.match(source, /if \(!firstDocumentIndexPending\) \{\s*try \{\s*await rebuildDocuments\(\)/);
-  assert.match(source, /builder\.rebuild\(\{\s*deferThreadIndexing: true,\s*deferDocumentEmbedding: true,/);
-  assert.match(source, /registerThreadIndexCatchUp\(\s*app,\s*builder,/);
+  const factory = readFileSync(new URL('../src/domains/memory/factory.ts', import.meta.url), 'utf8');
+  assert.match(source, /onProjectIndexReady\(\(\) =>/);
+  assert.match(source, /projectIndex\(\{ kind: 'start' \}\)/);
+  assert.doesNotMatch(source, /registerProjectIndexStartup|indexBuilder\.rebuild\(|publishedDocuments\.start\(/);
+  assert.doesNotMatch(factory, /new IndexBuilder\(/);
+  assert.match(source, /registerThreadIndexCatchUp\(app, memoryServices\.indexBuilder,/);
 });
 
 test('vector catch-up warnings retain native timeout diagnostics instead of an empty error object', async () => {
@@ -187,5 +134,31 @@ test('vector catch-up warnings retain native timeout diagnostics instead of an e
     assert.equal(record.err?.code, 23);
   } finally {
     await app.close();
+  }
+});
+
+test('a retained plugin can rebuild documents before it supports the thread writer', async () => {
+  const { HostedProjectIndex } = await import('../dist/domains/memory/HostedProjectIndex.js');
+  const { SqliteEvidenceStore } = await import('../dist/domains/memory/SqliteEvidenceStore.js');
+  const { MemoryProviderCallError } = await import('../dist/domains/plugin/host-surface/memory-plugin-host.js');
+  const store = new SqliteEvidenceStore(':memory:');
+  await store.initialize();
+  try {
+    const index = new HostedProjectIndex(store, {
+      project: async () => ({ docsIndexed: 1, docsSkipped: 0, durationMs: 0 }),
+      sourceRoot: '.',
+      threadListFn: async () => [
+        { id: 'retained-thread', title: 'Retained history', lastActiveAt: 0, participants: [] },
+      ],
+      threadWriter: async () => {
+        throw new MemoryProviderCallError('not_started');
+      },
+    });
+    const before = store.getDb().prepare('SELECT total_changes()').pluck().get();
+    const result = await index.rebuild();
+    assert.equal(result.docsIndexed, 1);
+    assert.equal(store.getDb().prepare('SELECT total_changes()').pluck().get(), before);
+  } finally {
+    store.close();
   }
 });

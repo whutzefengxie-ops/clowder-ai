@@ -10,12 +10,33 @@ import {
 import { type EntityDispatchInput, entityOutputSchemas } from '@clowder-ai/plugin-memory-contract/entity';
 import { type EventDispatchInput, eventOutputSchemas } from '@clowder-ai/plugin-memory-contract/event';
 import {
+  INDEX_PROJECT_DOCUMENTS,
+  INDEX_THREADS_WRITE,
+  INDEX_VECTORS_COMMIT,
+  INDEX_VECTORS_FINISH,
+  INDEX_VECTORS_MAINTAIN,
+  INDEX_VECTORS_PREPARE,
   type MemoryIndexStatusRequest,
+  type MemoryIndexVectorsCommit,
+  type MemoryIndexVectorsFinish,
+  type MemoryIndexVectorsMaintain,
+  type MemoryIndexVectorsPrepare,
+  type MemoryProjectDocuments,
   type MemoryProjectIndexRequest,
+  type MemoryThreadIndexWrite,
   memoryIndexStatusResult,
 } from '@clowder-ai/plugin-memory-contract/maintenance';
 import { type MatterDispatchInput, matterOutputSchemas } from '@clowder-ai/plugin-memory-contract/matter';
-import { type ProfileDispatchInput, profileOutputSchemas } from '@clowder-ai/plugin-memory-contract/profile';
+import {
+  CAPSULE_APPROVAL_OPERATION,
+  type CapsuleApprovalRequest,
+  CORPUS_APPROVAL_OPERATION,
+  type CorpusApprovalRequest,
+  PRIMER_APPROVAL_OPERATION,
+  type PrimerApprovalRequest,
+  type ProfileDispatchInput,
+  profileOutputSchemas,
+} from '@clowder-ai/plugin-memory-contract/profile';
 import {
   type MemoryCueInvocationRequest,
   type MemoryRecallAnchorRequest,
@@ -31,7 +52,12 @@ import {
   memoryRecallStatsResult,
   memoryRecallTimelineResult,
 } from '@clowder-ai/plugin-memory-contract/recall';
-import { type TasteBrowseDispatchInput, tasteBrowseOutputSchemas } from '@clowder-ai/plugin-memory-contract/taste';
+import {
+  type TasteBrowseDispatchInput,
+  type TasteWriteDispatchInput,
+  tasteBrowseOutputSchemas,
+  tasteWriteOutputSchemas,
+} from '@clowder-ai/plugin-memory-contract/taste';
 import { z } from 'zod';
 import type { PersistRecallEvents } from '../../memory/recall-correlation-hook.js';
 import {
@@ -87,8 +113,17 @@ type MemoryDispatch =
   | EventDispatchInput
   | MemoryIndexStatusRequest
   | MemoryProjectIndexRequest
+  | MemoryProjectDocuments
+  | MemoryThreadIndexWrite
+  | MemoryIndexVectorsCommit
+  | MemoryIndexVectorsFinish
+  | MemoryIndexVectorsMaintain
+  | MemoryIndexVectorsPrepare
   | MatterDispatchInput
   | ProfileDispatchInput
+  | CapsuleApprovalRequest
+  | CorpusApprovalRequest
+  | PrimerApprovalRequest
   | MemoryCueInvocationRequest
   | MemoryRecallAnchorRequest
   | MemoryRecallCandidateRequest
@@ -96,14 +131,21 @@ type MemoryDispatch =
   | MemoryRecallPersistRequest
   | MemoryRecallStatsRequest
   | MemoryRecallTimelineRequest
-  | TasteBrowseDispatchInput;
+  | TasteBrowseDispatchInput
+  | TasteWriteDispatchInput;
 
 export async function callMemoryOwner<T>(
   provider: MemoryPluginHost,
   request: MemoryDispatch,
   schema: z.ZodType<T>,
   userId: string,
-  scope: { threadId?: string; invocationId?: string; privateOwnerAccess?: boolean; signal?: AbortSignal } = {},
+  scope: {
+    threadId?: string;
+    invocationId?: string;
+    privateOwnerAccess?: boolean;
+    signal?: AbortSignal;
+    assertCurrent?: () => void;
+  } = {},
 ): Promise<T> {
   const outcome = await provider.attempt(
     request,
@@ -113,7 +155,10 @@ export async function callMemoryOwner<T>(
       threadId: scope.threadId ?? 'default',
       memoryPrivateOwnerAccess: scope.privateOwnerAccess,
       invocationId: scope.invocationId ?? randomUUID(),
-      assertCurrent: async () => scope.signal?.throwIfAborted(),
+      assertCurrent: async () => {
+        scope.signal?.throwIfAborted();
+        scope.assertCurrent?.();
+      },
     },
     scope.signal,
   );
@@ -138,9 +183,18 @@ export class MemoryPluginHost {
   #nextActivation = 0;
   #pendingCalls = new Set<Promise<PluginInvocationOutcome>>();
   #rollbackDraining = false;
+  #projectIndexReady?: () => void;
   #binding?: {
     identity: { pluginInstanceId: string; pluginVersion: string; packageDigest: string; memoryActivation: number };
     actions: DeclaredActionSurface;
+    capsuleApproval: boolean;
+    corpusApproval: boolean;
+    primerApproval: boolean;
+    tasteWrite: boolean;
+    projectIndex: boolean;
+    threadIndex: boolean;
+    vectorIndex: boolean;
+    vectorMaintenance: boolean;
     ready: boolean;
   };
 
@@ -178,23 +232,44 @@ export class MemoryPluginHost {
         memoryActivation: ++this.#nextActivation,
       },
       actions,
+      capsuleApproval: offered.operations.includes(CAPSULE_APPROVAL_OPERATION),
+      corpusApproval: offered.operations.includes(CORPUS_APPROVAL_OPERATION),
+      primerApproval: offered.operations.includes(PRIMER_APPROVAL_OPERATION),
+      tasteWrite: Object.keys(tasteWriteOutputSchemas).every((operation) => offered.operations.includes(operation)),
+      projectIndex: offered.operations.includes(INDEX_PROJECT_DOCUMENTS),
+      threadIndex: offered.operations.includes(INDEX_THREADS_WRITE),
+      vectorMaintenance: offered.operations.includes(INDEX_VECTORS_MAINTAIN),
+      vectorIndex: [INDEX_VECTORS_COMMIT, INDEX_VECTORS_PREPARE, INDEX_VECTORS_FINISH].every((op) =>
+        offered.operations.includes(op),
+      ),
       ready: false,
     };
   }
 
   markReady(instanceId: string) {
     const binding = this.#binding;
-    if (binding?.identity.pluginInstanceId !== instanceId) return;
+    if (binding?.identity.pluginInstanceId !== instanceId || binding.ready) return;
     binding.ready = true;
     this.logger?.info(binding.identity, 'Memory plugin activated');
+    if (binding.projectIndex && !this.#rollbackDraining) this.#projectIndexReady?.();
   }
 
   deactivate(instanceId: string) {
-    if (this.#binding?.identity.pluginInstanceId === instanceId) this.#binding = undefined;
+    const binding = this.#binding;
+    if (binding?.identity.pluginInstanceId !== instanceId) return;
+    this.#binding = undefined;
+  }
+
+  onProjectIndexReady(listener: () => void): void {
+    this.#projectIndexReady = listener;
   }
 
   isReady() {
     return this.#binding?.ready === true;
+  }
+
+  canMaintainVectors() {
+    return this.#binding?.ready === true && this.#binding.vectorMaintenance && !this.#rollbackDraining;
   }
 
   searchDocuments(input: SearchInput, userId: string, signal?: AbortSignal) {
@@ -295,6 +370,7 @@ export class MemoryPluginHost {
     if (this.#rollbackDraining) {
       throw new OfficialPluginInstallError('MEMORY_ROLLBACK_BUSY', 'A memory rollback is already in progress');
     }
+    const previousBinding = this.#binding;
     this.#rollbackDraining = true;
     const timeout = new AbortController();
     try {
@@ -313,6 +389,8 @@ export class MemoryPluginHost {
     } finally {
       timeout.abort();
       this.#rollbackDraining = false;
+      if (this.#binding !== previousBinding && this.#binding?.ready && this.#binding.projectIndex)
+        this.#projectIndexReady?.();
     }
   }
 
@@ -322,7 +400,21 @@ export class MemoryPluginHost {
     searchSignal?: AbortSignal,
   ): Promise<PluginInvocationOutcome> {
     const binding = this.#binding;
-    if (!binding?.ready || this.#rollbackDraining) {
+    if (
+      !binding?.ready ||
+      this.#rollbackDraining ||
+      (request.operation === CAPSULE_APPROVAL_OPERATION && !binding.capsuleApproval) ||
+      (request.operation === CORPUS_APPROVAL_OPERATION && !binding.corpusApproval) ||
+      (request.operation === PRIMER_APPROVAL_OPERATION && !binding.primerApproval) ||
+      (Object.hasOwn(tasteWriteOutputSchemas, request.operation) && !binding.tasteWrite) ||
+      (request.operation === INDEX_PROJECT_DOCUMENTS && !binding.projectIndex) ||
+      (request.operation === INDEX_THREADS_WRITE && !binding.threadIndex) ||
+      (request.operation === INDEX_VECTORS_MAINTAIN && !binding.vectorMaintenance) ||
+      (!binding.vectorIndex &&
+        (request.operation === INDEX_VECTORS_COMMIT ||
+          request.operation === INDEX_VECTORS_PREPARE ||
+          request.operation === INDEX_VECTORS_FINISH))
+    ) {
       return Promise.resolve(invocationNotStarted(new Error('memory_unavailable')));
     }
     const { pluginInstanceId } = binding.identity;

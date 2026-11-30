@@ -8,6 +8,7 @@ import { InvocationRegistry } from '../src/domains/cats/services/agents/invocati
 import { SessionMutex } from '../src/domains/cats/services/agents/invocation/SessionMutex.js';
 import { approveProfileUpdate } from '../src/domains/cats/services/profile/approveProfileUpdate.js';
 import { FileProfileRepository } from '../src/domains/cats/services/profile/ProfileRepository.js';
+import type { ProfileApprovalWriter } from '../src/domains/cats/services/profile/write-profile-approval-step.js';
 import { MessageStore } from '../src/domains/cats/services/stores/ports/MessageStore.js';
 import { InMemoryProfileUpdateProposalStore } from '../src/domains/cats/services/stores/ports/ProfileUpdateProposalStore.js';
 import { registerCallbackAuthHook } from '../src/routes/callback-auth-prehandler.js';
@@ -67,6 +68,21 @@ async function propose(content: string, owner = 'capsule-owner') {
     },
   });
 }
+// This route fixture represents the provider's CAS. The real archive is exercised separately.
+const approveCapsule: ProfileApprovalWriter = async (owner, input) => {
+  const saved = store.get(input.proposalId);
+  assert.ok(saved);
+  assert.equal(owner, saved.createdBy);
+  assert.equal(input.beforeContent, saved.beforeContent);
+  assert.equal(input.afterContent, saved.afterContent);
+  assert.equal(input.expectedRevision, `sha256:${saved.baseContentHash}`);
+  if (input.step === 'content') {
+    if ((repository.readCapsule(owner)?.content ?? '') !== saved.beforeContent) return { outcome: 'stale_revision' };
+    mkdirSync(repository.profileDir(owner), { recursive: true });
+    writeFileSync(repository.capsulePath(owner), input.afterContent);
+  }
+  return { outcome: 'written' };
+};
 test('cat draft is owner-private and remains inactive until the existing approval flow commits it', async () => {
   const response = await propose('示例用户习惯先看图。');
   assert.equal(response.statusCode, 200, response.body);

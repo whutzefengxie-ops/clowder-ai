@@ -578,9 +578,23 @@ export function createDormantPluginRuntimeComposition(
       options.isDeclaredAgentProviderAvailable ?? (registry ? (reference) => registry.has(reference) : undefined),
     memoryHost: (record, pluginInstanceId, assertActivation) => {
       if (!options.memory || !isAdmittedMemoryPackage(record)) return undefined;
+      const data = options.memory.data;
+      const sources = options.memory.indexSources?.(assertActivation);
       return {
         memoryDatabase: { canonicalPath: options.memory.evidenceDbPath, storageFormat: 1 },
-        memoryData: options.memory.data,
+        memoryData: data?.projectIndex
+          ? {
+              ...data,
+              projectIndex: {
+                ...data.projectIndex,
+                listExcludedThreadIds: sources?.listExcludedThreadIds,
+                onIndexed: () => {
+                  assertActivation();
+                  data.projectIndex?.onIndexed?.();
+                },
+              },
+            }
+          : data,
         ...(options.memory.getSearchEmbedding
           ? {
               memoryEmbedding: createMemoryEmbeddingHost({
@@ -601,7 +615,7 @@ export function createDormantPluginRuntimeComposition(
               }),
             }
           : {}),
-        memoryIndexSources: options.memory.indexSources?.(assertActivation),
+        memoryIndexSources: sources,
         ...(memoryKvBacking && ownerChatSource
           ? {
               memoryThreadKv: createMemoryThreadKvPort({

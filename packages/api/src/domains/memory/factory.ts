@@ -2,19 +2,19 @@ import { deploymentDefaults } from '@cat-cafe/shared';
 // F102: Memory service factory — creates SQLite-backed memory services
 
 import { createHash } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { type MemoryDataLocations, resolveMemoryDataLocations } from '../../config/memory-data-locations.js';
+import type { VectorIndexWriter } from './commit-store-vectors.js';
 import { loadEntitySeeds, shouldSkipProposalEntity } from './entity-seeds.js';
 import { loadExternalCollections } from './external-collections.js';
 import { GlobalIndexBuilder } from './GlobalIndexBuilder.js';
-import { type ExcludeThreadIdsFn, IndexBuilder, type MessageListFn, type ThreadListFn } from './IndexBuilder.js';
+import { HostedProjectIndex, type ProjectIndexPort } from './HostedProjectIndex.js';
 import type {
   EmbedConfig,
   IEmbeddingService,
   IEvidenceStore,
-  IIndexBuilder,
   IKnowledgeResolver,
   IMarkerQueue,
   IMaterializationService,
@@ -26,6 +26,7 @@ import { LibraryCatalog } from './LibraryCatalog.js';
 import { MarkerQueue } from './MarkerQueue.js';
 import { MaterializationService } from './MaterializationService.js';
 import { MemoryEmbeddingLifecycle } from './MemoryEmbeddingLifecycle.js';
+import type { MessageListFn, ThreadIndexWriter, ThreadListFn } from './MemoryIndexMaintenance.js';
 import type { PassageVectorStore } from './PassageVectorStore.js';
 import { PublishedDocumentIndex } from './PublishedDocumentIndex.js';
 import { PublishedDocumentSource } from './PublishedDocumentSource.js';
@@ -47,7 +48,8 @@ export interface MemoryServices {
   markerQueue: IMarkerQueue;
   reflectionService: IReflectionService;
   knowledgeResolver: IKnowledgeResolver;
-  indexBuilder?: IIndexBuilder;
+  indexBuilder?: HostedProjectIndex;
+  projectIndexExcludes: string[];
   materializationService?: IMaterializationService;
   embeddingLifecycle: MemoryEmbeddingLifecycle;
   embeddingService?: IEmbeddingService;
@@ -87,8 +89,6 @@ export interface MemoryConfig {
   threadListFn?: ThreadListFn;
   /** Phase E-3: callback that returns messages for a given thread (passage indexing) */
   messageListFn?: MessageListFn;
-  /** Callback returning thread IDs to exclude from session digest indexing (e.g. game threads) */
-  excludeThreadIdsFn?: ExcludeThreadIdsFn;
   /** F-4: path to global knowledge SQLite (default: <dataDir>/global_knowledge.sqlite) */
   globalDbPath?: string;
   /** F-4: Skills root directory (default: ~/.claude/skills/) */
@@ -103,6 +103,9 @@ export interface MemoryConfig {
   includeRosterEntitySeeds?: boolean;
   /** F263: owner identity enabling local private profile/personal Collection bindings. */
   privateUserId?: string;
+  projectIndex?: ProjectIndexPort;
+  threadWriter?: ThreadIndexWriter;
+  vectorWriter?: VectorIndexWriter;
 }
 
 export function computeChildExcludes(parentRoot: string, children: Array<{ root: string }>): string[] {
@@ -129,7 +132,10 @@ export async function createMemoryServices(config: MemoryConfig): Promise<Memory
   const markersDir = config.markersDir ?? 'docs/markers';
   const embedConfig = resolveEmbedConfig(config.embed);
 
-  const store = new SqliteEvidenceStore(sqlitePath, undefined, { readDiagnostics: config.readDiagnostics });
+  const store = new SqliteEvidenceStore(sqlitePath, undefined, {
+    readDiagnostics: config.readDiagnostics,
+    vectorWriter: config.vectorWriter,
+  });
   await store.initialize();
   const stores = new Map<string, IEvidenceStore>();
   stores.set('project:cat-cafe', store);
@@ -180,18 +186,15 @@ export async function createMemoryServices(config: MemoryConfig): Promise<Memory
         store,
       )
     : undefined;
-  const indexBuilder = new IndexBuilder(
-    store,
-    docsRoot,
-    undefined,
-    config.transcriptDataDir,
-    config.threadListFn,
-    config.messageListFn,
-    config.excludeThreadIdsFn,
-    undefined,
-    childExcludes.length > 0 ? childExcludes : undefined,
-    publishedDocuments,
-  );
+  const indexBuilder = new HostedProjectIndex(store, {
+    project: config.projectIndex,
+    threadWriter: config.threadWriter,
+    documents: publishedDocuments,
+    sourceRoot: docsRoot,
+    transcriptDataDir: config.transcriptDataDir,
+    threadListFn: config.threadListFn,
+    messageListFn: config.messageListFn,
+  });
   const embeddingLifecycle = new MemoryEmbeddingLifecycle(store, indexBuilder, embedConfig, {
     requireLegacyConsumer: true,
     getDependentStores: () =>
@@ -212,6 +215,13 @@ export async function createMemoryServices(config: MemoryConfig): Promise<Memory
   let personalStore: SqliteEvidenceStore | undefined;
   let globalIndexBuilder: GlobalIndexBuilder | undefined;
   try {
+    if (globalPath !== ':memory:' && sqlitePath !== ':memory:') {
+      const primary = statSync(sqlitePath, { bigint: true });
+      const global = statSync(globalPath, { bigint: true, throwIfNoEntry: false });
+      if (global && global.dev === primary.dev && global.ino === primary.ino) {
+        throw new Error('Global knowledge must use a separate SQLite database');
+      }
+    }
     mkdirSync(dirname(globalPath), { recursive: true });
     globalStore = new SqliteEvidenceStore(globalPath);
     await globalStore.initialize();
@@ -282,7 +292,7 @@ export async function createMemoryServices(config: MemoryConfig): Promise<Memory
     now,
   });
 
-  if (embedConfig.embedMode !== 'off') await embeddingLifecycle.activate(embedConfig.embedMode);
+  if (!config.vectorWriter && embedConfig.embedMode !== 'off') await embeddingLifecycle.activate(embedConfig.embedMode);
 
   const knowledgeResolver = new KnowledgeResolver({ projectStore: store, globalStore, catalog, stores });
 
@@ -308,6 +318,7 @@ export async function createMemoryServices(config: MemoryConfig): Promise<Memory
     reflectionService,
     knowledgeResolver,
     indexBuilder,
+    projectIndexExcludes: childExcludes,
     materializationService,
     embeddingLifecycle,
     get embeddingService(): IEmbeddingService | undefined {
