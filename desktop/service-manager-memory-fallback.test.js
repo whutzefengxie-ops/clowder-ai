@@ -95,10 +95,10 @@ test('ordinary install fails closed when the port is held by a non-Redis process
   const root = tempRoot('occupied');
   const manager = managerFor(root);
   manager._isPortOpen = async () => true;
-  manager._verifyRedisPing = async () => false;
+  manager._probeRedisListener = async () => 'other';
   await assert.rejects(
     manager._startRedis(path.join(root, 'userdata')),
-    (error) => error.code === 'REDIS_UNAVAILABLE' && error.reason === 'port_in_use_non_redis',
+    (error) => error.code === 'DESKTOP_PORT_CONFLICT' && error.conflictingPorts[0] === 'redisPort',
   );
   assert.equal(manager.memoryMode, false);
   assert.equal(lastChildEnv(manager, root).MEMORY_STORE, undefined);
@@ -141,14 +141,31 @@ test('a failed parallel service keeps its identity when the other startup task i
   manager.startupAbort = new AbortController();
   const error = new Error('controlled API readiness failure');
   const { prepareStartupServices } = require('./startup-services');
-  await assert.rejects(prepareStartupServices({
-    controller: manager.startupAbort,
-    api: () => manager._runStartupService('API', 'api-port-ready', async () => { throw error; }),
-    web: (signal) => manager._runStartupService('Web', 'web-http-ready', () => new Promise((_resolve, reject) => {
-      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-    })),
-  }), (actual) => actual === error);
-  assert.deepEqual(events, [['API', 'starting'], ['Web', 'starting'], ['API', 'failed'], ['Web', 'cancelled']]);
+  await assert.rejects(
+    prepareStartupServices({
+      controller: manager.startupAbort,
+      api: () =>
+        manager._runStartupService('API', 'api-port-ready', async () => {
+          throw error;
+        }),
+      web: (signal) =>
+        manager._runStartupService(
+          'Web',
+          'web-http-ready',
+          () =>
+            new Promise((_resolve, reject) => {
+              signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+            }),
+        ),
+    }),
+    (actual) => actual === error,
+  );
+  assert.deepEqual(events, [
+    ['API', 'starting'],
+    ['Web', 'starting'],
+    ['API', 'failed'],
+    ['Web', 'cancelled'],
+  ]);
 });
 
 test('a one-launch consent file is consumed exactly once', async () => {

@@ -29,6 +29,7 @@ test('isolated desktop Redis probing, spawn and API env all use the same owned p
   };
   manager._commandExists = async () => true;
   manager._startProcess = (...args) => starts.push(args);
+  manager._probeRedisListener = async () => 'owned';
   manager._waitForPortWithFallback = async (port) => {
     probes.push(port);
     return true;
@@ -387,7 +388,12 @@ test('persistent profile gives a real API child G-compatible state paths and hos
       GEMINI_CLI_HOME: clientHome,
     });
     manager._isPortOpen = async () => true;
-    await assert.rejects(manager._startRedis(business), /Persistent Redis port 6399 is already occupied/);
+    manager._probeRedisListener = async (port, dataDir) => {
+      assert.equal(port, 6399);
+      assert.equal(dataDir, path.join(business, 'data', 'redis'));
+      return 'same';
+    };
+    await assert.rejects(manager._startRedis(business), /已有 Redis 正在使用本实例数据目录/);
   } finally {
     process.execPath = execPath;
     for (const [key, value] of previous) {
@@ -443,6 +449,7 @@ test(
       ]);
       const starts = [];
       manager._isPortOpen = async () => false;
+      manager._probeRedisListener = async () => 'owned';
       manager._commandExists = async () => true;
       manager._waitForPortWithFallback = async () => true;
       manager._startProcess = (...args) => starts.push(args);

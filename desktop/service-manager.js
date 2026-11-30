@@ -10,6 +10,8 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const { createDesktopLogger, resolveDesktopRuntime } = require('./runtime-config');
 const { createDesktopLogWriter } = require('./desktop-log-writer');
+const { probeRedisListener } = require('./redis-listener-ownership');
+const { requestOwnedServiceStop } = require('./owned-service-shutdown');
 const { initializeDesktopTemplate } = require('./desktop-template');
 const { prepareProjectMirrors } = require('./project-mirrors');
 const { waitForProjectMirrors } = require('./project-mirror-readiness');
@@ -41,7 +43,6 @@ const startupPaths = { API: '/health', Web: '/' };
 // on an in-memory store silently makes history and queued work non-durable.
 // Only an explicit user decision (see memory-fallback-consent.js) may degrade.
 const REDIS_UNAVAILABLE_MESSAGES = Object.freeze({
-  port_in_use_non_redis: 'Redis 端口已被其他程序占用，无法确认它是 Redis。请关闭占用该端口的程序后重新打开应用。',
   binary_missing: '未找到可用的 Redis（应用自带与系统 redis-server 均不可用）。请重新安装应用或恢复 Redis 后重试。',
   binary_unusable: '应用自带的 Redis 无法运行。请重新安装应用或修复 Redis 后重试。',
   start_failed: 'Redis 启动失败或未在预期时间内就绪。请查看日志后重试。',
@@ -152,6 +153,9 @@ class ServiceManager {
       onStartupStage,
       onStartupService,
       onUnexpectedExit,
+      startupDiagnostics,
+      previousRedisPort,
+      recoveredPorts = false,
       allowMemoryFallback = false,
       pluginNetworkFetch,
     },
@@ -164,12 +168,22 @@ class ServiceManager {
     this.onStartupStage = onStartupStage;
     this.onStartupService = onStartupService;
     this.onUnexpectedExit = onUnexpectedExit || (() => {});
+    this.startupDiagnostics = startupDiagnostics;
+    this.previousRedisPort = previousRedisPort;
+    this._probeRedisListener = probeRedisListener;
+    this.recoveredPorts = recoveredPorts;
     this.running = false;
     this.procs = {};
     this.memoryMode = false;
     // Explicit consent only: constructor option or startAll({ allowMemoryFallback }).
     this.allowMemoryFallback = allowMemoryFallback === true;
-    this.timeline = createStartupTimeline({ component: 'services', emit: log });
+    this.timeline = createStartupTimeline({
+      component: 'services',
+      emit: (entry) => {
+        log(entry);
+        this.startupDiagnostics?.record('desktop', entry);
+      },
+    });
     this.startupAbort = null;
     this.pluginNetworkFetch = pluginNetworkFetch;
     this.pluginNetworkBridge = null;
@@ -191,12 +205,22 @@ class ServiceManager {
   }
 
   async _runStartupService(name, phase, action) {
+    const service = name.toLowerCase();
+    this.startupDiagnostics?.serviceState(service, 'starting');
     this.onStartupService?.(name, 'starting');
     try {
       const result = await this.timeline.runPhase(phase, action);
+      this.startupDiagnostics?.serviceState(
+        service,
+        name === 'Redis' && this.memoryMode ? 'temporary-memory' : 'ready',
+      );
       if (name !== 'Redis' || !this.memoryMode) this.onStartupService?.(name, 'ready');
       return result;
     } catch (error) {
+      if (!this.startupAbort.signal.aborted) {
+        this.startupDiagnostics?.record(service, error.message);
+        error.failedService = service;
+      }
       this.onStartupService?.(name, this.startupAbort.signal.aborted ? 'cancelled' : 'failed');
       throw error;
     }
@@ -214,21 +238,35 @@ class ServiceManager {
     ];
     const occupied = await Promise.all(
       endpoints.map(async ([label, port]) => {
-        const listeners = await Promise.all([this._isPortOpen(port), this._isPortOpen(port, '::1')]);
-        return listeners.some(Boolean) ? `${label} ${port}` : null;
+        const listeners = await Promise.all(
+          ['127.0.0.1', '::1'].map(async (host) =>
+            (await this._isPortOpen(port, host))
+              ? probeStartupResponse(host, port, startupPaths[label], undefined, true)
+              : null,
+          ),
+        );
+        return listeners.some(Boolean)
+          ? { label: `${label} ${port}`, otherDesktop: listeners.includes('other-desktop') }
+          : null;
       }),
     );
     if (occupied.some(Boolean)) {
-      occupied.forEach((value, index) => {
-        if (value) this.onStartupService?.(endpoints[index][0], 'failed', '端口已被占用');
+      occupied.forEach((entry, index) => {
+        if (entry) this.onStartupService?.(endpoints[index][0], 'failed', '端口已被占用');
       });
-      throw occupiedDesktopPorts(occupied.filter(Boolean).join('、'));
+      const conflicts = occupied.some((entry) => entry?.otherDesktop)
+        ? undefined
+        : occupied.flatMap((entry, index) => (entry ? [index === 0 ? 'apiPort' : 'frontendPort'] : []));
+      throw occupiedDesktopPorts(
+        occupied
+          .filter(Boolean)
+          .map((entry) => entry.label)
+          .join('、'),
+        conflicts,
+      );
     }
-    const { instanceRoot, dataRoot } = resolveDesktopRuntime();
-    if ((instanceRoot || dataRoot) && (await this._isPortOpen(this.redisPort))) {
-      this.onStartupService?.('Redis', 'failed', '端口已被占用');
-      throw new Error(`${instanceRoot ? 'Isolated' : 'Persistent'} desktop port ${this.redisPort} is already occupied`);
-    }
+    if (resolveDesktopRuntime().instanceRoot && (await this._isPortOpen(this.redisPort)))
+      await this._checkRedisListener(this.redisPort, path.join(this._getUserDataDir(), 'data', 'redis'));
 
     // ---- Pre-flight checks ----
     const nodeExe = resolveNode(this.root);
@@ -283,11 +321,14 @@ class ServiceManager {
     this.startupAbort.signal.throwIfAborted();
     if (IS_WIN && !this.windowsPath) log('Windows PATH recovery unavailable; keeping the inherited PATH');
     await this._startPluginNetworkBridge();
+    this.onStartupStage?.('services');
     this.onStatus('Starting API and Web...');
     await prepareStartupServices({
       controller: this.startupAbort,
       api: (signal) =>
-        this._runStartupService('API', 'api-port-ready', () => this._startApiWithFallback(nodeExe, userDataDir, signal)),
+        this._runStartupService('API', 'api-port-ready', () =>
+          this._startApiWithFallback(nodeExe, userDataDir, signal),
+        ),
       web: (signal) =>
         this._runStartupService('Web', 'web-http-ready', async () => {
           this._startNextJs();
@@ -302,10 +343,13 @@ class ServiceManager {
       endpoints.map(async ([label, port]) => {
         if (!(await this._isPortOpen(port, '::1'))) return;
         const startupId = startupIds.get(this.procs[label.toLowerCase()]);
-        const outcome = await probeStartupResponse('::1', port, startupPaths[label], startupId);
+        const outcome = await probeStartupResponse('::1', port, startupPaths[label], startupId, true);
         if (outcome !== 'ready') {
           this.onStartupService?.(label, 'failed', '端口归属校验未通过');
-          throw occupiedDesktopPorts(`${label} ${port} (::1)`);
+          throw occupiedDesktopPorts(
+            `${label} ${port} (::1)`,
+            outcome === 'other-desktop' ? undefined : [label === 'API' ? 'apiPort' : 'frontendPort'],
+          );
         }
       }),
     );
@@ -315,7 +359,10 @@ class ServiceManager {
 
   assertStartupProcessesRunning() {
     this.startupAbort?.signal.throwIfAborted();
-    for (const [name, port] of [['API', this.apiPort], ['Web', this.frontendPort]]) {
+    for (const [name, port] of [
+      ['API', this.apiPort],
+      ['Web', this.frontendPort],
+    ]) {
       try {
         assertStartupProcess(this.procs[name.toLowerCase()], name, port, LOG_FILE);
       } catch (error) {
@@ -580,6 +627,26 @@ class ServiceManager {
     if (bridge) await bridge.close();
   }
 
+  async _checkRedisListener(port, dataDir, previousPort = false) {
+    const id = port === this.redisPort && startupIds.get(this.procs.redis);
+    const bundled = path.join(this.root, '.cat-cafe', 'redis', 'windows', 'redis-server.exe');
+    const disposition = await this._probeRedisListener(port, dataDir, this._protectedRedisDirectory, id, bundled);
+    if (disposition === 'owned') return;
+    if (disposition === 'external' || disposition === 'other') {
+      if (previousPort) return;
+      this.onStartupService?.('Redis', 'failed', '端口由其他程序或其他数据目录的 Redis 使用');
+      throw occupiedDesktopPorts(`Redis ${port}`, ['redisPort']);
+    }
+    const reason =
+      disposition === 'same'
+        ? '已有 Redis 正在使用本实例数据目录，无法确认由当前桌面管理。请切换到已有窗口，或正常关闭原实例后再重启。'
+        : disposition === 'protected'
+          ? 'Redis 需要授权，无法确认其数据目录。请先核实占用端口的实例，再正常关闭或更改其端口。'
+          : '无法确认占用方的数据目录和实例归属。请先核实原服务，再重新启动。';
+    this.onStartupService?.('Redis', 'failed', reason);
+    throw Object.assign(new Error(`Redis · 端口 ${port}：${reason}`), { failedService: 'redis' });
+  }
+
   async _startRedis(userDataDir) {
     // Windows:   .cat-cafe/redis/windows/redis-server.exe
     // macOS:     .cat-cafe/redis/darwin-{arm64|x64}/redis-server
@@ -593,21 +660,22 @@ class ServiceManager {
     const isolated = Boolean(instanceRoot);
     const fail = (reason) => new RedisUnavailableError(reason, this.redisPort, { allowMemoryOnce: !isolated });
 
-    // Already running — verify it is actually Redis
+    const redisDataDir = path.join(userDataDir, 'data', 'redis');
+    const lastEndpoint = path.join(userDataDir, 'data', 'desktop-redis-port');
+    const previousPorts = new Set(this.previousRedisPort ? [this.previousRedisPort] : []);
+    if (fs.existsSync(lastEndpoint)) {
+      const port = Number(fs.readFileSync(lastEndpoint, 'utf8'));
+      if (!Number.isInteger(port) || port < 1024 || port > 65535)
+        throw new Error('无法确认本实例上次使用的 Redis 端口。请查看桌面日志。');
+      previousPorts.add(port);
+    }
+    for (const port of previousPorts) {
+      if (port !== this.redisPort && (await this._isPortOpen(port)))
+        await this._checkRedisListener(port, redisDataDir, true);
+    }
     if (await this._isPortOpen(this.redisPort)) {
-      if (isolated || dataRoot)
-        throw new Error(`${isolated ? 'Isolated' : 'Persistent'} Redis port ${this.redisPort} is already occupied`);
-      const isRedis = await this._verifyRedisPing(this.redisPort);
-      if (isRedis) {
-        this.onStatus(`Redis already running on ${this.redisPort}`);
-        return;
-      }
-      log(`Port ${this.redisPort} occupied by non-Redis`);
-      if (this._memoryFallbackAllowed()) {
-        this._useMemoryStore('port_in_use_non_redis');
-        return;
-      }
-      throw fail('port_in_use_non_redis');
+      await this._checkRedisListener(this.redisPort, redisDataDir);
+      return;
     }
 
     const hasPortable = fs.existsSync(portableRedis);
@@ -623,14 +691,13 @@ class ServiceManager {
     }
 
     // Persist data to writable user directory so sessions survive app restart.
-    const redisDataDir = path.join(userDataDir, 'data', 'redis');
     let redisCmd = 'redis-server';
     // Cap maxclients to a conservative desktop value so Redis does not emit a
     // scary "Server can't set maximum open files" warning on low-ulimit systems
     // (e.g. packaged Windows installs where the default 10000 exceeds the
     // process file descriptor limit).  512 is far above local desktop needs.
     const redisArgs = [
-      ...(resolveDesktopRuntime().instanceRoot ? ['--bind', '127.0.0.1'] : []),
+      ...(isolated || this.previousRedisPort ? ['--bind', '127.0.0.1'] : []),
       '--port',
       String(this.redisPort),
       '--dir',
@@ -658,7 +725,16 @@ class ServiceManager {
       }
     }
 
+    const redisId = `clowder-${crypto.randomUUID()}`;
+    redisArgs.push('--syslog-ident', redisId);
     this._startProcess('redis', redisCmd, redisArgs, { cwd: redisCwd });
+    if (this.procs.redis) startupIds.set(this.procs.redis, redisId);
+    if (this.procs.redis?.pid) {
+      // Remember the child's endpoint while it starts so a later launch can check for a live writer.
+      const pending = lastEndpoint + '.' + process.pid + '.tmp';
+      fs.writeFileSync(pending, String(this.redisPort));
+      fs.renameSync(pending, lastEndpoint);
+    }
     const redisReady = await this._waitForPortWithFallback(this.redisPort, 'Redis', 'redis');
     if (!redisReady) {
       log('Redis failed to start');
@@ -674,6 +750,7 @@ class ServiceManager {
       }
       throw fail('start_failed');
     }
+    await this._checkRedisListener(this.redisPort, redisDataDir);
   }
 
   /** Memory store is reachable only through an explicit decision, never through a failure branch. */
@@ -748,7 +825,7 @@ class ServiceManager {
         webDir,
         String(this.frontendPort),
         String(this.apiPort),
-        resolveDesktopRuntime().instanceRoot ? '127.0.0.1' : '0.0.0.0',
+        resolveDesktopRuntime().instanceRoot || this.recoveredPorts ? '127.0.0.1' : '0.0.0.0',
       ],
       { cwd: webDir },
     );
@@ -805,9 +882,10 @@ class ServiceManager {
           }
         : {}),
       API_SERVER_PORT: String(this.apiPort),
+      ...(this.recoveredPorts ? { API_SERVER_HOST: '127.0.0.1' } : {}),
       FRONTEND_PORT: String(this.frontendPort),
       NEXT_PUBLIC_API_URL: `http://localhost:${this.apiPort}`,
-      ...(resolveDesktopRuntime().instanceRoot ? { FRONTEND_URL: `http://localhost:${this.frontendPort}` } : {}),
+      ...(instanceRoot || this.frontendPort !== 3003 ? { FRONTEND_URL: `http://localhost:${this.frontendPort}` } : {}),
       PROMPT_DEBUG: '1',
     };
 
@@ -903,16 +981,18 @@ class ServiceManager {
     const proc = spawn(cmd, args, {
       cwd: opts.cwd || this.root,
       env,
-      stdio: 'pipe',
+      stdio: startupId ? ['pipe', 'pipe', 'pipe', 'ipc'] : 'pipe',
       windowsHide: true,
     });
     if (startupId) startupIds.set(proc, startupId);
 
     proc.on('error', (err) => {
+      this.startupDiagnostics?.record(name, err.message);
       log(`[${name}] spawn error: ${err.message}`);
     });
 
     proc.on('exit', (code, signal) => {
+      this.startupDiagnostics?.exit(name, code, signal);
       log(`[${name}] exited: code=${code} signal=${signal}`);
       if (this.running && this.procs[name] === proc) {
         // The first lost dependency owns this incident; sibling exits only log.
@@ -921,6 +1001,8 @@ class ServiceManager {
       }
     });
 
+    this.startupDiagnostics?.observeOutput(name, proc.stdout, () => !this.running);
+    this.startupDiagnostics?.observeOutput(name, proc.stderr);
     proc.stdout?.on('data', (d) => log(`[${name}] ${d.toString().trim()}`));
     proc.stderr?.on('data', (d) => log(`[${name}] ERR: ${d.toString().trim()}`.slice(0, 500)));
 
@@ -944,30 +1026,6 @@ class ServiceManager {
     });
   }
 
-  _verifyRedisPing(port) {
-    return new Promise((resolve) => {
-      const sock = new net.Socket();
-      sock.setTimeout(1000);
-      let buffer = '';
-      sock.once('connect', () => {
-        sock.write('PING\r\n');
-      });
-      sock.on('data', (data) => {
-        buffer += data.toString();
-        if (buffer.includes('+PONG')) {
-          sock.destroy();
-          resolve(true);
-        }
-      });
-      sock.once('error', () => resolve(false));
-      sock.once('timeout', () => {
-        sock.destroy();
-        resolve(false);
-      });
-      sock.connect(port, '127.0.0.1');
-    });
-  }
-
   async _waitForHttpReady(port, label, signal = this.startupAbort?.signal) {
     const deadline = Date.now() + MAX_WAIT_MS;
     const proc = this.procs[label.toLowerCase()];
@@ -977,10 +1035,14 @@ class ServiceManager {
       signal?.throwIfAborted();
       assertStartupProcess(proc, label, port, LOG_FILE);
       attempts++;
-      const outcome = await probeStartupResponse('127.0.0.1', port, startupPaths[label], startupId);
+      const outcome = await probeStartupResponse('127.0.0.1', port, startupPaths[label], startupId, true);
       signal?.throwIfAborted();
       assertStartupProcess(proc, label, port, LOG_FILE);
-      if (outcome === 'foreign') throw occupiedDesktopPorts(`${label} ${port}`);
+      if (outcome === 'foreign' || outcome === 'other-desktop')
+        throw occupiedDesktopPorts(
+          `${label} ${port}`,
+          outcome === 'foreign' ? [label === 'API' ? 'apiPort' : 'frontendPort'] : undefined,
+        );
       if (outcome === 'ready') {
         this.timeline.mark(`${label.toLowerCase()}-probe-ready`, { attempts, pid: proc.pid });
         this.onStatus(`${label} ready on port ${port}`);
@@ -1015,7 +1077,7 @@ class ServiceManager {
     return false;
   }
 
-  async stopAll() {
+  async stopAll({ verifyExit = false, graceful = false } = {}) {
     this.running = false;
     this.startupAbort?.abort(new Error('Desktop startup cancelled'));
     const KILL_TIMEOUT_MS = 5000;
@@ -1026,12 +1088,18 @@ class ServiceManager {
 
     for (const group of groups) {
       const killPromises = [];
+      const closing = [];
       for (const [name, proc] of group) {
         if (!proc) continue;
         // Skip children that already exited on their own — their PID may have
         // been reused by Windows, so taskkill could hit an unrelated process.
         if (proc.exitCode !== null || proc.signalCode !== null) {
           log(`[desktop] ${name} already exited (code=${proc.exitCode}), skipping`);
+          continue;
+        }
+        if (graceful) {
+          closing.push(proc);
+          killPromises.push(requestOwnedServiceStop(name, proc, startupIds.get(proc), this.redisPort));
           continue;
         }
         // killed records a sent signal, not a completed exit. Observe an
@@ -1044,10 +1112,24 @@ class ServiceManager {
 
         killPromises.push(this._killProcessTree(name, proc, KILL_TIMEOUT_MS));
       }
-      await Promise.allSettled(killPromises);
+      const results = await Promise.allSettled(killPromises);
+      if (graceful && results.some((result) => result.status === 'rejected')) return false;
+      if (verifyExit) {
+        const exits = await Promise.all(
+          group
+            .filter(([, proc]) => proc)
+            .map(([, proc]) => this._waitForProcessExit(proc, graceful ? 20000 : KILL_TIMEOUT_MS)),
+        );
+        if (exits.includes(false)) {
+          if (!graceful) await this._stopPluginNetworkBridge();
+          return false;
+        }
+        if (closing.some((proc) => proc.exitCode !== 0)) return false;
+      }
     }
     this.procs = {};
     await this._stopPluginNetworkBridge();
+    return true;
   }
 
   _waitForProcessExit(proc, timeoutMs) {
