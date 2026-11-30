@@ -8,7 +8,7 @@ import { hardenWin32PrivateDirectoryAcl } from '../../../../config/win32-fs-secu
 import { resolveCatCafeDataRoot } from '../../../../utils/cli-process-ownership.js';
 import { resolveCliCommand } from '../../../../utils/cli-resolve.js';
 import { pathsEqual } from '../../../../utils/project-path.js';
-import { AcpClient } from '../../../cats/services/agents/providers/acp/AcpClient.js';
+import { AgentAdapterAcpClient as AcpClient } from '../../../cats/services/agents/providers/acp/AcpChildLauncher.js';
 import type { AgentAdapterRuntimeGrant } from '../agent-adapter-access.js';
 import { createAgentAdapterAcpRuntime } from './agent-adapter-acp-runtime.js';
 import { resolveKimiAdapterAccount } from './kimi-adapter-account.js';
