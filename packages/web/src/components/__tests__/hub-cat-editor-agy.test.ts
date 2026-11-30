@@ -79,10 +79,12 @@ describe('hub-cat-editor AGY Native Neon & Windows paths', () => {
       acpStartupArgs: 'acp',
       configurationSource: 'managed_account' as const,
     };
-    const payload = buildCatPayload(form, null, 'oauth');
-    expect(payload.agentProvider).toBe('plugin:official.agent-agy/agy');
-    expect(payload.acp).toMatchObject({ command: 'C:/fixture/agy.exe', startupArgs: ['acp'] });
-    expect(payload.agyProfile).toMatchObject({ carrier: 'acp', profileId: 'gemini4', model: 'gemini-4-neon-high' });
-    expect(payload.accountRef).toBe('gemini');
+    const payload = buildCatPayload(form, null, { accountAuthType: 'oauth' });
+    expect(payload).toMatchObject({
+      agentProvider: 'plugin:official.agent-agy/agy',
+      acp: { command: 'C:/fixture/agy.exe', startupArgs: ['acp'] },
+      agyProfile: { carrier: 'acp', profileId: 'gemini4', model: 'gemini-4-neon-high' },
+      accountRef: 'gemini',
+    });
   });
 });
