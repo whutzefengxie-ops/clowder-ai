@@ -325,7 +325,8 @@ function bindMembers() {
         (form.carrier !== 'acp' ||
           (form.acpAgentProvider
             ? row.form.acpAgentProvider === form.acpAgentProvider
-            : row.form.acpCommand === form.acpCommand &&
+            : !row.form.acpAgentProvider &&
+              row.form.acpCommand === form.acpCommand &&
               row.form.acpStartupArgs === form.acpStartupArgs &&
               (row.form.acpTransport || 'stdio') === (form.acpTransport || 'stdio')))
       );
@@ -866,7 +867,7 @@ function bindMembers() {
       accountRef: f.accountRef,
       clientName:
         isDsh && f.acpAgentProvider
-          ? runtime.label
+          ? runtime?.label || f.acpAgentProvider
           : isDsh
             ? legacyDsh
               ? 'DeepSeek Harness'
