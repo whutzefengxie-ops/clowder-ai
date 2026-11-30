@@ -42,6 +42,13 @@ const request = {
 
 test('only the reviewed AGY archive with a selected managed OAuth account receives the session port', () => {
   assert.equal(typeof grant(request)?.prepare, 'function');
+  const catalog = {
+    kind: 'catalog' as const,
+    catalogId: request.pluginId,
+    packageName: request.packageProvenance.packageName,
+  };
+  assert.equal(typeof grant({ ...request, packageProvenance: catalog })?.prepare, 'function');
+  assert.equal(grant({ ...request, packageProvenance: { ...catalog, catalogId: 'agent-agy' } }), undefined);
   assert.equal(grant({ ...request, packageDigest: 'unreviewed' }), undefined);
   assert.equal(grant({ ...request, contributionId: 'other' }), undefined);
   assert.equal(grant({ ...request, hostSession: { ...scope, executionAccount: undefined } }), undefined);

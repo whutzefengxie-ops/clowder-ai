@@ -104,7 +104,7 @@ test('an official Claude member uses only its selected managed subscription in t
     pluginInstanceId: 'qa-instance',
     packageProvenance: {
       kind: 'catalog' as const,
-      catalogId: 'agent-claude-code',
+      catalogId: 'official.agent-claude-code',
       packageName: '@clowder-ai/agent-claude-code',
     },
     catId,

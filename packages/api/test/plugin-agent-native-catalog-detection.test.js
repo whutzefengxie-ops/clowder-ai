@@ -45,7 +45,7 @@ for (const { id, name, version, archive } of packages) {
       const ref = { pluginId: `official.agent-${id}`, contributionId: id };
       const bytes = await readFile(archive);
       const entry = {
-        catalogId: `agent-${id}`,
+        catalogId: ref.pluginId,
         packageName: `@clowder-ai/agent-${id}`,
         version,
         pluginId: ref.pluginId,

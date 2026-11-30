@@ -64,7 +64,7 @@ test(
     const ref = { pluginId: 'official.agent-codex', contributionId: 'codex' };
     const bytes = await readFile(archive);
     const entry = {
-      catalogId: 'agent-codex',
+      catalogId: 'official.agent-codex',
       packageName: '@clowder-ai/agent-codex',
       version: '0.1.0-alpha.1',
       pluginId: ref.pluginId,

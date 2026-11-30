@@ -74,7 +74,7 @@ test('saved Codex adapter freezes its selected native OAuth account and admits o
     pluginId: 'official.agent-codex',
     contributionId: 'codex',
     pluginInstanceId: 'pi_codex_oauth',
-    packageProvenance: { kind: 'catalog' as const, catalogId: 'agent-codex', packageName: '@clowder-ai/agent-codex' },
+    packageProvenance: { kind: 'catalog' as const, catalogId: 'official.agent-codex', packageName: '@clowder-ai/agent-codex' },
     packageDigest: 'reviewed-fixture',
     catId,
     action: 'openSession' as const,
