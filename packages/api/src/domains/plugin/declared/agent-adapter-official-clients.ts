@@ -12,26 +12,34 @@ export const agyAdapterRef = 'plugin:official.agent-agy/agy';
 export const codexAdapterRef = 'plugin:official.agent-codex/codex';
 export const claudeAdapterRef = 'plugin:official.agent-claude-code/claude-code';
 // Exact Owner-installed archives approved for local use before catalog release.
-const approvedLocalArchiveDigests = new Map([
+const approvedLocalArchiveOwners = new Map([
   [
-    officialDshClient.pluginId,
     'sha512-RCizrilKZxGxU4nQX4SvhlJ4//7wphwHZ0QZznYRs7Zbhzhr6ua6Qf6UMnf7EING6d6/xn8SPiS6v/RHn94bGQ==',
+    officialDshClient.pluginId,
   ],
   [
-    'official.agent-codex',
     'sha512-PELJjju5nFEhNNWzHwWR7CFnSz8/CU0BJUkomNMf6n8uf7ENUnOXRwMR/JU4NUcuKQEXKRtR8XJBZhseiyhoSA==',
+    'official.agent-codex',
   ],
   [
-    'official.agent-claude-code',
     'sha512-wAnbBIcOb73/KLMGObk5ltJb8pVyIeeDA7z0147e87r7oJD/odCcg6hfSVjYOeztB8/8GMtCxtSGTrLbJcGiEQ==',
+    'official.agent-claude-code',
   ],
   [
-    'official.agent-kimi',
     'sha512-BGvOPCPp/ecLP5CyWF8iIarXWk9XTigi+2Ox4m17z2VX5STuQ/x4w7+X1/rRB4lHRoqcArjeIe0LN+M4hmaywg==',
+    'official.agent-kimi',
   ],
   [
-    'official.agent-agy',
     'sha512-xP2z513dMsWAhdfGj9dRvcJqEk3adcJpASu0VYnBKKI4goujtSOJwZyRLDaSPKVEoiQ2CO+l3Frv47QPaPKpmQ==',
+    'official.agent-agy',
+  ],
+  [
+    'sha512-CrAXkXE/aGzFsPKwKeiFtAXU5otQytJfbzTXveMBMrmceuhUHmpNQNbfnPGscgAINdsTlicroCBtSJSfrqm6Ug==',
+    'official.agent-kimi',
+  ],
+  [
+    'sha512-MsliivGPT8QcJmKhpekAT1nNksOC9Ndgx1C1kkvzWjeIL6mKXN3g6ZVA5XtxWr6O3BjRhQXg7hmt+8gv7FgLXA==',
+    'official.agent-agy',
   ],
 ]);
 
@@ -88,7 +96,7 @@ export function matchesOfficialAgentSource(
   packageDigest: string,
 ) {
   if (matchesOfficialAgentCatalog(client, source)) return true;
-  if (source?.kind !== 'local-archive' || approvedLocalArchiveDigests.get(ref.pluginId) !== packageDigest) return false;
+  if (source?.kind !== 'local-archive' || approvedLocalArchiveOwners.get(packageDigest) !== ref.pluginId) return false;
   return officialNativeClients.some(
     (official) =>
       official.pluginId === ref.pluginId &&

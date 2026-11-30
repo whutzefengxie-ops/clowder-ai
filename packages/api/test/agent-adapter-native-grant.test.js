@@ -130,7 +130,7 @@ test('the reviewed Claude Code local archive can detect without gaining account 
   }
 });
 
-for (const reviewed of [
+const reviewedClientArchives = [
   {
     pluginId: 'official.agent-kimi',
     contributionId: 'kimi',
@@ -143,8 +143,22 @@ for (const reviewed of [
     packageName: '@clowder-ai/agent-agy',
     digest: 'sha512-xP2z513dMsWAhdfGj9dRvcJqEk3adcJpASu0VYnBKKI4goujtSOJwZyRLDaSPKVEoiQ2CO+l3Frv47QPaPKpmQ==',
   },
-]) {
-  test(`the reviewed ${reviewed.pluginId} local archive can detect only through its exact identity`, () => {
+  {
+    pluginId: 'official.agent-kimi',
+    contributionId: 'kimi',
+    packageName: '@clowder-ai/agent-kimi',
+    digest: 'sha512-CrAXkXE/aGzFsPKwKeiFtAXU5otQytJfbzTXveMBMrmceuhUHmpNQNbfnPGscgAINdsTlicroCBtSJSfrqm6Ug==',
+  },
+  {
+    pluginId: 'official.agent-agy',
+    contributionId: 'agy',
+    packageName: '@clowder-ai/agent-agy',
+    digest: 'sha512-MsliivGPT8QcJmKhpekAT1nNksOC9Ndgx1C1kkvzWjeIL6mKXN3g6ZVA5XtxWr6O3BjRhQXg7hmt+8gv7FgLXA==',
+  },
+];
+
+for (const reviewed of reviewedClientArchives) {
+  test(`the reviewed ${reviewed.pluginId} local archive (${reviewed.digest.slice(7, 15)}) can detect only through its exact identity`, () => {
     const request = {
       pluginId: reviewed.pluginId,
       contributionId: reviewed.contributionId,
@@ -157,6 +171,9 @@ for (const reviewed of [
     assert.deepEqual(Object.keys(grantAgentAdapterNativeRuntime(request) ?? {}), ['inspect']);
     for (const mismatch of [
       { packageDigest: 'sha512-other' },
+      ...reviewedClientArchives.filter((archive) => archive.pluginId !== reviewed.pluginId).map((archive) => ({
+        packageDigest: archive.digest,
+      })),
       { pluginId: 'other.agent' },
       { contributionId: 'other' },
       { packageProvenance: { kind: 'local-directory', packageName: reviewed.packageName } },
