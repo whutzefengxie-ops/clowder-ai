@@ -172,12 +172,23 @@ describe('WorkspacePluginFilePreview', () => {
     expect(container.querySelector('iframe')).toBeNull();
   });
 
-  it('explains unsupported spreadsheets without suggesting a plugin install', async () => {
+  it('points a supported spreadsheet without a preview provider to plugin settings', async () => {
     vi.mocked(apiFetch).mockResolvedValueOnce(new Response(null, { status: 204 }));
-    await renderPreview('docs/report.XLSX', false);
-    expect(container.textContent).toContain('此格式暂不支持预览');
-    expect(container.textContent).not.toContain('System application fallback');
-    expect(container.textContent).not.toContain('可在插件设置中检查预览插件');
+    await renderPreview('docs/report.XLSX', true);
+    expect(container.textContent).toContain('可在插件设置中检查预览插件');
+  });
+
+  it('identifies the workspace original and the separately saved collaborative DOCX', async () => {
+    await renderPreview('docs/report.docx', true);
+    expect(container.textContent).toContain('工作区原文件的只读预览');
+    expect(container.textContent).toContain('协作版本单独保存');
+  });
+
+  it('explains how to open a DOCX when the current preview provider is unavailable', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await renderPreview('docs/report.docx', true);
+    expect(container.textContent).toContain('当前没有可用的 DOCX 只读预览');
+    expect(container.textContent).toContain('协作编辑');
   });
 
   it('discards ready after the workspace preview has closed', async () => {
