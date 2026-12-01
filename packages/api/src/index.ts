@@ -2465,7 +2465,15 @@ async function initializeApi(
       // before the first message — also bypasses Windows NTFS junction
       // issues that resolve by the time the user actually interacts (#802).
       const registeredCatIds = Object.keys(configs).filter((id) => agentRegistry.has(id));
-      if (warmPrompts) await warmL0Cache(registeredCatIds, app.log);
+      if (warmPrompts) {
+        const { captureInvocationL0Input } = await import(
+          './domains/cats/services/agents/providers/l0-input-capture.js'
+        );
+        const openingCapsule = await profileMemory.readOpeningCapsule(privateUserId);
+        await warmL0Cache(registeredCatIds, app.log, privateUserId, (catId, userId) =>
+          captureInvocationL0Input({ catId, catConfig: catRegistry.getOrThrow(catId).config, userId, openingCapsule }),
+        );
+      }
     });
   await syncAgentRegistry(catRegistry.getAllConfigs());
 
@@ -2475,6 +2483,7 @@ async function initializeApi(
       const { registerLunaCuration } = await import('./luna-curation-setup.js');
       await registerLunaCuration({
         app,
+        readOpeningCapsule: profileMemory.readOpeningCapsule,
         db: memoryServices.store.getDb(),
         runExclusive: (fn) => memoryServices.store.runExclusive(fn),
         projectRoot: resolveActiveProjectRoot(),
@@ -2853,6 +2862,7 @@ async function initializeApi(
   const { createMemoryCueRuntime } = await import('./domains/memory/cue/createMemoryCueRuntime.js');
   const { createThreadRecallSource } = await import('./domains/memory/curation/create-thread-recall-runtime.js');
   const threadOverviewSource = createThreadRecallSource({
+    readOpeningCapsule: profileMemory.readOpeningCapsule,
     db: memoryServices.store.getDb(),
     projectRoot: resolveActiveProjectRoot(),
     ownerUserId: privateUserId,
@@ -3114,6 +3124,7 @@ async function initializeApi(
     eventCueOpportunitySource: memoryCueRuntime.eventOpportunitySource,
     threadOverviewOpportunitySource: memoryCueRuntime.threadOverviewOpportunitySource,
     profileRepository,
+    readOpeningCapsule: profileMemory.readOpeningCapsule,
     ...(writeOpportunityTerminalLedger ? { writeOpportunityTerminalLedger } : {}),
     ...(writeOpportunityDeliveryStore ? { writeOpportunityDeliveryStore } : {}),
   });
@@ -3700,6 +3711,7 @@ async function initializeApi(
     | import('./domains/collaborative-content/asset-canon/member-service.js').MemberCanonService
     | undefined;
   await app.register(catsRoutes, {
+    readOpeningCapsule: profileMemory.readOpeningCapsule,
     ...(redis ? { connectionCheckRedis: redis } : {}),
     resolvePluginMcpView: () => pluginRuntime.supervisor.resolveMemberMcpView(),
     memberAssets: () => memberCanonService,
@@ -4830,6 +4842,7 @@ async function initializeApi(
   const watcherPanelLedger = redis ? new RedisWatcherPanelLedger(redis) : new InMemoryWatcherPanelLedger();
   const { WatcherPanelRunner } = await import('./domains/concierge/watcher/panel/watcher-panel-runner.js');
   const watcherPanel = new WatcherPanelRunner({
+    readOpeningCapsule: profileMemory.readOpeningCapsule,
     userId: privateUserId,
     configs: conciergeConfigStoreShared,
     labels: labelStore,
@@ -7471,7 +7484,7 @@ async function initializeApi(
   await app.register(rulesRoutes);
   await app.register(promptInjectionRoutes);
   await app.register(promptInjectionManifestRoutes);
-  await app.register(promptInjectionPreviewRoutes);
+  await app.register(promptInjectionPreviewRoutes, { readOpeningCapsule: profileMemory.readOpeningCapsule });
   await app.register(servicesRoutes, {
     lifecycle: {
       autoStartEnabled: true,
@@ -7746,6 +7759,7 @@ async function initializeApi(
   });
   const { nativeSessionControlRoutes } = await import('./routes/native-session-control-routes.js');
   await app.register(nativeSessionControlRoutes, {
+    readOpeningCapsule: profileMemory.readOpeningCapsule,
     enabled: process.env.CAT_CAFE_DEPLOYMENT_ID === 'alpha',
     sessionChainStore,
     threadStore,
