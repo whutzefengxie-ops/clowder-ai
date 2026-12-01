@@ -356,6 +356,7 @@ import { FileTasteRepository } from './domains/taste/services/TasteRepository.js
 import { createTasteProposalStore } from './domains/taste/stores/factories/TasteProposalStoreFactory.js';
 import { AgentPaneRegistry } from './domains/terminal/agent-pane-registry.js';
 import { TmuxGateway } from './domains/terminal/tmux-gateway.js';
+import { probeGitWorkTree } from './domains/workspace/git-worktree-probe.js';
 import { createApiServer } from './infrastructure/api-server.js';
 import { createDuckCapabilityPublicAdapter } from './infrastructure/capability-evolution/adapters/microduck-exploration/duck-capability-public-adapter.js';
 import {
@@ -1680,8 +1681,11 @@ async function initializeApi(
   );
   const memoryCueEpisodeStore = new MemoryCueEpisodeStore(memoryServices.store.getDb());
   const { MatterMemoryService } = await import('./domains/memory/matters/MatterMemoryService.js');
-  const { createMatterRouteProvider, readMatterOpeningPrompt } = await import('./routes/memory-matter-provider.js');
+  const { createMatterCueReadProvider, createMatterRouteProvider, readMatterOpeningPrompt } = await import(
+    './routes/memory-matter-provider.js'
+  );
   const matterRouteProvider = createMatterRouteProvider(memoryProvider);
+  const { projectMatter, readMatterReceipt, readMatterDrill } = createMatterCueReadProvider(memoryProvider);
   const matterMemoryService = new MatterMemoryService({
     db: memoryServices.store.getDb(),
     messageStore,
@@ -2881,7 +2885,8 @@ async function initializeApi(
         epochs: contextEpochStore,
       }),
     },
-    matterMemoryService,
+    matterDiscovery: matterMemoryService,
+    readMatterDrill,
     ...(memoryServices.catalog && memoryServices.collectionStores
       ? {
           contextProjectDiscovery: {
@@ -3838,7 +3843,7 @@ async function initializeApi(
   await app.register(memoryMatterRoutes, { provider: matterRouteProvider });
   const readInvocationCues = memoryProvider.readInvocationCues.bind(memoryProvider);
   await app.register(memoryCueInvocationReadRoutes, {
-    matterMemoryService,
+    readMatterReceipt,
     readInvocationCues,
     evidenceDb: memoryServices.store.getDb(),
     threadStore,
@@ -3846,7 +3851,7 @@ async function initializeApi(
     turnExecutionStore,
   });
   const { memoryCueSourceSummaryRoutes } = await import('./routes/memory-cue-source-summary.js');
-  await app.register(memoryCueSourceSummaryRoutes, { evidenceDb: memoryServices.store.getDb(), matterMemoryService });
+  await app.register(memoryCueSourceSummaryRoutes, { evidenceDb: memoryServices.store.getDb(), projectMatter });
   const { tasteObservatoryRoutes } = await import('./routes/taste-observatory.js');
   await app.register(tasteObservatoryRoutes, {
     evidenceDb: memoryServices.store.getDb(),
@@ -3873,6 +3878,13 @@ async function initializeApi(
   await app.register(tasteBrowseRoutes, {
     ownerUserId: privateUserId,
     browse: tasteBrowse,
+    readPublicationSource: async () => {
+      if (!memoryProvider.isReady()) throw new Error('Memory plugin unavailable');
+      const workTree = await probeGitWorkTree(tasteProjectRoot);
+      if (workTree === 'not-git') return 'no_git';
+      if (workTree !== 'git') throw new Error('Taste Git worktree unavailable');
+      return (await tasteRepository.publishedSnapshot()) ? 'published' : 'not_published';
+    },
     proposalStore: tasteProposalStore,
     lifecycleService: tasteMemoryLifecycleService,
     threadStore,
@@ -5295,6 +5307,7 @@ async function initializeApi(
       : {}),
     approvalIngress,
     profileRepository,
+    profileMemory,
     profileReadEvidenceDb: memoryServices.store.getDb(),
     agentRegistry,
     router,
