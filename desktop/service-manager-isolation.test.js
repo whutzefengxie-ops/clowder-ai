@@ -397,9 +397,24 @@ test('external profile paths and client homes reach the real API child', async (
       CAT_CAFE_WORKSPACE_ROOT: path.join(business, 'project'),
       GEMINI_CLI_HOME: clientHome,
     });
-    manager._isPortOpen = async () => true;
-    manager._probeRedisListener = async () => 'same';
-    await assert.rejects(manager._startRedis(business), /无法确认由当前桌面管理/);
+    manager._isPortOpen = async (port) => port === manager.redisPort;
+    manager._probeRedisListener = async (_port, dir) => {
+      assert.equal(dir, path.join(business, 'data', 'redis'));
+      return 'same';
+    };
+    await assert.rejects(
+      manager._startRedis(business),
+      (error) => error.failedService === 'redis' && !error.conflictingPorts && /本实例数据目录/.test(error.message),
+    );
+    manager._probeRedisListener = async (_port, dir) => {
+      assert.equal(dir, path.join(business, 'data', 'redis'));
+      return 'external';
+    };
+    await assert.rejects(manager.startAll(), (error) => {
+      assert.equal(error.code, 'DESKTOP_PORT_CONFLICT');
+      assert.deepEqual(error.conflictingPorts, ['redisPort']);
+      return true;
+    });
 
     fs.writeFileSync(marker, JSON.stringify({ dataRoot: profile, ownerSid: `${sid}-1` }));
     const unattachedBusiness = manager._getUserDataDir();
@@ -408,8 +423,12 @@ test('external profile paths and client homes reach the real API child', async (
     const unattachedEnv = manager._buildApiEnv(unattachedBusiness);
     assert.equal(unattachedEnv.UPLOAD_DIR, path.join(unattachedBusiness, 'uploads'));
     assert.equal(unattachedEnv.TRANSCRIPT_DATA_DIR, path.join(unattachedBusiness, 'data', 'transcripts'));
-    manager._verifyRedisPing = async () => assert.fail('the unattached account must not adopt the occupied Redis port');
-    await assert.rejects(manager._startRedis(unattachedBusiness), /Redis port is already occupied for an unattached Windows account/);
+    manager._probeRedisListener = async () => assert.fail('the unattached account must not probe the occupied Redis port');
+    await assert.rejects(
+      manager._startRedis(unattachedBusiness),
+      /Redis port is already occupied for an unattached Windows account/,
+    );
+    await assert.rejects(manager.startAll(), /Redis port is already occupied for an unattached Windows account/);
   } finally {
     process.execPath = execPath;
     for (const [key, value] of previous) {
@@ -480,7 +499,10 @@ test(
       manager._commandExists = async () => true;
       manager._waitForPortWithFallback = async () => true;
       manager._startProcess = (...args) => starts.push(args);
-      manager._probeRedisListener = async () => 'owned';
+      manager._probeRedisListener = async (_port, dir) => {
+        assert.equal(dir, path.join(business, 'data', 'redis'));
+        return 'owned';
+      };
       await manager._startRedis(business);
       const [name, , args] = starts[0];
       assert.equal(name, 'redis');
