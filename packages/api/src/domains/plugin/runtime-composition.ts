@@ -85,7 +85,12 @@ import type { PackageAdmissionContractRuntime } from './host-inventory/manifest-
 import { PLUGIN_HOST_ENTRIES, pluginHostRoot } from './host-inventory/plugin-host-layout.js';
 import type { PluginInstanceRecord, PluginInventorySnapshot } from './host-inventory/types.js';
 import { createMemoryEmbeddingHost } from './host-surface/memory-embedding-host.js';
-import { isAdmittedMemoryPackage, type MemoryPluginHost } from './host-surface/memory-plugin-host.js';
+import {
+  isAdmittedMemoryPackage,
+  MEMORY_PACKAGE_NAME,
+  MEMORY_PLUGIN_ID,
+  type MemoryPluginHost,
+} from './host-surface/memory-plugin-host.js';
 import { createMemorySourceHost } from './host-surface/memory-source-host.js';
 import {
   createMemoryThreadKvPort,
@@ -995,7 +1000,15 @@ export class OfficialPluginManagerCatalogAdapter implements PluginManagerCatalog
     const candidates: PluginManagerCatalogCandidate[] = [];
     let metadataMismatch = false;
     for (const entry of releaseSnapshot.entries) {
-      const candidate = managerCatalogCandidate(entry, manifests.get(entry.pluginId));
+      const manifest = manifests.get(entry.pluginId);
+      // A newer official Memory archive owns its own manifest. The older bundled manifest
+      // remains authoritative for the offline bootstrap, while the installer validates the update.
+      const isMemoryRegistryUpdate =
+        entry.distribution === 'registry' &&
+        entry.pluginId === MEMORY_PLUGIN_ID &&
+        entry.packageName === MEMORY_PACKAGE_NAME &&
+        manifest?.version !== entry.version;
+      const candidate = managerCatalogCandidate(entry, isMemoryRegistryUpdate ? undefined : manifest);
       if (!candidate) {
         metadataMismatch = true;
         continue;
