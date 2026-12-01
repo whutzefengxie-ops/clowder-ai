@@ -323,7 +323,6 @@ import { RedisWriteOpportunityTerminalLedger } from './domains/memory/people/Red
 import { EvidenceStoreWorkspacePersonResolver } from './domains/memory/people/WorkspacePersonResolver.js';
 import { refreshCanonicalProfileIndex } from './domains/memory/private-collection-bindings.js';
 import { ProfileMemoryLifecycleService } from './domains/memory/profile/ProfileMemoryLifecycleService.js';
-import { ProfileMemoryLifecycleStore } from './domains/memory/profile/ProfileMemoryLifecycleStore.js';
 import { RedisDeferredPersonMemoryReceiptStore } from './domains/memory/RedisDeferredPersonMemoryReceiptStore.js';
 import { createTasteProposalWriter } from './domains/memory/taste/createTasteProposalWriter.js';
 import { TasteMemoryLifecycleStore } from './domains/memory/taste/TasteMemoryLifecycleStore.js';
@@ -1575,9 +1574,13 @@ async function initializeApi(
   const makeMemoryIndexSources = (assertActivation?: () => void) =>
     createMemoryIndexSources({ messageStore, threadStore, ownerUserId: privateUserId, assertActivation });
   const memoryIndexSources = makeMemoryIndexSources();
-  const { createProjectIndexLifecycleProvider, createThreadIndexWriter, createVectorIndexWriter } = await import(
-    './domains/plugin/host-surface/project-index-lifecycle-provider.js'
-  );
+  const {
+    createProjectIndexLifecycleProvider,
+    createSummaryWriter,
+    createThreadIndexWriter,
+    createThreadRecallWriter,
+    createVectorIndexWriter,
+  } = await import('./domains/plugin/host-surface/project-index-lifecycle-provider.js');
   const projectIndex = createProjectIndexLifecycleProvider(memoryProvider, privateUserId);
   const publishedProjectRoot =
     !process.env.DOCS_ROOT && existsSync(join(knowledgeRoot, '.git')) ? knowledgeRoot : undefined;
@@ -1587,6 +1590,7 @@ async function initializeApi(
     sqlitePath: evidenceDbPath,
     projectIndex,
     threadWriter: createThreadIndexWriter(memoryProvider, privateUserId),
+    recallWriter: createThreadRecallWriter(memoryProvider, privateUserId),
     vectorWriter: createVectorIndexWriter(memoryProvider, privateUserId),
     publishedProjectRoot,
     docsRoot,
@@ -1614,27 +1618,26 @@ async function initializeApi(
       ? (await import('./domains/memory/message-selected-read-fence.js')).redisSelectedSourceReadFence(redis)
       : undefined,
   });
+  const { createSearchAnswerWriter } = await import('./domains/plugin/host-surface/search-answer-writer.js');
   const messageSearchAnswerService = new MessageSearchAnswerPublicationService(
-    new MessageSearchAnswerPublicationStore(memoryServices.store.getDb(), (work) =>
-      memoryServices.store.runExclusive(work),
-    ),
+    new MessageSearchAnswerPublicationStore(memoryServices.store.getDb(), createSearchAnswerWriter(memoryProvider)),
     messageSearchService,
     messageStore,
     threadStore,
   );
-  app.log.info(
-    { messageSearchAnswerRecovery: await messageSearchAnswerService.recoverPreparedResponses() },
-    'Existing search answer bindings reconciled',
-  );
+  memoryProvider.onSearchAnswerWriterReady(() => {
+    void messageSearchAnswerService
+      .recoverPreparedResponses()
+      .then((result) =>
+        app.log.info({ messageSearchAnswerRecovery: result }, 'Existing search answer bindings reconciled'),
+      )
+      .catch((error) => app.log.warn({ err: error }, 'Search answer binding recovery interrupted'));
+  });
   const { registerMessageSearchAnswerRoute } = await import('./routes/message-search-answer-route.js');
   registerMessageSearchAnswerRoute(app, messageSearchAnswerService);
-  const profileMemoryLifecycleStore = new ProfileMemoryLifecycleStore({
-    db: memoryServices.store.getDb(),
-    repository: profileRepository,
-  });
   const profileMemorySourceReaders = { threadStore, messageStore };
   const profileMemoryLifecycleService = new ProfileMemoryLifecycleService({
-    store: { ...profileMemory, lockKey: (owner, memoryId) => profileMemoryLifecycleStore.lockKey(owner, memoryId) },
+    store: { ...profileMemory, lockKey: (owner, memoryId) => profileRepository.ownerActionLockKey(owner, memoryId) },
     coordinator: ownerMemoryActionCoordinator,
     targetLock: profileUpdateLock,
     invalidateDerived: async ({ ownerUserId }) => {
@@ -2476,6 +2479,7 @@ async function initializeApi(
         runExclusive: (fn) => memoryServices.store.runExclusive(fn),
         projectRoot: resolveActiveProjectRoot(),
         ownerUserId: privateUserId,
+        summaryWriter: createSummaryWriter(memoryProvider, privateUserId),
         householdTimeZone: getCoCreatorConfig().timeZone ?? 'UTC',
         agentRegistry,
         taskRunner: taskRunnerV2,
