@@ -480,6 +480,7 @@ test(
       manager._commandExists = async () => true;
       manager._waitForPortWithFallback = async () => true;
       manager._startProcess = (...args) => starts.push(args);
+      manager._probeRedisListener = async () => 'owned';
       await manager._startRedis(business);
       const [name, , args] = starts[0];
       assert.equal(name, 'redis');
