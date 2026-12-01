@@ -19,6 +19,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import type { TurnExecutionRecord } from '@cat-cafe/shared';
 import { type CliExecutionOwnerRef, resolveCatCafeDataRoot } from './cli-process-ownership.js';
 import { clearWindowsJobExecutionLink, recordWindowsJobExecutionLink } from './windows-job-execution-links.js';
 import { HELPER_TIMEOUT } from './windows-job-native.js';
@@ -39,13 +40,25 @@ const RETRY_EXIT_TIMEOUT_MS = 2_000;
 const CLOSE_QUERY_ATTEMPTS = 5;
 const CLOSE_QUERY_INTERVAL_MS = 300;
 const FINALIZATION_RETRY_MS = 5_000;
+const FINALIZATION_TIMEOUT_MS = 30_000;
+const LATE_FINALIZATION_MAX_RETRY_MS = 60_000;
 // A descendant can keep the provider's pipes open after it exits; its output gets this long.
 const OUTPUT_GRACE_MS = 2_000;
 
-const finalizingProviders = new Map<string, CliExecutionOwnerRef>();
+const finalizingProviders = new Map<string, { execution: CliExecutionOwnerRef; stopRequested: AbortController }>();
+
+/** Non-wire handoff from the bounded invocation iterator to its Queue consumer. */
+export const pendingWindowsProviderStops = new WeakMap<
+  object,
+  {
+    invocationId: string;
+    confirmation: () => Promise<number | undefined>;
+    settle: (verifiedAt: number) => Promise<TurnExecutionRecord | undefined>;
+  }
+>();
 
 export function isWindowsProviderFinalizing(execution: CliExecutionOwnerRef): boolean {
-  const current = finalizingProviders.get(execution.invocationId);
+  const current = finalizingProviders.get(execution.invocationId)?.execution;
   return (
     current?.executionId === execution.executionId &&
     current.threadId === execution.threadId &&
@@ -54,23 +67,80 @@ export function isWindowsProviderFinalizing(execution: CliExecutionOwnerRef): bo
   );
 }
 
-/** Keep the original invocation and its queue completion alive until physical stop is verified. */
+/** Hand an already accepted Stop back to this execution's finalizer. */
+export function requestWindowsProviderFinalizationStop(execution: CliExecutionOwnerRef): void {
+  if (isWindowsProviderFinalizing(execution)) finalizingProviders.get(execution.invocationId)?.stopRequested.abort();
+}
+
+/** Retry this execution's stop proof while it can be confirmed online. */
 export async function waitForWindowsProviderFinalization(
   execution: CliExecutionOwnerRef,
   confirmStop: () => Promise<boolean>,
-  options: { retryMs?: number; isShuttingDown?: () => boolean | Promise<boolean> } = {},
+  options: {
+    retryMs?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    isShuttingDown?: () => boolean | Promise<boolean>;
+    onConfirmed?: () => void | Promise<void>;
+    onPendingVerification?: (resume: () => Promise<number | undefined>) => void;
+  } = {},
 ): Promise<boolean> {
-  finalizingProviders.set(execution.invocationId, execution);
+  const deadline = AbortSignal.timeout(options.timeoutMs ?? FINALIZATION_TIMEOUT_MS);
+  const stopRequested = new AbortController();
+  // A Stop that brought us here still gets a bounded attempt to verify the job's exit.
+  const caller = options.signal && !options.signal.aborted ? [options.signal] : [];
+  const signal = AbortSignal.any([deadline, stopRequested.signal, ...caller]);
+  const retryMs = options.retryMs ?? FINALIZATION_RETRY_MS;
+  const listeners = new AbortController();
+  const aborted = new Promise<false>((resolve) => {
+    signal.addEventListener('abort', () => resolve(false), { once: true, signal: listeners.signal });
+  });
+  let inFlight: Promise<boolean> | undefined;
+  let stopVerified = false;
+  let verificationPending = false;
+  finalizingProviders.set(execution.invocationId, { execution, stopRequested });
   try {
-    if (await confirmStop()) return true;
-    while (!(await options.isShuttingDown?.())) {
-      await delay(options.retryMs ?? FINALIZATION_RETRY_MS);
-      if (await options.isShuttingDown?.()) return false;
-      if (await confirmStop()) return true;
+    while (!signal.aborted) {
+      inFlight = confirmStop();
+      const confirmed = await Promise.race([inFlight, aborted]);
+      if (signal.aborted) return false;
+      inFlight = undefined;
+      if (confirmed) {
+        stopVerified = true;
+        return await Promise.race([Promise.resolve(options.onConfirmed?.()).then(() => true), aborted]);
+      }
+      if (options.onPendingVerification) {
+        verificationPending = true;
+        return false;
+      }
+      if (await Promise.race([options.isShuttingDown?.(), aborted])) return false;
+      await Promise.race([delay(retryMs, undefined, { signal: listeners.signal }), aborted]);
+      if (signal.aborted || (await Promise.race([options.isShuttingDown?.(), aborted]))) return false;
     }
     return false;
   } finally {
-    finalizingProviders.delete(execution.invocationId);
+    listeners.abort();
+    if (!stopVerified && (verificationPending || signal.aborted) && options.onPendingVerification) {
+      // Queue starts this only after its route has returned. Reuse an in-flight query and
+      // continue after a negative observation or a deadline between queries.
+      options.onPendingVerification(async () => {
+        let verification = inFlight;
+        let nextDelay = retryMs;
+        while (!(await options.isShuttingDown?.())) {
+          if (!verification) {
+            await delay(nextDelay, undefined, { ref: false });
+            if (await options.isShuttingDown?.()) return undefined;
+            verification = confirmStop();
+            nextDelay = Math.min(nextDelay * 2, LATE_FINALIZATION_MAX_RETRY_MS);
+          }
+          if (await verification.catch(() => false)) return Date.now();
+          verification = undefined;
+        }
+        return undefined;
+      });
+    }
+    if (finalizingProviders.get(execution.invocationId)?.stopRequested === stopRequested)
+      finalizingProviders.delete(execution.invocationId);
   }
 }
 

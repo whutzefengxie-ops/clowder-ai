@@ -47,6 +47,15 @@ export class AcpProviderJobExitTimeout extends AcpChildExitTimeout {
   }
 }
 
+export class AcpChildExitTimeout extends Error {
+  constructor(
+    readonly child: ChildProcess,
+    readonly lateExit: Promise<{ exitedAt: number; code: number | null; signal: NodeJS.Signals | null }>,
+  ) {
+    super('ACP process did not exit after forced shutdown');
+  }
+}
+
 /** Resolve on an exit event, never on ChildProcess.killed or a grace-period timeout. */
 export function shutdownAcpChild(
   child: ChildProcess,

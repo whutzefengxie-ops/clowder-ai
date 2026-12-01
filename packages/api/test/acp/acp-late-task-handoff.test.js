@@ -261,8 +261,8 @@ async function exerciseLateExit(t, { bridged = false, running = false, mismatch 
       [previous.status, previous.terminalReason, previous.endedAt],
     );
   } else {
-    assert.equal(ended.status, 'interrupted');
-    assert.equal(ended.terminalReason, 'provider_exited_without_terminal');
+    assert.equal(ended.status, 'canceled');
+    assert.equal(ended.terminalReason, 'user_cancel');
   }
   assert.equal(starts[1].sourceId, next.json().messageId);
   assert.equal(f.tasks.get(f.task.id)?.ownerCatId, 'opus');
