@@ -235,7 +235,7 @@ test('extractTranscriptUsage: aggregates per-turn usage via shared extractClaude
 
   assert.deepEqual(
     transcriptUsage,
-    { ...equivalent, lastTurnInputTokens: 208 },
+    { ...equivalent, costEstimated: false, lastTurnInputTokens: 208 },
     'transcript usage must retain aggregate telemetry plus the final turn context input',
   );
   // Sanity: inputTokens = 18 + 300 + 50 = 368 (raw + cache_read + cache_creation).

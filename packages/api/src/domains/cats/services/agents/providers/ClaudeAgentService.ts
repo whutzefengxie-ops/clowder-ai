@@ -62,7 +62,7 @@ import { extractTrustedImagePaths } from '../providers/image-paths.js';
 import { findGitBashPath } from './claude-agent-win.js';
 import { composeManagedSettingsDocument } from './claude-compaction-launch-plan.js';
 import { captureClaudeMcpConfig, resolveClaudeMcpConfig } from './claude-mcp-config.js';
-import { isResultErrorEvent } from './claude-ndjson-parser.js';
+import { isResultErrorEvent, withReportedClaudeCost } from './claude-ndjson-parser.js';
 import {
   applyClaudeMemberEnvironment,
   CLAUDE_MEMBER_SETTINGS,
@@ -1035,7 +1035,7 @@ export class ClaudeAgentService implements AgentService {
 
         // F8: Capture usage from result/success events before transform drops them
         if (usage && typeof event === 'object' && event && 'subtype' in event && event.subtype === 'success')
-          metadata.usage = usage;
+          metadata.usage = withReportedClaudeCost(usage);
 
         const fromResultError = isResultErrorEvent(event);
         let result = messages;

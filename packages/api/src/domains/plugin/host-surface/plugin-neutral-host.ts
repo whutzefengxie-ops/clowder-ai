@@ -18,6 +18,7 @@ import {
 } from './collective-material-source.js';
 import type { ConversationStorageSources } from './conversation-storage-sources.js';
 import { createPluginMembersHost, type PluginMembersHost, type PluginMembersServices } from './plugin-members-host.js';
+import type { PluginUsageHost } from './plugin-usage-host.js';
 
 export interface PluginRuntimeInfo {
   readonly version: string;
@@ -32,6 +33,7 @@ type ConversationStorageRead =
   | { state: 'ready'; sources: ConversationStorageSources };
 
 export interface PluginNeutralHost {
+  readonly usage?: PluginUsageHost;
   readonly worktreeRetention?: WorktreeRetentionPort;
   readonly ownerChat?: import('./plugin-owner-chat.js').PluginOwnerChatHost;
   readonly runtimeInfo?: { get(): Promise<PluginRuntimeInfo> };
@@ -46,6 +48,7 @@ export interface PluginNeutralHost {
   readonly members: PluginMembersHost;
 }
 interface Deps {
+  readonly usage?: (assertCurrent: () => Promise<void>) => PluginUsageHost;
   readonly worktreeRetention?: WorktreeRetentionFactory;
   readonly ownerChat?: (assertCurrent: () => Promise<void>) => PluginNeutralHost['ownerChat'];
   readonly runtimeInfo?: () => PluginRuntimeInfo;
@@ -100,6 +103,9 @@ export async function createPluginNeutralHost(deps: Deps): Promise<PluginNeutral
   const collective = pkg.pluginId === 'official.collective-connector' && instance.pluginId === pkg.pluginId;
   const conversationStorage = conversationStorageFor(pkg.pluginId, deps, current);
   return Object.freeze({
+    ...(pkg.pluginId === 'official.usage-lens' && instance.pluginId === pkg.pluginId && deps.usage
+      ? { usage: deps.usage(current) }
+      : {}),
     ...(pkg.pluginId === 'official.storage-governance' && instance.pluginId === pkg.pluginId && deps.worktreeRetention
       ? { worktreeRetention: deps.worktreeRetention(deps.pluginInstanceId, current) }
       : {}),
