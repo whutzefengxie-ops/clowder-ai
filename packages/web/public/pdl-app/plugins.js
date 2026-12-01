@@ -9,6 +9,7 @@ function bindPluginSpaces() {
     started = false,
     deferredOpen,
     pendingRead,
+    pendingStartupRefresh,
     startupRecoveryTimer;
   // plugin id → the fragment it is registered with: install, update and uninstall re-register only what changed
   const registered = {};
@@ -40,6 +41,11 @@ function bindPluginSpaces() {
   }
   // The plugin list is always read (entries follow it); a pushed operation change re-reads it.
   api.on('cat-cafe:plugin-operation-changed', function () {
+    if (startupRecoveryTimer !== undefined) return;
+    if (pendingRead) {
+      if (pendingStartupRefresh !== undefined) pendingStartupRefresh = true;
+      return;
+    }
     settleHold(read());
   });
   function opOf(plugin) {
@@ -226,8 +232,13 @@ function bindPluginSpaces() {
     clearTimeout(startupRecoveryTimer);
     startupRecoveryTimer = undefined;
     if (loaded) return readPlugins(startupAttempt);
+    // An automatic startup read keeps one later event; an explicit retry owns its single attempt.
+    pendingStartupRefresh = startupAttempt === undefined ? undefined : false;
     pendingRead = readPlugins(startupAttempt).finally(function () {
       pendingRead = undefined;
+      const refresh = pendingStartupRefresh;
+      pendingStartupRefresh = undefined;
+      if (refresh && startupRecoveryTimer === undefined) settleHold(read());
     });
     return pendingRead;
   }
@@ -250,6 +261,7 @@ function bindPluginSpaces() {
     let actionRows;
     try {
       actionRows = await chatPort.action('settingsPluginsRead', {});
+      if (!actionRows) return;
     } catch (error) {
       if (loaded) return; // A temporary inventory failure leaves the available entries usable.
       const transient = error?.name === 'PdlReadError' && ['TimeoutError', 'TypeError'].includes(error.cause?.name);
@@ -259,7 +271,7 @@ function bindPluginSpaces() {
       // Keep the bounded startup recovery for the inventory transport.
       if (transient && (startupAttempt === 'retry' || startupAttempt === 'recovery')) {
         startupRecoveryTimer = setTimeout(function () {
-          retryPlugins(startupAttempt === 'retry' ? 'recovery' : undefined);
+          retryPlugins(startupAttempt === 'retry' ? 'recovery' : 'final');
         }, 30_000);
       }
       if (started && changed) render();
