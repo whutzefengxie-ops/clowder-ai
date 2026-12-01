@@ -94,9 +94,45 @@ export type ResponseDraftSettlement =
   | { kind: 'committed' | 'already_terminal'; message: StoredMessage }
   | { kind: 'no_response' };
 
-export async function settleResponseFromDraft(
+type DraftTerminalInput =
+  | ResponseDraftSettlementInput
+  | (Omit<ResponseDraftSettlementInput, 'status' | 'reason'> & {
+      status: 'completed';
+      reason?: never;
+    });
+
+/** Only an online owner with a known completed turn and its exact stop proof can publish success. */
+export function settleOnlineWindowsResponseFromDraft(
+  deps: ResponseDraftSettlementDeps,
+  turn: TurnExecutionRecord,
+): Promise<ResponseDraftSettlement> {
+  if (turn.status === 'running' || turn.providerTeardownAt === undefined)
+    throw new Error('provider_teardown_unconfirmed');
+  return settleDraftTerminal(
+    deps,
+    {
+      userId: turn.userId,
+      threadId: turn.threadId,
+      invocationId: turn.invocationId,
+      ...(turn.status === 'succeeded'
+        ? { status: 'completed', endedAt: turn.endedAt ?? turn.providerTeardownAt }
+        : responseOutcomeForEndedTurn(turn)),
+    },
+    true,
+  );
+}
+
+export function settleResponseFromDraft(
   deps: ResponseDraftSettlementDeps,
   input: ResponseDraftSettlementInput,
+): Promise<ResponseDraftSettlement> {
+  return settleDraftTerminal(deps, input);
+}
+
+async function settleDraftTerminal(
+  deps: ResponseDraftSettlementDeps,
+  input: DraftTerminalInput,
+  onlineWindows = false,
 ): Promise<ResponseDraftSettlement> {
   const response = await deps.messageStore.getByIdempotencyKey(
     input.userId,
@@ -143,7 +179,7 @@ export async function settleResponseFromDraft(
     settled.message = recovered.message;
   }
   await settleLifecycleResponseInputs(deps.messageStore, settled.message, settled.message.id);
-  deps.emit?.(input.userId, settled.message);
+  if (!onlineWindows || settled.kind === 'committed') deps.emit?.(input.userId, settled.message);
   await deps.draftStore?.delete(input.userId, input.threadId, input.invocationId);
   await deps.turnStore?.markResponseSettled?.(input.invocationId, {
     kind: 'message',
@@ -244,7 +280,7 @@ async function legacyOutputFence(
 async function commitFromDraft(
   deps: ResponseDraftSettlementDeps,
   response: StoredMessage,
-  input: ResponseDraftSettlementInput,
+  input: DraftTerminalInput,
 ): Promise<{ kind: 'committed' | 'already_terminal'; message: StoredMessage }> {
   const turn = (await deps.turnStore?.get(input.invocationId)) ?? null;
   const disposition = await draftDisposition(deps, turn);
@@ -260,12 +296,11 @@ async function commitFromDraft(
       : terminalPatchFromDraft(
           response,
           disposition === 'publish' ? await readDraft(deps, input) : undefined,
-          {
-            ...input,
-            explanation: repeatRestart
-              ? describeStopReason(input.status, RESTART_SHUTDOWN_REPEAT_TERMINAL_REASON)
-              : input.explanation,
-          },
+          input.status === 'completed' && disposition !== 'publish'
+            ? { ...input, status: 'interrupted', reason: 'route_output_commit_unconfirmed' }
+            : repeatRestart
+              ? { ...input, explanation: describeStopReason(input.status, RESTART_SHUTDOWN_REPEAT_TERMINAL_REASON) }
+              : input,
           disposition === 'publish',
         );
   const result = await commitFailedTerminal(deps, response, patch);
@@ -304,7 +339,7 @@ async function commitFailedTerminal(
 
 async function readDraft(
   deps: ResponseDraftSettlementDeps,
-  input: ResponseDraftSettlementInput,
+  input: DraftTerminalInput,
 ): Promise<DraftRecord | undefined> {
   if (!deps.draftStore) return undefined;
   const drafts = await deps.draftStore.getByThread(input.userId, input.threadId);
@@ -314,7 +349,7 @@ async function readDraft(
 function terminalPatchFromDraft(
   response: StoredMessage,
   draft: DraftRecord | undefined,
-  input: ResponseDraftSettlementInput,
+  input: DraftTerminalInput,
   explainEmpty: boolean,
 ): LifecycleResponseTerminalPatch {
   const streamed = streamedContent(response, draft, input.explanation);
@@ -326,9 +361,10 @@ function terminalPatchFromDraft(
     invocationId: input.invocationId,
     status: input.status,
     completedAt: Math.max(input.endedAt, startedAt),
-    reason: input.reason,
-    content: streamed.content || (explainEmpty ? emptyResponseExplanation(input) : ''),
+    ...(input.reason ? { reason: input.reason } : {}),
+    content: streamed.content || (explainEmpty && input.status !== 'completed' ? emptyResponseExplanation(input) : ''),
     ...retainedResponseFields(response),
+    ...(input.status === 'completed' && draft?.metadata ? { metadata: draft.metadata } : {}),
     ...(toolEvents?.length ? { toolEvents } : {}),
     ...(extra ? { extra } : {}),
     ...(thinking ? { thinking } : {}),
@@ -342,10 +378,7 @@ function emptyResponseExplanation(input: ResponseDraftSettlementInput): string {
 }
 
 /** A rejected output ends R exactly as the route's own rejection does: empty, whatever its draft held. */
-function rejectedOutputPatch(
-  response: StoredMessage,
-  input: ResponseDraftSettlementInput,
-): LifecycleResponseTerminalPatch {
+function rejectedOutputPatch(response: StoredMessage, input: DraftTerminalInput): LifecycleResponseTerminalPatch {
   const startedAt = response.lifecycle?.kind === 'response' ? response.lifecycle.startedAt : input.endedAt;
   return {
     invocationId: input.invocationId,

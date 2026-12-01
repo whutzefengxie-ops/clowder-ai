@@ -43,18 +43,23 @@ if ARGV[1] == 'succeeded' and tracked == '1' and dispatched and dispatched ~= ''
 
 local status = ARGV[1]
 local reason = ARGV[3]
-if status == 'interrupted' and reason == 'process_restart' and redis.call('HEXISTS', KEYS[1], 'userStopRequestedAt') == 1 then
-  status = 'canceled'
-  reason = 'user_cancel'
+local endedAt = ARGV[2]
+if (status == 'interrupted' and reason == 'process_restart') or (status == 'succeeded' and ARGV[8] == '1') then
+  local stoppedAt = redis.call('HGET', KEYS[1], 'userStopRequestedAt')
+  if stoppedAt then
+    status = 'canceled'
+    reason = 'user_cancel'
+    endedAt = math.max(tonumber(endedAt), tonumber(stoppedAt))
+  end
 end
 redis.call('HSET', KEYS[1],
   'status', status,
-  'endedAt', ARGV[2],
+  'endedAt', endedAt,
   'terminalReason', reason)
 if ARGV[5] and ARGV[5] ~= '' then redis.call('HSET', KEYS[1], 'providerTeardownAt', ARGV[5]) end
 redis.call('SREM', KEYS[2], ARGV[4])
 redis.call('SADD', KEYS[3], ARGV[4])
-if (ARGV[1] == 'failed' and ARGV[3] == ARGV[6]) or ARGV[3] == ARGV[7] then redis.call('SADD', KEYS[4], ARGV[4]) end
+if (status == 'failed' and reason == ARGV[6]) or reason == ARGV[7] then redis.call('SADD', KEYS[4], ARGV[4]) end
 return 1
 `;
 
