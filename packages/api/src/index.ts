@@ -323,7 +323,6 @@ import { RedisWriteOpportunityTerminalLedger } from './domains/memory/people/Red
 import { EvidenceStoreWorkspacePersonResolver } from './domains/memory/people/WorkspacePersonResolver.js';
 import { refreshCanonicalProfileIndex } from './domains/memory/private-collection-bindings.js';
 import { ProfileMemoryLifecycleService } from './domains/memory/profile/ProfileMemoryLifecycleService.js';
-import { ProfileMemoryLifecycleStore } from './domains/memory/profile/ProfileMemoryLifecycleStore.js';
 import { RedisDeferredPersonMemoryReceiptStore } from './domains/memory/RedisDeferredPersonMemoryReceiptStore.js';
 import { createTasteProposalWriter } from './domains/memory/taste/createTasteProposalWriter.js';
 import { TasteMemoryLifecycleStore } from './domains/memory/taste/TasteMemoryLifecycleStore.js';
@@ -357,6 +356,7 @@ import { FileTasteRepository } from './domains/taste/services/TasteRepository.js
 import { createTasteProposalStore } from './domains/taste/stores/factories/TasteProposalStoreFactory.js';
 import { AgentPaneRegistry } from './domains/terminal/agent-pane-registry.js';
 import { TmuxGateway } from './domains/terminal/tmux-gateway.js';
+import { probeGitWorkTree } from './domains/workspace/git-worktree-probe.js';
 import { createApiServer } from './infrastructure/api-server.js';
 import { createDuckCapabilityPublicAdapter } from './infrastructure/capability-evolution/adapters/microduck-exploration/duck-capability-public-adapter.js';
 import {
@@ -1575,9 +1575,13 @@ async function initializeApi(
   const makeMemoryIndexSources = (assertActivation?: () => void) =>
     createMemoryIndexSources({ messageStore, threadStore, ownerUserId: privateUserId, assertActivation });
   const memoryIndexSources = makeMemoryIndexSources();
-  const { createProjectIndexLifecycleProvider, createThreadIndexWriter, createVectorIndexWriter } = await import(
-    './domains/plugin/host-surface/project-index-lifecycle-provider.js'
-  );
+  const {
+    createProjectIndexLifecycleProvider,
+    createSummaryWriter,
+    createThreadIndexWriter,
+    createThreadRecallWriter,
+    createVectorIndexWriter,
+  } = await import('./domains/plugin/host-surface/project-index-lifecycle-provider.js');
   const projectIndex = createProjectIndexLifecycleProvider(memoryProvider, privateUserId);
   const publishedProjectRoot =
     !process.env.DOCS_ROOT && existsSync(join(knowledgeRoot, '.git')) ? knowledgeRoot : undefined;
@@ -1587,6 +1591,7 @@ async function initializeApi(
     sqlitePath: evidenceDbPath,
     projectIndex,
     threadWriter: createThreadIndexWriter(memoryProvider, privateUserId),
+    recallWriter: createThreadRecallWriter(memoryProvider, privateUserId),
     vectorWriter: createVectorIndexWriter(memoryProvider, privateUserId),
     publishedProjectRoot,
     docsRoot,
@@ -1614,27 +1619,26 @@ async function initializeApi(
       ? (await import('./domains/memory/message-selected-read-fence.js')).redisSelectedSourceReadFence(redis)
       : undefined,
   });
+  const { createSearchAnswerWriter } = await import('./domains/plugin/host-surface/search-answer-writer.js');
   const messageSearchAnswerService = new MessageSearchAnswerPublicationService(
-    new MessageSearchAnswerPublicationStore(memoryServices.store.getDb(), (work) =>
-      memoryServices.store.runExclusive(work),
-    ),
+    new MessageSearchAnswerPublicationStore(memoryServices.store.getDb(), createSearchAnswerWriter(memoryProvider)),
     messageSearchService,
     messageStore,
     threadStore,
   );
-  app.log.info(
-    { messageSearchAnswerRecovery: await messageSearchAnswerService.recoverPreparedResponses() },
-    'Existing search answer bindings reconciled',
-  );
+  memoryProvider.onSearchAnswerWriterReady(() => {
+    void messageSearchAnswerService
+      .recoverPreparedResponses()
+      .then((result) =>
+        app.log.info({ messageSearchAnswerRecovery: result }, 'Existing search answer bindings reconciled'),
+      )
+      .catch((error) => app.log.warn({ err: error }, 'Search answer binding recovery interrupted'));
+  });
   const { registerMessageSearchAnswerRoute } = await import('./routes/message-search-answer-route.js');
   registerMessageSearchAnswerRoute(app, messageSearchAnswerService);
-  const profileMemoryLifecycleStore = new ProfileMemoryLifecycleStore({
-    db: memoryServices.store.getDb(),
-    repository: profileRepository,
-  });
   const profileMemorySourceReaders = { threadStore, messageStore };
   const profileMemoryLifecycleService = new ProfileMemoryLifecycleService({
-    store: { ...profileMemory, lockKey: (owner, memoryId) => profileMemoryLifecycleStore.lockKey(owner, memoryId) },
+    store: { ...profileMemory, lockKey: (owner, memoryId) => profileRepository.ownerActionLockKey(owner, memoryId) },
     coordinator: ownerMemoryActionCoordinator,
     targetLock: profileUpdateLock,
     invalidateDerived: async ({ ownerUserId }) => {
@@ -1677,8 +1681,11 @@ async function initializeApi(
   );
   const memoryCueEpisodeStore = new MemoryCueEpisodeStore(memoryServices.store.getDb());
   const { MatterMemoryService } = await import('./domains/memory/matters/MatterMemoryService.js');
-  const { createMatterRouteProvider, readMatterOpeningPrompt } = await import('./routes/memory-matter-provider.js');
+  const { createMatterCueReadProvider, createMatterRouteProvider, readMatterOpeningPrompt } = await import(
+    './routes/memory-matter-provider.js'
+  );
   const matterRouteProvider = createMatterRouteProvider(memoryProvider);
+  const { projectMatter, readMatterReceipt, readMatterDrill } = createMatterCueReadProvider(memoryProvider);
   const matterMemoryService = new MatterMemoryService({
     db: memoryServices.store.getDb(),
     messageStore,
@@ -2462,7 +2469,15 @@ async function initializeApi(
       // before the first message — also bypasses Windows NTFS junction
       // issues that resolve by the time the user actually interacts (#802).
       const registeredCatIds = Object.keys(configs).filter((id) => agentRegistry.has(id));
-      if (warmPrompts) await warmL0Cache(registeredCatIds, app.log);
+      if (warmPrompts) {
+        const { captureInvocationL0Input } = await import(
+          './domains/cats/services/agents/providers/l0-input-capture.js'
+        );
+        const openingCapsule = await profileMemory.readOpeningCapsule(privateUserId);
+        await warmL0Cache(registeredCatIds, app.log, privateUserId, (catId, userId) =>
+          captureInvocationL0Input({ catId, catConfig: catRegistry.getOrThrow(catId).config, userId, openingCapsule }),
+        );
+      }
     });
   await syncAgentRegistry(catRegistry.getAllConfigs());
 
@@ -2472,10 +2487,12 @@ async function initializeApi(
       const { registerLunaCuration } = await import('./luna-curation-setup.js');
       await registerLunaCuration({
         app,
+        readOpeningCapsule: profileMemory.readOpeningCapsule,
         db: memoryServices.store.getDb(),
         runExclusive: (fn) => memoryServices.store.runExclusive(fn),
         projectRoot: resolveActiveProjectRoot(),
         ownerUserId: privateUserId,
+        summaryWriter: createSummaryWriter(memoryProvider, privateUserId),
         householdTimeZone: getCoCreatorConfig().timeZone ?? 'UTC',
         agentRegistry,
         taskRunner: taskRunnerV2,
@@ -2849,6 +2866,7 @@ async function initializeApi(
   const { createMemoryCueRuntime } = await import('./domains/memory/cue/createMemoryCueRuntime.js');
   const { createThreadRecallSource } = await import('./domains/memory/curation/create-thread-recall-runtime.js');
   const threadOverviewSource = createThreadRecallSource({
+    readOpeningCapsule: profileMemory.readOpeningCapsule,
     db: memoryServices.store.getDb(),
     projectRoot: resolveActiveProjectRoot(),
     ownerUserId: privateUserId,
@@ -2867,7 +2885,8 @@ async function initializeApi(
         epochs: contextEpochStore,
       }),
     },
-    matterMemoryService,
+    matterDiscovery: matterMemoryService,
+    readMatterDrill,
     ...(memoryServices.catalog && memoryServices.collectionStores
       ? {
           contextProjectDiscovery: {
@@ -3110,6 +3129,7 @@ async function initializeApi(
     eventCueOpportunitySource: memoryCueRuntime.eventOpportunitySource,
     threadOverviewOpportunitySource: memoryCueRuntime.threadOverviewOpportunitySource,
     profileRepository,
+    readOpeningCapsule: profileMemory.readOpeningCapsule,
     ...(writeOpportunityTerminalLedger ? { writeOpportunityTerminalLedger } : {}),
     ...(writeOpportunityDeliveryStore ? { writeOpportunityDeliveryStore } : {}),
   });
@@ -3697,6 +3717,7 @@ async function initializeApi(
     | import('./domains/collaborative-content/asset-canon/member-service.js').MemberCanonService
     | undefined;
   await app.register(catsRoutes, {
+    readOpeningCapsule: profileMemory.readOpeningCapsule,
     ...(redis ? { connectionCheckRedis: redis } : {}),
     resolvePluginMcpView: () => pluginRuntime.supervisor.resolveMemberMcpView(),
     memberAssets: () => memberCanonService,
@@ -3814,7 +3835,7 @@ async function initializeApi(
     threadStore,
     ...(personMemoryStore ? { personMemoryStore } : {}),
     cueSourceReader: memoryCueRuntime.sourceReader,
-    profileMemoryStore: profileMemoryLifecycleStore,
+    profileMemoryStore: profileMemory,
     ...recallOwnerMessageSources,
     readDocumentCandidate: (anchor, userId) => memoryProvider.readRecallCandidate(anchor, userId),
   });
@@ -3823,7 +3844,7 @@ async function initializeApi(
   await app.register(memoryMatterRoutes, { provider: matterRouteProvider });
   const readInvocationCues = memoryProvider.readInvocationCues.bind(memoryProvider);
   await app.register(memoryCueInvocationReadRoutes, {
-    matterMemoryService,
+    readMatterReceipt,
     readInvocationCues,
     evidenceDb: memoryServices.store.getDb(),
     threadStore,
@@ -3831,7 +3852,7 @@ async function initializeApi(
     turnExecutionStore,
   });
   const { memoryCueSourceSummaryRoutes } = await import('./routes/memory-cue-source-summary.js');
-  await app.register(memoryCueSourceSummaryRoutes, { evidenceDb: memoryServices.store.getDb(), matterMemoryService });
+  await app.register(memoryCueSourceSummaryRoutes, { evidenceDb: memoryServices.store.getDb(), projectMatter });
   const { tasteObservatoryRoutes } = await import('./routes/taste-observatory.js');
   await app.register(tasteObservatoryRoutes, {
     evidenceDb: memoryServices.store.getDb(),
@@ -3858,6 +3879,13 @@ async function initializeApi(
   await app.register(tasteBrowseRoutes, {
     ownerUserId: privateUserId,
     browse: tasteBrowse,
+    readPublicationSource: async () => {
+      if (!memoryProvider.isReady()) throw new Error('Memory plugin unavailable');
+      const workTree = await probeGitWorkTree(tasteProjectRoot);
+      if (workTree === 'not-git') return 'no_git';
+      if (workTree !== 'git') throw new Error('Taste Git worktree unavailable');
+      return (await tasteRepository.publishedSnapshot()) ? 'published' : 'not_published';
+    },
     proposalStore: tasteProposalStore,
     lifecycleService: tasteMemoryLifecycleService,
     threadStore,
@@ -4827,6 +4855,7 @@ async function initializeApi(
   const watcherPanelLedger = redis ? new RedisWatcherPanelLedger(redis) : new InMemoryWatcherPanelLedger();
   const { WatcherPanelRunner } = await import('./domains/concierge/watcher/panel/watcher-panel-runner.js');
   const watcherPanel = new WatcherPanelRunner({
+    readOpeningCapsule: profileMemory.readOpeningCapsule,
     userId: privateUserId,
     configs: conciergeConfigStoreShared,
     labels: labelStore,
@@ -5279,6 +5308,7 @@ async function initializeApi(
       : {}),
     approvalIngress,
     profileRepository,
+    profileMemory,
     profileReadEvidenceDb: memoryServices.store.getDb(),
     agentRegistry,
     router,
@@ -7468,7 +7498,7 @@ async function initializeApi(
   await app.register(rulesRoutes);
   await app.register(promptInjectionRoutes);
   await app.register(promptInjectionManifestRoutes);
-  await app.register(promptInjectionPreviewRoutes);
+  await app.register(promptInjectionPreviewRoutes, { readOpeningCapsule: profileMemory.readOpeningCapsule });
   await app.register(servicesRoutes, {
     lifecycle: {
       autoStartEnabled: true,
@@ -7743,6 +7773,7 @@ async function initializeApi(
   });
   const { nativeSessionControlRoutes } = await import('./routes/native-session-control-routes.js');
   await app.register(nativeSessionControlRoutes, {
+    readOpeningCapsule: profileMemory.readOpeningCapsule,
     enabled: process.env.CAT_CAFE_DEPLOYMENT_ID === 'alpha',
     sessionChainStore,
     threadStore,
@@ -8004,7 +8035,7 @@ async function initializeApi(
         turnExecutionStore,
         ...(personMemoryStore ? { personMemoryStore } : {}),
         cueSourceReader: memoryCueRuntime.sourceReader,
-        profileMemoryStore: profileMemoryLifecycleStore,
+        profileMemoryStore: profileMemory,
       },
       evidenceDb: memoryServices.store.getDb(),
       markerQueue: memoryServices.markerQueue,

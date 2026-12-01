@@ -11,12 +11,18 @@ import { type EntityDispatchInput, entityOutputSchemas } from '@clowder-ai/plugi
 import { type EventDispatchInput, eventOutputSchemas } from '@clowder-ai/plugin-memory-contract/event';
 import {
   INDEX_PROJECT_DOCUMENTS,
+  INDEX_SUMMARY_COMMIT,
+  INDEX_SUMMARY_MAINTAIN,
+  INDEX_THREADS_RECALL,
   INDEX_THREADS_WRITE,
   INDEX_VECTORS_COMMIT,
   INDEX_VECTORS_FINISH,
   INDEX_VECTORS_MAINTAIN,
   INDEX_VECTORS_PREPARE,
   type MemoryIndexStatusRequest,
+  type MemoryIndexSummaryCommit,
+  type MemoryIndexSummaryMaintain,
+  type MemoryIndexThreadRecall,
   type MemoryIndexVectorsCommit,
   type MemoryIndexVectorsFinish,
   type MemoryIndexVectorsMaintain,
@@ -25,6 +31,7 @@ import {
   type MemoryProjectIndexRequest,
   type MemoryThreadIndexWrite,
   memoryIndexStatusResult,
+  memoryIndexSummaryCommitResult,
 } from '@clowder-ai/plugin-memory-contract/maintenance';
 import { type MatterDispatchInput, matterOutputSchemas } from '@clowder-ai/plugin-memory-contract/matter';
 import {
@@ -52,6 +59,7 @@ import {
   memoryRecallStatsResult,
   memoryRecallTimelineResult,
 } from '@clowder-ai/plugin-memory-contract/recall';
+import { SEARCH_ANSWER_WRITE, type SearchAnswerWrite } from '@clowder-ai/plugin-memory-contract/search-answer';
 import {
   type TasteBrowseDispatchInput,
   type TasteWriteDispatchInput,
@@ -112,6 +120,9 @@ type MemoryDispatch =
   | EntityDispatchInput
   | EventDispatchInput
   | MemoryIndexStatusRequest
+  | MemoryIndexSummaryCommit
+  | MemoryIndexSummaryMaintain
+  | MemoryIndexThreadRecall
   | MemoryProjectIndexRequest
   | MemoryProjectDocuments
   | MemoryThreadIndexWrite
@@ -131,6 +142,7 @@ type MemoryDispatch =
   | MemoryRecallPersistRequest
   | MemoryRecallStatsRequest
   | MemoryRecallTimelineRequest
+  | SearchAnswerWrite
   | TasteBrowseDispatchInput
   | TasteWriteDispatchInput;
 
@@ -183,7 +195,9 @@ export class MemoryPluginHost {
   #nextActivation = 0;
   #pendingCalls = new Set<Promise<PluginInvocationOutcome>>();
   #rollbackDraining = false;
+  #recallStopPending?: string;
   #projectIndexReady?: () => void;
+  #searchAnswerWriterReady?: () => void;
   #binding?: {
     identity: { pluginInstanceId: string; pluginVersion: string; packageDigest: string; memoryActivation: number };
     actions: DeclaredActionSurface;
@@ -191,8 +205,11 @@ export class MemoryPluginHost {
     corpusApproval: boolean;
     primerApproval: boolean;
     tasteWrite: boolean;
+    searchAnswerWrite: boolean;
     projectIndex: boolean;
     threadIndex: boolean;
+    threadRecall: boolean;
+    summaryCommit: boolean;
     vectorIndex: boolean;
     vectorMaintenance: boolean;
     ready: boolean;
@@ -237,7 +254,10 @@ export class MemoryPluginHost {
       primerApproval: offered.operations.includes(PRIMER_APPROVAL_OPERATION),
       tasteWrite: Object.keys(tasteWriteOutputSchemas).every((operation) => offered.operations.includes(operation)),
       projectIndex: offered.operations.includes(INDEX_PROJECT_DOCUMENTS),
+      searchAnswerWrite: offered.operations.includes(SEARCH_ANSWER_WRITE),
       threadIndex: offered.operations.includes(INDEX_THREADS_WRITE),
+      threadRecall: offered.operations.includes(INDEX_THREADS_RECALL),
+      summaryCommit: [INDEX_SUMMARY_COMMIT, INDEX_SUMMARY_MAINTAIN].every((op) => offered.operations.includes(op)),
       vectorMaintenance: offered.operations.includes(INDEX_VECTORS_MAINTAIN),
       vectorIndex: [INDEX_VECTORS_COMMIT, INDEX_VECTORS_PREPARE, INDEX_VECTORS_FINISH].every((op) =>
         offered.operations.includes(op),
@@ -252,6 +272,7 @@ export class MemoryPluginHost {
     binding.ready = true;
     this.logger?.info(binding.identity, 'Memory plugin activated');
     if (binding.projectIndex && !this.#rollbackDraining) this.#projectIndexReady?.();
+    if (this.canWriteSearchAnswers()) this.#searchAnswerWriterReady?.();
   }
 
   deactivate(instanceId: string) {
@@ -260,8 +281,26 @@ export class MemoryPluginHost {
     this.#binding = undefined;
   }
 
+  beginStop(instanceId: string) {
+    if (this.#binding?.identity.pluginInstanceId !== instanceId) return;
+    this.#recallStopPending = instanceId;
+    this.deactivate(instanceId);
+  }
+
+  finishStop(instanceId: string) {
+    if (this.#recallStopPending === instanceId) this.#recallStopPending = undefined;
+  }
+
   onProjectIndexReady(listener: () => void): void {
     this.#projectIndexReady = listener;
+  }
+
+  onSearchAnswerWriterReady(listener: () => void): void {
+    this.#searchAnswerWriterReady = listener;
+  }
+
+  canWriteSearchAnswers() {
+    return this.#binding?.ready === true && this.#binding.searchAnswerWrite && !this.#rollbackDraining;
   }
 
   isReady() {
@@ -270,6 +309,18 @@ export class MemoryPluginHost {
 
   canMaintainVectors() {
     return this.#binding?.ready === true && this.#binding.vectorMaintenance && !this.#rollbackDraining;
+  }
+
+  canCommitSummary() {
+    return this.#binding?.ready === true && this.#binding.summaryCommit && !this.#rollbackDraining;
+  }
+
+  usesLegacyRecallProtection() {
+    return (
+      !this.#rollbackDraining &&
+      this.#recallStopPending === undefined &&
+      (!this.#binding || (this.#binding.ready && !this.#binding.threadRecall))
+    );
   }
 
   searchDocuments(input: SearchInput, userId: string, signal?: AbortSignal) {
@@ -391,6 +442,7 @@ export class MemoryPluginHost {
       this.#rollbackDraining = false;
       if (this.#binding !== previousBinding && this.#binding?.ready && this.#binding.projectIndex)
         this.#projectIndexReady?.();
+      if (this.#binding !== previousBinding && this.canWriteSearchAnswers()) this.#searchAnswerWriterReady?.();
     }
   }
 
@@ -409,6 +461,10 @@ export class MemoryPluginHost {
       (Object.hasOwn(tasteWriteOutputSchemas, request.operation) && !binding.tasteWrite) ||
       (request.operation === INDEX_PROJECT_DOCUMENTS && !binding.projectIndex) ||
       (request.operation === INDEX_THREADS_WRITE && !binding.threadIndex) ||
+      (request.operation === INDEX_THREADS_RECALL && !binding.threadRecall) ||
+      (request.operation === SEARCH_ANSWER_WRITE && !binding.searchAnswerWrite) ||
+      ((request.operation === INDEX_SUMMARY_COMMIT || request.operation === INDEX_SUMMARY_MAINTAIN) &&
+        !binding.summaryCommit) ||
       (request.operation === INDEX_VECTORS_MAINTAIN && !binding.vectorMaintenance) ||
       (!binding.vectorIndex &&
         (request.operation === INDEX_VECTORS_COMMIT ||
