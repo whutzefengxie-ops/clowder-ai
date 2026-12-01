@@ -3817,7 +3817,7 @@ async function initializeApi(
     threadStore,
     ...(personMemoryStore ? { personMemoryStore } : {}),
     cueSourceReader: memoryCueRuntime.sourceReader,
-    profileMemoryStore: profileMemoryLifecycleStore,
+    profileMemoryStore: profileMemory,
     ...recallOwnerMessageSources,
     readDocumentCandidate: (anchor, userId) => memoryProvider.readRecallCandidate(anchor, userId),
   });
@@ -8007,7 +8007,7 @@ async function initializeApi(
         turnExecutionStore,
         ...(personMemoryStore ? { personMemoryStore } : {}),
         cueSourceReader: memoryCueRuntime.sourceReader,
-        profileMemoryStore: profileMemoryLifecycleStore,
+        profileMemoryStore: profileMemory,
       },
       evidenceDb: memoryServices.store.getDb(),
       markerQueue: memoryServices.markerQueue,
