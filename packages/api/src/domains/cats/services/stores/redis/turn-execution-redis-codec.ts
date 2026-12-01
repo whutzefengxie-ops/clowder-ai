@@ -35,6 +35,7 @@ export interface RedisTurnExecutionHash {
   terminalReason?: string;
   providerTeardownAt?: string;
   providerTeardownEvidence?: string;
+  userStopRequestedAt?: string;
   providerStartedAt?: string;
   providerLifecycleTracked?: string;
   /** F117 KD-21: late-bound fence verdict, outside the immutable identity like coverage. */
@@ -152,6 +153,7 @@ export function hydrateTurnExecution(data: RedisTurnExecutionHash): TurnExecutio
       ...(data.endedAt ? { endedAt: Number(data.endedAt) } : {}),
       ...(data.terminalReason ? { terminalReason: data.terminalReason } : {}),
       ...(data.providerTeardownAt ? { providerTeardownAt: Number(data.providerTeardownAt) } : {}),
+      ...(data.userStopRequestedAt ? { userStopRequestedAt: Number(data.userStopRequestedAt) } : {}),
     };
     assertCreateTurnExecutionInput(legacyRecord);
     if (data.immutableIdentity !== serializeTurnExecutionIdentity(legacyRecord)) return null;

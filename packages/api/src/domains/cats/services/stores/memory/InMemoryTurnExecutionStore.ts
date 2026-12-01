@@ -174,6 +174,13 @@ export class InMemoryTurnExecutionStore implements ITurnExecutionStore {
     return true;
   }
 
+  recordUserStopRequested(invocationId: string, at: number): boolean {
+    const record = this.records.get(invocationId);
+    if (record?.status !== 'running' || !Number.isFinite(at) || at < record.startedAt) return false;
+    record.userStopRequestedAt ??= at;
+    return true;
+  }
+
   recordProviderTeardown(invocationId: string, at: number, evidence?: AcpProviderTeardownEvidence): void {
     const record = this.records.get(invocationId);
     if (

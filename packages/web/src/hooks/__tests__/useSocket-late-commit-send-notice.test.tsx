@@ -9,10 +9,10 @@ import EventEmitter from 'node:events';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useChatStore } from '@/stores/chatStore';
 import type { QueueEntry } from '@/stores/chat-types';
+import { useChatStore } from '@/stores/chatStore';
 import { sendErrorNoticeId } from '../send-error-notice';
-import { useSocket, type SocketCallbacks } from '../useSocket';
+import { type SocketCallbacks, useSocket } from '../useSocket';
 
 const mockSocket = new EventEmitter() as EventEmitter & {
   connected: boolean;
@@ -46,11 +46,7 @@ let serverQueue: QueueEntry[];
 
 function Host() {
   const callbacks: SocketCallbacks = { onMessage: vi.fn() };
-  // Real gate: sources are needed only for the thread this page renders, so an
-  // event for a thread the user left arrives with needs(...) === false — that is
-  // the precondition the non-current-thread settlement case actually exercises.
-  const sourceNeeded = (_source: string, threadId?: string) => !threadId || threadId === THREAD_ID;
-  useSocket(callbacks, THREAD_ID, undefined, sourceNeeded);
+  useSocket(callbacks, THREAD_ID);
   return null;
 }
 
@@ -187,7 +183,10 @@ describe('a late-committed send settles its notice from the live projection', ()
 
     expect(noticeIds()).toEqual([]);
     expect(
-      useChatStore.getState().getThreadState(THREAD_ID).messages.some((row) => row.id === 'message-late-commit'),
+      useChatStore
+        .getState()
+        .getThreadState(THREAD_ID)
+        .messages.some((row) => row.id === 'message-late-commit'),
     ).toBe(true);
   });
 

@@ -50,6 +50,7 @@ vi.mock('@/stores/chatStore', () => {
   };
 });
 
+import { settleAdmittedSendNotices } from '@/hooks/send-error-notice';
 import { useSendMessage } from '@/hooks/useSendMessage';
 import { useChatStore } from '@/stores/chatStore';
 
@@ -97,18 +98,22 @@ describe('a send error notice belongs to the attempt that produced it', () => {
     apiFetch.mockRejectedValueOnce(timeout());
 
     await act(async () => {
-      expect(await send('hello', undefined, 'thread-1', undefined, undefined, undefined, undefined, {
-        idempotencyKey: 'attempt-key',
-      })).toBe(false);
+      expect(
+        await send('hello', undefined, 'thread-1', undefined, undefined, undefined, undefined, {
+          idempotencyKey: 'attempt-key',
+        }),
+      ).toBe(false);
     });
     expect(errorRows()).toHaveLength(1);
     expect(errorRows()[0]!.content).toContain('网络请求超时');
 
     apiFetch.mockResolvedValueOnce(queued);
     await act(async () => {
-      expect(await send('hello', undefined, 'thread-1', undefined, undefined, undefined, undefined, {
-        idempotencyKey: 'attempt-key',
-      })).toBe(true);
+      expect(
+        await send('hello', undefined, 'thread-1', undefined, undefined, undefined, undefined, {
+          idempotencyKey: 'attempt-key',
+        }),
+      ).toBe(true);
     });
 
     expect(errorRows()).toHaveLength(0);
@@ -135,6 +140,96 @@ describe('a send error notice belongs to the attempt that produced it', () => {
     expect(useChatStore.getState().clearThreadMessageDeletion).toHaveBeenCalledWith('thread-1', noticeId);
   });
 
+  it('does not publish after an authoritative admission arrived before the HTTP timeout', async () => {
+    settleAdmittedSendNotices('thread-1', ['early-admitted-attempt']);
+    apiFetch.mockRejectedValueOnce(timeout());
+
+    await act(async () => {
+      expect(
+        await send('hello', undefined, 'thread-1', undefined, undefined, undefined, undefined, {
+          idempotencyKey: 'early-admitted-attempt',
+        }),
+      ).toBe(false);
+    });
+
+    expect(errorRows()).toHaveLength(0);
+  });
+
+  it('keeps a pending attempt admitted while History pages load older sends', async () => {
+    let rejectSend!: (error: Error) => void;
+    apiFetch.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectSend = reject;
+        }),
+    );
+
+    let sending!: Promise<boolean>;
+    await act(async () => {
+      sending = send('pending', undefined, 'thread-1', undefined, undefined, undefined, undefined, {
+        idempotencyKey: 'pending-attempt',
+      });
+      await vi.waitFor(() => expect(apiFetch).toHaveBeenCalled());
+    });
+
+    // The socket proves this attempt admitted while its HTTP result is unknown.
+    settleAdmittedSendNotices('thread-1', ['pending-attempt']);
+    // Loading older History pages keeps feeding keys; they must not evict it.
+    for (let page = 0; page < 6; page += 1) {
+      settleAdmittedSendNotices(
+        'thread-1',
+        Array.from({ length: 50 }, (_, index) => `history-${page}-${index}`),
+      );
+    }
+
+    await act(async () => {
+      rejectSend(timeout());
+      expect(await sending).toBe(false);
+    });
+
+    expect(errorRows()).toHaveLength(0);
+  });
+
+  it('keeps a same-key retry admitted after the first timeout released its registration', async () => {
+    // History already proved this attempt was admitted; the request then timed out.
+    settleAdmittedSendNotices('thread-1', ['same-key-attempt']);
+    apiFetch.mockRejectedValueOnce(timeout());
+    await act(async () => {
+      expect(
+        await send('hello', undefined, 'thread-1', undefined, undefined, undefined, undefined, {
+          idempotencyKey: 'same-key-attempt',
+        }),
+      ).toBe(false);
+    });
+    expect(errorRows()).toHaveLength(0);
+
+    // The draft is kept and retried under the same key; its timeout must not
+    // republish a notice for a send the server already holds.
+    apiFetch.mockRejectedValueOnce(timeout());
+    await act(async () => {
+      expect(
+        await send('hello', undefined, 'thread-1', undefined, undefined, undefined, undefined, {
+          idempotencyKey: 'same-key-attempt',
+        }),
+      ).toBe(false);
+    });
+    expect(errorRows()).toHaveLength(0);
+  });
+
+  it('still publishes a different attempt that was not admitted', async () => {
+    settleAdmittedSendNotices('thread-1', ['early-admitted-attempt']);
+    apiFetch.mockRejectedValueOnce(timeout());
+
+    await act(async () => {
+      await send('other', undefined, 'thread-1', undefined, undefined, undefined, undefined, {
+        idempotencyKey: 'not-admitted-attempt',
+      });
+    });
+
+    expect(errorRows()).toHaveLength(1);
+    expect(errorRows()[0]!.content).toContain('网络请求超时');
+  });
+
   it('keeps the notice when a different attempt succeeds, so a real failure stays visible', async () => {
     apiFetch.mockRejectedValueOnce(timeout());
     await act(async () => {
@@ -145,9 +240,11 @@ describe('a send error notice belongs to the attempt that produced it', () => {
 
     apiFetch.mockResolvedValueOnce(queued);
     await act(async () => {
-      expect(await send('hello again', undefined, 'thread-1', undefined, undefined, undefined, undefined, {
-        idempotencyKey: 'attempt-2',
-      })).toBe(true);
+      expect(
+        await send('hello again', undefined, 'thread-1', undefined, undefined, undefined, undefined, {
+          idempotencyKey: 'attempt-2',
+        }),
+      ).toBe(true);
     });
 
     expect(errorRows()).toHaveLength(1);

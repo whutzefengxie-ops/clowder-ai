@@ -144,6 +144,7 @@ export interface ITurnExecutionStore {
    */
   listRunningByUser(userId: string): TurnExecutionRecord[] | Promise<TurnExecutionRecord[]>;
   markProviderStarted(invocationId: string, at: number): boolean | Promise<boolean>;
+  recordUserStopRequested(invocationId: string, at: number): boolean | Promise<boolean>;
   recordProviderTeardown(
     invocationId: string,
     at: number,
@@ -317,6 +318,7 @@ export function cloneTurnExecutionRecord(record: TurnExecutionRecord): TurnExecu
     ...(record.providerTeardownEvidence
       ? { providerTeardownEvidence: structuredClone(record.providerTeardownEvidence) }
       : {}),
+    ...(record.userStopRequestedAt !== undefined ? { userStopRequestedAt: record.userStopRequestedAt } : {}),
     ...(record.responseSettlement ? { responseSettlement: { ...record.responseSettlement } } : {}),
     ...(record.pendingResponseSettlement ? { pendingResponseSettlement: { ...record.pendingResponseSettlement } } : {}),
     ...(record.settledSequence !== undefined ? { settledSequence: record.settledSequence } : {}),

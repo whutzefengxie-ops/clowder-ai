@@ -7,7 +7,13 @@ import { useChatCommands } from '@/hooks/useChatCommands';
 import { type ChatMessage as ChatMessageData, useChatStore } from '@/stores/chatStore';
 import { apiFetch } from '@/utils/api-client';
 import { reconcileThreadWithServer } from './queue-reconciliation';
-import { sendErrorNoticeId, settleSendErrorNotice } from './send-error-notice';
+import {
+  beginSendAttempt,
+  endSendAttempt,
+  isSendAttemptAdmitted,
+  sendErrorNoticeId,
+  settleSendErrorNotice,
+} from './send-error-notice';
 
 export type UploadStatus = 'idle' | 'uploading' | 'failed';
 
@@ -64,6 +70,10 @@ export function useSendMessage(activeThreadId?: string, confirm?: RoutingConfirm
 
   const publishError = useCallback(
     (threadId: string, attemptId: string, content: string) => {
+      // A Queue entry or delivery may have proven this exact attempt admitted
+      // while the HTTP request was still pending. Its later rejection must not
+      // resurrect a failure notice; a different attempt is still shown below.
+      if (isSendAttemptAdmitted(threadId, attemptId)) return;
       const id = sendErrorNoticeId(attemptId);
       const message: ChatMessageData = {
         id,
@@ -109,6 +119,7 @@ export function useSendMessage(activeThreadId?: string, confirm?: RoutingConfirm
       if (wasCommand) return false;
 
       const clientMessageId = admissionOptions?.idempotencyKey ?? createClientId();
+      beginSendAttempt(threadId, clientMessageId);
 
       try {
         const submit = (confirmedTargetCats?: string[]) => {
@@ -212,6 +223,11 @@ export function useSendMessage(activeThreadId?: string, confirm?: RoutingConfirm
         }
         publishError(threadId, clientMessageId, `Failed to send message: ${errorMessage}`);
         return false;
+      } finally {
+        // Every exit (success, failure, abort, or a rejected routing confirmation)
+        // releases the in-flight registration; the admission evidence stays for a
+        // same-key retry and ages out through the bounded set.
+        endSendAttempt(threadId, clientMessageId);
       }
     },
     [activeThreadId, confirm, createClientId, processCommand, publishError, settleSendError],

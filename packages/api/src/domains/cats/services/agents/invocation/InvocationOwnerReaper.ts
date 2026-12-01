@@ -213,12 +213,12 @@ export class InvocationOwnerReaper {
     // An in-flight Queue execution owns preparation before the first child and settlement after child success.
     const parentStatus = probe.record?.status;
     const preparing = probe.verdict === 'absent' && parentStatus === 'running';
-    const settlingSuccessfulChild =
+    const settlingChild =
       probe.verdict === 'terminal' &&
-      (parentStatus === 'running' || parentStatus === 'succeeded') &&
-      probe.children.some((child) => child.status === 'succeeded');
+      probe.children.some(({ status }) => (status === 'succeeded' || status === 'failed') &&
+        (parentStatus === 'running' || parentStatus === status));
     if (
-      (preparing || settlingSuccessfulChild) &&
+      (preparing || settlingChild) &&
       [...candidate.targetCats].some(
         (catId) =>
           this.options.hasActiveQueueProducer?.(candidate.threadId, candidate.userId, catId, candidate.executionId) &&

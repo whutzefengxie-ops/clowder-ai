@@ -82,6 +82,8 @@ export interface TurnExecutionRecord extends CreateTurnExecutionInput {
   providerStartedAt?: number;
   providerTeardownAt?: number;
   providerTeardownEvidence?: AcpProviderTeardownEvidence;
+  /** Explicit Stop for this exact turn. It is independent of provider exit and terminal state. */
+  userStopRequestedAt?: number;
   /** Output settlement belongs to this child, independently of the parent route. */
   responseSettlement?: TurnResponseSettlement;
   /** Output may commit before a parallel provider iterator has finished teardown. */

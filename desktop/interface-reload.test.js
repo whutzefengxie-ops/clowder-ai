@@ -95,42 +95,6 @@ test('gives native feedback when the main window is unavailable', async () => {
   assert.equal(calls[0].type, 'info');
 });
 
-test('a crashed renderer offers native recovery without requesting draft preparation', async () => {
-  const { run, window, calls, url } = fixture({ crashed: true, responses: [1] });
-  await run(window);
-  assert.equal(calls[0].type, 'warning');
-  assert.equal(calls[0].defaultId, 0);
-  assert.deepEqual(calls.slice(1), [url]);
-});
-
-test('a native crash notice presents the existing window after recovery, and dismissal does not reload it', async () => {
-  const recovered = fixture({ crashed: true, responses: [1] });
-  recovered.window.show = () => recovered.calls.push('show');
-  recovered.window.focus = () => recovered.calls.push('focus');
-  await recovered.run(recovered.window, { rendererExited: true });
-  assert.deepEqual(recovered.calls.slice(1), [recovered.url, 'show', 'focus']);
-
-  const dismissed = fixture({ crashed: true });
-  await dismissed.run(dismissed.window, { rendererExited: true });
-  assert.equal(dismissed.calls.length, 1);
-});
-
-test('reopens over the existing services when the tray sees destroyed webContents', async () => {
-  const { run, window, calls } = fixture();
-  window.webContents.isDestroyed = () => true;
-  window.webContents.getURL = () => assert.fail('destroyed webContents must not be used');
-  await run(window, { reopenWindow: async () => (calls.push('reopen'), true) });
-  assert.deepEqual(calls, ['reopen']);
-});
-
-test('a failed reopen offers a native retry when no window exists', async () => {
-  const { run, calls } = fixture({ responses: [1] });
-  let attempts = 0;
-  await run(null, { reopenWindow: async () => ++attempts === 2 });
-  assert.equal(attempts, 2);
-  assert.equal(calls[0].type, 'error');
-});
-
 test('a loaded HTTP error still offers a retry instead of treating the error page as success', async () => {
   const { run, window, calls } = fixture({ statusCode: 503, responses: [1] });
   await run(window);

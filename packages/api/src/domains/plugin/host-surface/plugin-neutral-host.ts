@@ -1,4 +1,8 @@
 import type { CollectiveMaterialSourcePort } from '@cat-cafe/shared';
+import type {
+  WorktreeRetentionFactory,
+  WorktreeRetentionPort,
+} from '../../../infrastructure/worktrees/plugin-worktree-retention.js';
 import type { CollectiveArtifactOwnerPort } from '../../collaborative-content/collective-artifact/owner-port.js';
 import {
   currentPluginOwnerRequestContext,
@@ -28,6 +32,7 @@ type ConversationStorageRead =
   | { state: 'ready'; sources: ConversationStorageSources };
 
 export interface PluginNeutralHost {
+  readonly worktreeRetention?: WorktreeRetentionPort;
   readonly ownerChat?: import('./plugin-owner-chat.js').PluginOwnerChatHost;
   readonly runtimeInfo?: { get(): Promise<PluginRuntimeInfo> };
   readonly conversationStorage?: {
@@ -41,6 +46,7 @@ export interface PluginNeutralHost {
   readonly members: PluginMembersHost;
 }
 interface Deps {
+  readonly worktreeRetention?: WorktreeRetentionFactory;
   readonly ownerChat?: (assertCurrent: () => Promise<void>) => PluginNeutralHost['ownerChat'];
   readonly runtimeInfo?: () => PluginRuntimeInfo;
   readonly conversationStorage?: (
@@ -94,6 +100,9 @@ export async function createPluginNeutralHost(deps: Deps): Promise<PluginNeutral
   const collective = pkg.pluginId === 'official.collective-connector' && instance.pluginId === pkg.pluginId;
   const conversationStorage = conversationStorageFor(pkg.pluginId, deps, current);
   return Object.freeze({
+    ...(pkg.pluginId === 'official.storage-governance' && instance.pluginId === pkg.pluginId && deps.worktreeRetention
+      ? { worktreeRetention: deps.worktreeRetention(deps.pluginInstanceId, current) }
+      : {}),
     ...(deps.ownerChat ? { ownerChat: deps.ownerChat(current) } : {}),
     ...(deps.runtimeInfo
       ? {

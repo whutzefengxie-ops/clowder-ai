@@ -657,7 +657,7 @@ class ServiceManager {
     const portableRedis = path.join(redisDir, `redis-server${EXE_SUFFIX}`);
     // An isolated instance can never degrade, so its failures must not advertise
     // the one-launch memory choice the dialog would otherwise offer.
-    const { instanceRoot, dataRoot } = resolveDesktopRuntime();
+    const { instanceRoot, dataRoot, rejectExistingRedis } = resolveDesktopRuntime();
     const isolated = Boolean(instanceRoot);
     const fail = (reason) => new RedisUnavailableError(reason, this.redisPort, { allowMemoryOnce: !isolated });
 
@@ -675,6 +675,7 @@ class ServiceManager {
         await this._checkRedisListener(port, redisDataDir, true);
     }
     if (await this._isPortOpen(this.redisPort)) {
+      if (rejectExistingRedis) throw new Error('Redis port is already occupied for an unattached Windows account');
       await this._checkRedisListener(this.redisPort, redisDataDir);
       return;
     }
