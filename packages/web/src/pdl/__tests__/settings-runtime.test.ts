@@ -448,6 +448,59 @@ it.each([
   }
 });
 
+it('replays one startup plugin operation after the held inventory while the conversation is already visible', async () => {
+  const firstRead = Promise.withResolvers<unknown[]>();
+  const oldPlugin = {
+    pluginId: 'race.old',
+    displayName: 'Old plugin',
+    artifact: 'installed',
+    intent: 'enabled',
+    packageDigest: 'old-v1',
+  };
+  const disabled = { ...oldPlugin, intent: 'disabled' };
+  const newPlugin = { ...oldPlugin, pluginId: 'race.new', displayName: 'New plugin', packageDigest: 'new-v1' };
+  let reads = 0;
+  let startingWindow: Window | undefined;
+  const booting = boot(
+    [],
+    undefined,
+    () => (++reads === 1 ? firstRead.promise : [disabled, newPlugin]),
+    (window) => {
+      startingWindow = window;
+    },
+    (id) => ({
+      fragment: {
+        id,
+        inserts: [{ id: 'entry', anchor: 'panel.tools', at: 'inside', node: { title: id, open: { node: id } } }],
+        views: { [id]: { type: 'frame', src: 'https://tool.test/example/' } },
+      },
+    }),
+  );
+  try {
+    await vi.waitFor(
+      () => {
+        expect(reads).toBe(1);
+        expect(startingWindow?.document.querySelector('#stream')).not.toBeNull();
+      },
+      { timeout: 15_000 },
+    );
+    startingWindow!.clowderChat.emit('cat-cafe:plugin-operation-changed', { pluginId: 'race.old' });
+    startingWindow!.clowderChat.emit('cat-cafe:plugin-operation-changed', { pluginId: 'race.new' });
+  } finally {
+    firstRead.resolve([oldPlugin]);
+  }
+  const { dom, w, get } = await booting;
+  try {
+    await w.__settled();
+    expect(reads).toBe(2);
+    expect(w.eval("plugOn('race.old')")).toBe(false);
+    expect(w.eval("pdlEntry('plugin:race.new/entry')?.title")).toBe('race.new');
+    expect(get).not.toHaveBeenCalledWith('/api/plugin-manager/pdl');
+  } finally {
+    dom.window.close();
+  }
+});
+
 it('skips three identical inventory redraws and redraws when a theme entry changes', async () => {
   let plugin = {
     pluginId: 'dev.inventory',
@@ -662,6 +715,12 @@ it.each([
     expect(w.eval('START_BOOT')).toBe(true);
     expect(w.eval('VM.ext().load')).toBe('error');
     expect(recovery).toBeTypeOf('function');
+    if (test.trigger === 'automatic') {
+      w.clowderChat.emit('cat-cafe:plugin-operation-changed', { pluginId: plugin.pluginId });
+      await w.__settled();
+      expect(reads).toBe(2);
+      expect(recovery).toBeTypeOf('function');
+    }
     if (test.trigger === 'manual') w.eval('A.pluginsReadRetry()');
     else recovery?.();
     await w.__settled();
