@@ -146,6 +146,23 @@ function needsProviderStopProof(record: TurnExecutionRecord): boolean {
   return record.providerStartedAt !== undefined && record.providerTeardownAt === undefined;
 }
 
+/** Pending Job ownership is independent of a turn verdict or its host's exit. */
+export async function pendingWindowsJobLink(
+  record: TurnExecutionRecord,
+  dataDir?: string,
+): Promise<'none' | 'linked' | 'unknown'> {
+  if (!needsProviderStopProof(record)) return 'none';
+  const jobs = await readWindowsJobNamesLinkedTo(record.invocationId, dataDir);
+  if (jobs === null) return process.platform === 'win32' ? 'unknown' : 'none';
+  if (jobs.length === 0) return 'none';
+  const { byJob } = await readWindowsJobLinkSnapshot(jobs, dataDir);
+  return [...byJob.values()].some(({ links }) =>
+    links.some(({ execution }) => matchesLinkedExecution(record, execution)),
+  )
+    ? 'linked'
+    : 'unknown';
+}
+
 export async function recordVerifiedWindowsJobTeardowns(options: {
   store: Pick<ITurnExecutionStore, 'get' | 'recordProviderTeardown'>;
   dataDir?: string;
