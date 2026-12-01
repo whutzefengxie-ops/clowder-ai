@@ -13,7 +13,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { FileProfileRepository } from '../domains/cats/services/profile/ProfileRepository.js';
 import { ProfileReadConflict, recordProfileRead } from '../domains/memory/profile/ProfileReadEvidence.js';
-import type { createProfileMemoryProvider } from '../domains/plugin/host-surface/memory/profile-memory-provider.js';
+import type { createProfileMemoryProvider } from '../domains/plugin/host-surface/profile-memory-provider.js';
 import { profilePointerMissing, profilePointerResolved } from '../infrastructure/telemetry/instruments.js';
 import { requireCallbackPrincipal } from './callback-auth-prehandler.js';
 
