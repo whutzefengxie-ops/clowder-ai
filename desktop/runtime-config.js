@@ -336,9 +336,9 @@ function prepareDesktopInstance(app, config) {
   fs.mkdirSync(userData, { recursive: true });
   app.setPath('userData', userData);
 }
-function prepareDesktopLaunch(app, dialog) {
+function prepareDesktopLaunch(app, storage) {
   const { withRecoveryPorts } = require('./startup-port-recovery');
-  const runtime = withRecoveryPorts(prepareDesktopStorage(app, dialog), process.argv);
+  const runtime = withRecoveryPorts(storage, process.argv);
   // Preserve the localhost cookie origin while using the address actually probed at startup.
   app.commandLine.appendSwitch('host-resolver-rules', `MAP localhost:${runtime.apiPort} 127.0.0.1`);
   return {

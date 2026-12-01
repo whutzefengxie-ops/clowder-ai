@@ -8,7 +8,7 @@ const { createStartupReporter, createNativeStartupRecovery } = require('./startu
 const { createStartupTimeline } = require('./startup-timing');
 const { createHiddenMainWindow, createStartupSplash, showVisibleRenderer, waitForStartupSplash } = require('./visible-renderer');
 const { installRendererNavigation } = require('./renderer-navigation');
-const { prepareDesktopLaunch, initializeDesktopInstance, createDesktopLogger } = require('./runtime-config');
+const { prepareDesktopLaunch, prepareDesktopStorage, initializeDesktopInstance, createDesktopLogger } = require('./runtime-config');
 const {
   createRendererLinkOrigins,
   createVersionedRendererUrl,
@@ -34,7 +34,7 @@ const {
 } = require('./desktop-update-menu');
 if (process.platform === 'win32') app.setAppUserModelId(DESKTOP_APP_ID);
 const PROJECT_ROOT = resolveProjectRootFromDir(__dirname);
-const { runtime: desktopRuntime, appOrigin: APP_ORIGIN, apiOrigin: API_ORIGIN } = prepareDesktopLaunch(app, dialog);
+const { runtime: desktopRuntime, appOrigin: APP_ORIGIN, apiOrigin: API_ORIGIN } = prepareDesktopLaunch(app, prepareDesktopStorage(app, dialog));
 // ServiceManager resolves the profile and creates its log directory.
 const ServiceManager = require('./service-manager');
 const APP_URL = APP_ORIGIN;
