@@ -43,7 +43,6 @@ export async function request<T = Record<string, unknown>>(
         status: response.status,
         ...(replacement?.success ? { replacement: replacement.data } : {}),
         code: detail.code ?? (error && typeof error === 'object' ? error.code : undefined),
-        details: detail.details,
       });
     }
     return body as T;

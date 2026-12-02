@@ -150,9 +150,7 @@ export async function buildTree(root: string, dirPath: string, depth: number, ma
     if (hiddenFromTree(entry.name)) continue;
 
     const fullPath = join(dirPath, entry.name);
-    // Work-topic private directories stay invisible to the generic workspace
-    // tree: the owner-scoped topic API is their only entry point. Both the
-    // lexical and the canonical path are checked so a symlink cannot leak it.
+    // Older installations can still have owner-private topic directories.
     if (isTopicPrivatePathLexical(fullPath)) continue;
     if (entry.isDirectory() && (await isTopicPrivateCanonicalPath(await realpath(fullPath).catch(() => fullPath)))) {
       continue;
