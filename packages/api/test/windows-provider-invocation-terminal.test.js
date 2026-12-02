@@ -183,6 +183,7 @@ test('successful Windows turns commit only after their own Job proof', { timeout
 for (const kind of [
   'native',
   'native-between',
+  'mock-between',
   'replacement',
   'store-retry',
   'replacement-store-retry',
@@ -201,7 +202,7 @@ for (const kind of [
   const stopDuringTerminalWrite = kind === 'foreground-stop-during-terminal-write';
   const foregroundStop = kind === 'foreground-stop' || stopDuringProofWrite || stopDuringTerminalWrite;
   const native = kind.startsWith('native') || (kind === 'foreground-stop' && process.platform === 'win32');
-  const betweenChecks = kind === 'native-between';
+  const betweenChecks = kind.endsWith('-between');
   const foregroundProof = kind.startsWith('foreground') && !foregroundStop;
   const forceReset = kind === 'batch-force-reset-after-deadline';
   const stopsAfterDeadline = forceReset || kind.endsWith('stop-after-deadline');
