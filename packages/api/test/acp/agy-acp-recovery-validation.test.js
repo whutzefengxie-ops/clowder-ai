@@ -1034,7 +1034,7 @@ test('Windows ACP launch registers every carrier Job on the shared profile befor
       db.close();
     }
   };
-  const jobs = [1, 2].map((sessionId) => ({
+  const jobs = [1, 2, 3, 4].map((sessionId) => ({
     jobName: `Local\\ClowderProviderJob-00000000-0000-4000-8000-00000000000${sessionId}`,
     sessionId,
   }));
@@ -1077,10 +1077,24 @@ test('Windows ACP launch registers every carrier Job on the shared profile befor
   try {
     await clients[0].initialize();
     await clients[1].initialize();
-    assert.deepEqual(attempts, [[jobs[0]], jobs]);
+    assert.deepEqual(attempts, [[jobs[0]], jobs.slice(0, 2)]);
     await clients[0].close();
     assert.deepEqual(readOwner().windowsCarrierJobs, [jobs[1]]);
-    await clients[1].close();
+    await clients[2].initialize();
+    assert.deepEqual(attempts[2], jobs.slice(1, 3));
+    const writer = new Database(leasePath);
+    try {
+      writer.exec('BEGIN IMMEDIATE');
+      await clients[1].close();
+      assert.deepEqual(readOwner().windowsCarrierJobs, jobs.slice(1, 3));
+      assert.equal(clients[1].hasExited, true);
+    } finally {
+      writer.close();
+    }
+    await clients[3].initialize();
+    assert.deepEqual(attempts[3], jobs.slice(2));
+    await clients[2].close();
+    await clients[3].close();
     assert.equal(readOwner(), undefined);
   } finally {
     await Promise.all(clients.map((client) => client.close()));

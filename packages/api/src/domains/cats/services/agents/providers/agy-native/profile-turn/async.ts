@@ -144,7 +144,16 @@ export async function acquireAgyNativeProfileTurnAsync(
       if (controller?.pid !== identity.pid || controller.createdAt !== identity.startedAt)
         throw new Error('Windows ACP Job belongs to a different API process');
       updateJobs([...jobs, { jobName, sessionId }]);
-      return () => updateJobs(jobs.filter((job) => job.jobName !== jobName));
+      return () => {
+        const remaining = jobs.filter((job) => job.jobName !== jobName);
+        try {
+          updateJobs(remaining);
+        } catch (error) {
+          if (!sqliteBusy(error)) throw error;
+          // This Job is already confirmed absent. Keep its durable proof until the next write.
+          jobs = remaining;
+        }
+      };
     };
   }
   return release;
