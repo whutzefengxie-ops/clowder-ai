@@ -1,5 +1,5 @@
 import { validateManifest } from '@clowder-ai/plugin-contract';
-import manifestJson from './bundled-packages/official.memory/0.1.0-candidate.33/manifest.json' with { type: 'json' };
+import manifestJson from './bundled-packages/official.memory/0.1.0-candidate.41/manifest.json' with { type: 'json' };
 
 const validated = validateManifest(manifestJson);
 if (!validated.valid) {
@@ -16,7 +16,7 @@ export const BUNDLED_MEMORY_DEFINITIONS = supportsBundledMemory
       {
         catalogId: MEMORY_PLUGIN_MANIFEST.pluginId,
         manifest: MEMORY_PLUGIN_MANIFEST,
-        prebuilt: { sha256: '087d81750db3a188ac098549b3ef9146804406c5990431a2ff0f82302eb098ad' },
+        prebuilt: { sha256: 'b53d31410e4b1ec1560909a90cf73958a36d72f990574c130babbfc5e47167de' },
       },
     ]
   : [];
