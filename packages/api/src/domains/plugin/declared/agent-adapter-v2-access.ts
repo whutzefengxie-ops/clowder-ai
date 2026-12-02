@@ -42,13 +42,14 @@ export type ResolveAgentAdapterV2Transport = (
     action: AgentAdapterOperation,
     params: Record<string, unknown>,
     signal: AbortSignal,
-    nativeRuntime?: Pick<AgentAdapterNativeRuntime, 'openProcess'>,
+    nativeRuntime?: Pick<AgentAdapterNativeRuntime, 'openProcess' | 'inspect'>,
   ) => Promise<unknown>,
 ) => TransportInvoke | undefined;
+type SelectedTransport = { transport: TransportInvoke; signal?: AbortSignal };
 type CallOptions = {
   lifetime?: AbortSignal;
   signal?: AbortSignal;
-  transport?: TransportInvoke;
+  transportFor?(lifetime: AbortSignal): SelectedTransport | undefined;
   hostContext?: AgentAdapterV2HostContext;
 };
 
@@ -57,6 +58,8 @@ export function createAgentAdapterV2Access(
   runtime: Pick<ModulePluginRuntime, 'agentAdapterV2' | 'invoke' | 'operationActivationSignal'>,
   resolveTransport?: ResolveAgentAdapterV2Transport,
 ) {
+  const discoveryTransports = new WeakMap<AbortSignal, SelectedTransport>();
+
   async function active(ref: Ref) {
     const authority = await inventory.readCurrentAuthority(ref.pluginId);
     const instance = authority?.instance;
@@ -81,17 +84,20 @@ export function createAgentAdapterV2Access(
     ref: Ref,
     action: AgentAdapterOperation,
     params: Record<string, unknown>,
-    options?: CallOptions,
+    { lifetime, signal: callerSignal, transportFor, hostContext }: CallOptions,
   ) {
     const current = await active(ref);
-    if (!current || (options?.lifetime && options.lifetime !== current.lifetime))
+    if (!current || (lifetime && lifetime !== current.lifetime))
       throw new ExternalPluginRuntimeError('INSTANCE_NOT_RUNNABLE', 'Agent adapter activation changed');
     if (!current.declaration.operations.includes(action))
       throw new ExternalPluginRuntimeError('PROTOCOL_VIOLATION', 'Agent adapter did not declare this operation');
     const deadline = new AbortController();
-    const signals = [current.lifetime, deadline.signal];
-    if (options?.signal) signals.push(options.signal);
-    const signal = AbortSignal.any(signals);
+    const selection = transportFor?.(current.lifetime);
+    const signal = AbortSignal.any(
+      [current.lifetime, deadline.signal, callerSignal, selection?.signal].filter(
+        (candidate) => candidate !== undefined,
+      ),
+    );
     signal.throwIfAborted();
     // Bound the action response. An accepted event stream keeps the activation
     // and caller signals but must outlive this startup timer.
@@ -105,8 +111,8 @@ export function createAgentAdapterV2Access(
       subscription = addAbortListener(signal, () => reject(signal.reason));
     });
     const response = await Promise.race([
-      options?.transport
-        ? options.transport(action, params, signal, options.hostContext)
+      selection
+        ? selection.transport(action, params, signal, hostContext)
         : runtime.invoke(current.instance.pluginInstanceId, action, params, { signal }),
       aborted,
     ]).finally(() => {
@@ -120,6 +126,7 @@ export function createAgentAdapterV2Access(
       latest.instance.lifecycleRevision !== current.instance.lifecycleRevision
     )
       throw new ExternalPluginRuntimeError('INSTANCE_NOT_RUNNABLE', 'Agent adapter activation changed');
+    selection?.signal?.throwIfAborted();
     return response;
   }
   return {
@@ -131,24 +138,30 @@ export function createAgentAdapterV2Access(
       if (!declaration || !lifetime || lifetime.aborted) return;
       // Package activation verifies identity and lifecycle. The Host separately selects an allowed transport.
       const transport = resolveTransport?.(admission, declaration, (action, params, signal, nativeRuntime) => {
-        // A transport forwarding its arguments cannot accidentally grant its Host context to the module.
-        const openProcess = nativeRuntime?.openProcess?.bind(nativeRuntime);
-        return runtime.invoke(instance.pluginInstanceId, action, params, {
-          signal,
-          nativeRuntime: openProcess ? { openProcess } : undefined,
-        });
+        const inspect = action === 'detect' ? nativeRuntime?.inspect?.bind(nativeRuntime) : undefined;
+        const openProcess =
+          action === 'openSession' || action === 'startTurn'
+            ? nativeRuntime?.openProcess?.bind(nativeRuntime)
+            : undefined;
+        const port = inspect
+          ? { inspect: (requested: AbortSignal) => inspect(AbortSignal.any([signal, requested])) }
+          : openProcess
+            ? { openProcess }
+            : undefined;
+        return runtime.invoke(instance.pluginInstanceId, action, params, { signal, nativeRuntime: port });
       });
       if (!transport) return;
       const { sessionLifetime, windowsProviderHosts, usesSessionInstructions } = transport;
       const ref = { pluginId: instance.pluginId, contributionId: declaration.id };
       const providers = new Map<string, HostSessionImplementation>();
-      return registry.register(
+      const sessionTransport = { transport };
+      const unregister = registry.register(
         ref,
         ({ catId }) => {
           const provider = providers.get(catId) ?? {
             ...createAgentAdapterV2SessionProvider(
               (action, params, signal, hostContext) =>
-                invoke(ref, action, params, { signal, lifetime, transport, hostContext }),
+                invoke(ref, action, params, { signal, lifetime, transportFor: () => sessionTransport, hostContext }),
               lifetime,
               declaration.operations.includes('input'),
             ),
@@ -161,12 +174,24 @@ export function createAgentAdapterV2Access(
         },
         JSON.stringify([sessionImplementationKey(ref), declaration.protocolVersion]),
       );
+      const discoveryLifetime = new AbortController();
+      const discovery = { transport, signal: discoveryLifetime.signal };
+      discoveryTransports.set(lifetime, discovery);
+      return () => {
+        if (discoveryTransports.get(lifetime) === discovery) discoveryTransports.delete(lifetime);
+        unregister();
+        discoveryLifetime.abort(
+          new ExternalPluginRuntimeError('INSTANCE_NOT_RUNNABLE', 'Agent adapter discovery registration changed'),
+        );
+      };
     },
     async describe(ref: Ref, signal?: AbortSignal) {
       return agentAdapterDescription.parse(await invoke(ref, 'describe', {}, { signal }));
     },
     async detect(ref: Ref, signal?: AbortSignal) {
-      return agentAdapterDetection.parse(await invoke(ref, 'detect', {}, { signal }));
+      return agentAdapterDetection.parse(
+        await invoke(ref, 'detect', {}, { signal, transportFor: (lifetime) => discoveryTransports.get(lifetime) }),
+      );
     },
     async options(ref: Ref, input: { model?: string; refresh?: boolean; account?: AccountSlot }, signal?: AbortSignal) {
       const current = await active(ref);
