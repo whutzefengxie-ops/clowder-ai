@@ -432,7 +432,7 @@ it('publishes plugin receipts into the held snapshot during startup before the f
   });
   try {
     expect(get).toHaveBeenCalledWith('/api/plugin-manager/plugins');
-    expect(get).toHaveBeenCalledWith('/api/plugin-manager/pdl/startup.plugin/index');
+    expect(get).toHaveBeenCalledWith('/api/plugin-manager/pdl/startup.plugin/index', undefined);
     expect(w.eval('chatDataSnapshot.project.settings.plugins.plugins')).toEqual([plugin]);
     expect(w.eval('S.plugins["startup.plugin"]')).toEqual({ installed: true, on: true });
     expect(port.models).not.toHaveBeenCalled();
