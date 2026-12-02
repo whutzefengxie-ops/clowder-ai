@@ -143,6 +143,8 @@ export interface MessageMetadata {
   executionAccount?: import('@cat-cafe/shared').ExecutionAccountSnapshot;
   provider: string;
   model: string;
+  /** Host-observed carrier for the invocation that reported usage. */
+  usageCarrier?: string;
   sessionId?: string;
   /** True only after the provider accepted this turn; a rejected start must not claim a native id. */
   sessionStarted?: boolean;

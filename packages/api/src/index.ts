@@ -5647,6 +5647,7 @@ async function initializeApi(
           : undefined,
     },
     agentSessionImplementations: sessionImplementations,
+    ...(invocationRecordStore instanceof RedisInvocationRecordStore ? { invocationRecordStore } : {}),
     agentSessionProviders: (packages, configuration) =>
       declaredAgentSessionProviders({
         configuration,
