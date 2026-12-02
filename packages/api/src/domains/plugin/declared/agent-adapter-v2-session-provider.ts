@@ -18,9 +18,30 @@ import {
 
 type SessionOperation = 'describe' | 'openSession' | 'startTurn' | 'input' | 'cancel' | 'release';
 type HostOptions = NonNullable<OpenSessionInput['hostOptions']>;
+function projectNativeLaunch(catId: string, options: HostOptions | undefined) {
+  if (!options?.codexAccountLaunch) return;
+  return {
+    catId,
+    descriptor: options.codexAccountLaunch,
+    durableSessionId: options.hostSessionId,
+    projectRoot: options.executionAccountProjectRoot,
+    credentialVersion: options.codexGatewayCredentialVersion,
+    workingDirectory: options.workingDirectory,
+    beforeProviderLaunch: options.beforeProviderLaunch,
+    unsupportedFeatures: Boolean(
+      options.pluginNativeLaunch ||
+        options.boundedWatcher ||
+        options.liveCompanion ||
+        options.requiredTools?.length ||
+        options.cliConfigArgs?.length ||
+        options.contentBlocks?.some((block) => block.type !== 'text'),
+    ),
+  };
+}
 /** Launch inputs for the trusted Host resolver. These never become module invocation parameters. */
-export type AgentAdapterV2HostContext = Pick<HostOptions, 'executionAccount' | 'accountEnv' | 'toolExecutionPolicy'> &
-  (
+export type AgentAdapterV2HostContext = Pick<HostOptions, 'executionAccount' | 'accountEnv' | 'toolExecutionPolicy'> & {
+  nativeLaunch?: ReturnType<typeof projectNativeLaunch>;
+} & (
     | { action: 'openSession'; cwd: OpenSessionInput['cwd']; invocationId?: HostOptions['invocationId'] }
     | {
         action: 'startTurn';
@@ -39,6 +60,7 @@ export function createAgentAdapterV2SessionProvider(
   invoke: Invoke,
   lifetime: AbortSignal,
   declaresInput: boolean,
+  catId: string,
 ): AgentSessionProvider {
   const bindings = new Map<string, string | undefined>();
   let description: ReturnType<typeof agentAdapterDescription.parse> | undefined;
@@ -75,6 +97,7 @@ export function createAgentAdapterV2SessionProvider(
     },
     async openSession({ sessionId, cwd, instructions, model, config, resume, executionAccount, hostOptions }, signal) {
       description ??= agentAdapterDescription.parse(await invoke('describe', {}, signal));
+      const nativeLaunch = projectNativeLaunch(catId, hostOptions);
       const result = agentAdapterOpenResultSchema.parse(
         await invoke(
           'openSession',
@@ -94,6 +117,7 @@ export function createAgentAdapterV2SessionProvider(
             executionAccount: executionAccount ?? hostOptions?.executionAccount,
             accountEnv: hostOptions?.accountEnv,
             toolExecutionPolicy: hostOptions?.toolExecutionPolicy,
+            ...(nativeLaunch ? { nativeLaunch } : {}),
           },
         ),
       );
@@ -110,6 +134,7 @@ export function createAgentAdapterV2SessionProvider(
         return { ok: false, code: 'failed', reason: 'continuity_preflight_unsupported' };
       const turn = { invocationId: input.invocation.invocationId };
       const { hostOptions } = input;
+      const nativeLaunch = projectNativeLaunch(catId, hostOptions);
       const preferences = hostOptions?.executionPreferences;
       const liveEffort = description?.applies?.options === 'live';
       const effort =
@@ -138,6 +163,7 @@ export function createAgentAdapterV2SessionProvider(
           executionAccount: hostOptions?.executionAccount,
           accountEnv: hostOptions?.accountEnv,
           toolExecutionPolicy: input.invocation.toolExecutionPolicy,
+          ...(nativeLaunch ? { nativeLaunch } : {}),
         },
       )) as AsyncIterable<unknown> | undefined;
       if (typeof stream?.[Symbol.asyncIterator] !== 'function')

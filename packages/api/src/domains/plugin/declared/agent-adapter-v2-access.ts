@@ -164,6 +164,7 @@ export function createAgentAdapterV2Access(
                 invoke(ref, action, params, { signal, lifetime, transportFor: () => sessionTransport, hostContext }),
               lifetime,
               declaration.operations.includes('input'),
+              catId,
             ),
             ...(sessionLifetime ? { sessionLifetime } : {}),
             ...(sessionLifetime === 'turn' && windowsProviderHosts === true ? { windowsProviderHosts } : {}),

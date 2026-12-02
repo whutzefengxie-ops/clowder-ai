@@ -5797,7 +5797,11 @@ async function initializeApi(
     {};
   const collectiveArtifactOwnerHolder: import('./domains/plugin/host-surface/collective-artifact-owner.js').CollectiveArtifactOwnerHolder =
     {};
+  const { createCodexV2CanaryTransport } = await import(
+    './domains/plugin/declared/agent-adapter-native/agent-adapter-codex-v2-canary.js'
+  );
   const pluginRuntime = cloudConversations.createRuntime({
+    resolveAgentAdapterV2Transport: createCodexV2CanaryTransport(),
     memory: {
       provider: memoryProvider,
       evidenceDbPath,
