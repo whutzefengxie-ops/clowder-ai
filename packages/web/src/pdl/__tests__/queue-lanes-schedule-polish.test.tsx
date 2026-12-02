@@ -298,7 +298,6 @@ describe('PDL lanes, queue drag/recall, and schedule approval regressions', () =
       dom.window.close();
     }
   });
-
   it.each(['default', 'v2'])('shows the blocked Task owner and offers check and withdrawal in %s', async (theme) => {
     const data = fixtureData();
     data.queue = [

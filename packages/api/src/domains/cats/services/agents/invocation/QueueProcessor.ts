@@ -4854,8 +4854,8 @@ export class QueueProcessor {
       automaticAdmission,
     );
     if (started !== true) {
-      this.emitContinuationDiagnostic(threadId, entryCat, 'start_rejected', 0, entry.id);
       if (started !== false) return { started: false, waitingTaskHandoff: started };
+      this.emitContinuationDiagnostic(threadId, entryCat, 'start_rejected', 0, entry.id);
       if (
         selectedTargetCats.some((target) => automaticAdmission.stoppedTargets.has(target)) &&
         this.deps.queue.getEntrySnapshotAcrossUsers(threadId, entry.id)?.status === 'queued'
