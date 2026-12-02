@@ -1,3 +1,4 @@
+import { resolveCliEffortOverride } from '@cat-cafe/shared';
 import type {
   AgentSessionEvent,
   AgentSessionProvider,
@@ -110,6 +111,16 @@ export function createAgentAdapterV2SessionProvider(
       const turn = { invocationId: input.invocation.invocationId };
       const { hostOptions } = input;
       const preferences = hostOptions?.executionPreferences;
+      const liveEffort = description?.applies?.options === 'live';
+      const effort =
+        liveEffort && preferences
+          ? resolveCliEffortOverride(
+              preferences.clientId,
+              preferences.model,
+              preferences.effort,
+              hostOptions?.reasoningEffortOverride,
+            ).effective
+          : undefined;
       const stream = (await invoke(
         'startTurn',
         {
@@ -117,7 +128,7 @@ export function createAgentAdapterV2SessionProvider(
           invocationId: turn.invocationId,
           prompt: input.prompt.text,
           ...(description?.applies?.model === 'live' ? { model: preferences?.model } : {}),
-          ...(description?.applies?.options === 'live' ? { effort: preferences?.effort } : {}),
+          ...(liveEffort ? { effort } : {}),
         },
         signal,
         {
