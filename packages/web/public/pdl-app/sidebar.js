@@ -750,7 +750,9 @@ function bindSidebar() {
           return { id: l.id, name: l.name, tint: l.color };
         }),
         phase: state.phase,
-        load: state.phase === 'generating' ? 'loading' : state.error ? 'error' : '',
+        generating: state.phase === 'generating',
+        organizerThreadId: state.organizerThreadId,
+        load: state.error ? 'error' : '',
         error: state.error,
         suggestions: state.suggestions
           .filter(function (r) {
@@ -891,7 +893,12 @@ function bindSidebar() {
   });
   A.cafeAutoClassify = async function () {
     await sidebarModalOpen({ v: 'classify' });
-    return A.clSuggest({});
+    const phase = owner()?.classification.phase;
+    if (phase === 'idle' || phase === 'done') return A.clSuggest({});
+  };
+  A.clOpenAssistant = function (d) {
+    A.close({ popup: 'chat.modal' });
+    return A.thread({ id: d.id });
   };
   const live = INPUTS.cafeLive;
   INPUTS.cafeLive = function (e) {

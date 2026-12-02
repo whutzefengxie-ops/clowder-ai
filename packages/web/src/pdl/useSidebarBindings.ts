@@ -29,6 +29,7 @@ export interface SidebarSource {
   classification: {
     phase: string;
     error: string;
+    organizerThreadId?: string;
     newLabels: PendingLabelSpec[];
     suggestions: { threadId: string; labels: string[]; accepted: boolean }[];
   };
@@ -41,12 +42,12 @@ export function useSidebarBindings(data: ChatData, needed: boolean | number = fa
   const sequence = useRef(0);
   const read = useRef<{ owner: SidebarOwner | null; error: unknown }>({ owner: null, error: null });
   const [, changed] = useState(0);
-  const classification = useRef<{
-    phase: string;
-    error: string;
-    newLabels: PendingLabelSpec[];
-    suggestions: { threadId: string; labels: string[]; accepted: boolean }[];
-  }>({ phase: 'idle', error: '', newLabels: [], suggestions: [] });
+  const classification = useRef<SidebarSource['classification']>({
+    phase: 'idle',
+    error: '',
+    newLabels: [],
+    suggestions: [],
+  });
   const source = useRef<SidebarSource>({ owner: null, classification: classification.current, attention: [] });
   const attention = useMemo(
     () =>
@@ -144,6 +145,7 @@ export function useSidebarBindings(data: ChatData, needed: boolean | number = fa
         return true;
       case 'clSuggest': {
         const state = classification.current;
+        if (state.phase === 'generating') return true;
         Object.assign(state, { phase: 'generating', error: '', newLabels: [], suggestions: [] });
         publish();
         try {
@@ -157,6 +159,8 @@ export function useSidebarBindings(data: ChatData, needed: boolean | number = fa
           const organizer =
             threads.find((t) => t.title === 'Thread 整理助手') ??
             (await write<{ id: string }>('/api/threads', { title: 'Thread 整理助手' }));
+          state.organizerThreadId = organizer.id;
+          publish();
           const format = labels.length
             ? '<!-- SUGGESTIONS_JSON:{"threadId1":["labelId1"]} -->'
             : '<!-- SUGGESTIONS_JSON:{"newLabels":[{"name":"标签名","color":"#hex"}],"assignments":{"threadId1":["标签名"]}} -->';

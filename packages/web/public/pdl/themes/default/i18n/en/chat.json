@@ -1,4 +1,9 @@
 {
+  "classify": {
+    "viewProgress": "View classification progress",
+    "background": "Generating suggestions. Closing the dialog keeps the analysis running. Return here to review.",
+    "openAssistant": "Open the organizer conversation"
+  },
   "threadSettings": {
     "reveal": {
       "title": "Reveal private messages"
