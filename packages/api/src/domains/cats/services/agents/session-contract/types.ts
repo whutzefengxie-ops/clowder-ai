@@ -14,6 +14,7 @@ type ExecutionPreferences = Pick<NonNullable<Service.AgentServiceOptions['execut
 
 export interface AgentSessionCapabilities {
   input: Support;
+  steer?: Support;
   inputReadReceipt: Support;
   inspectInput: Support;
   cancelTurn: Support;
@@ -112,6 +113,7 @@ export interface SupplementInput {
   messageIds: readonly string[];
 
   deliveryId: string;
+  force?: true;
 }
 
 export type InputResult =
