@@ -492,6 +492,62 @@ test('AcpClient concurrent close callers wait for the same real process exit', a
   }
 });
 
+for (const shell of [undefined, 'cmd.exe', 'bash.exe']) {
+  test(
+    `late ACP ${shell ?? 'direct child'} exit ${shell ? 'keeps' : 'clears'} the retirement barrier`,
+    { skip: Boolean(shell) && process.platform !== 'win32', timeout: 10_000 },
+    async (t) => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 12345,
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill: () => true,
+      });
+      t.after(() => {
+        child.stdout.end();
+        child.stderr.end();
+      });
+      child.stdin.on('data', (chunk) => {
+        const request = JSON.parse(chunk.toString());
+        child.stdout.write(JSON.stringify({ id: request.id, result: { agentInfo: { name: 'fixture' } } }) + '\n');
+      });
+      const client = new AcpClient({
+        command: 'fixture',
+        args: [],
+        cwd: process.cwd(),
+        preparedSpawn: { command: 'fixture', args: [], shell },
+        spawnFn(_command, _args, options) {
+          assert.equal(options.shell, shell);
+          return child;
+        },
+      });
+      await client.initialize();
+      const barrier = new AcpRetirementBarrier();
+      const closeError = await barrier.track('carrier', () => client.close()).catch((error) => error);
+      assert.ok(closeError instanceof Error);
+      assert.match(closeError.message, /did not exit after forced shutdown/);
+      child.emit('exit', 0, null);
+      await tick();
+
+      if (shell) {
+        await assert.rejects(barrier.wait('carrier'), (error) => error === closeError);
+        assert.equal(closeError.nativeExit, undefined);
+        assert.ok(!(closeError instanceof AcpChildExitTimeout));
+        return;
+      }
+      await barrier.wait('carrier');
+      assert.ok(closeError instanceof AcpChildExitTimeout);
+      assert.equal(client.ownsShutdownTimeout(closeError), true);
+      assert.ok(closeError.nativeExit);
+      const proof = await closeError.nativeExit;
+      assert.equal(proof.code, 0);
+      assert.equal(proof.signal, null);
+      assert.ok(proof.carrierGeneration);
+    },
+  );
+}
+
 for (const pi of [false, true]) {
   test(`idle eviction after a shutdown timeout ${pi ? 'keeps forced Pi retirement blocked' : 'recovers after real exit'}`, async () => {
     const retiring = gate();

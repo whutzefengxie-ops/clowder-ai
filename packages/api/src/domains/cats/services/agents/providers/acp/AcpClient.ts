@@ -298,6 +298,7 @@ export class AcpClient {
   private readonly liveSessions = new ActiveSessionCache();
   private child: ChildProcess | null = null;
   private carrier?: { carrierGeneration: string; carrierStartedAt: number; hostGeneration: string };
+  private canConfirmLateExit = true;
   /**
    * Exact environment the child received, captured at spawn. Host-side provider
    * evidence readers must resolve the same native home the CLI used — never the
@@ -467,6 +468,8 @@ export class AcpClient {
       if (!host) throw new Error('ACP carrier requires a prepared Windows provider Job');
       carrierLease.bindWindowsJob(host.job);
     }
+    // A Windows shell can exit without its native writer having stopped.
+    this.canConfirmLateExit = !IS_WINDOWS || !spawnOpts.shell;
     this.child = host
       ? host.launch({ command, args, cwd: this.config.cwd, env: spawnOpts.env, shell: spawnOpts.shell })
       : (doSpawn(command, args, spawnOpts) as ChildProcess);
@@ -1177,6 +1180,7 @@ export class AcpClient {
         KILL_GRACE_MS,
         this.initResult?.agentInfo?.name === PI_BRIDGE_NAME,
         this.carrier,
+        this.canConfirmLateExit,
       );
     const stopping = this.releaseStoppedCarrier();
     if (!this.providerHost || !stopping) return stopping;

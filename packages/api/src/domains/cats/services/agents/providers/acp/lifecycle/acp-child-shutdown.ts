@@ -53,6 +53,7 @@ export function shutdownAcpChild(
   graceMs: number,
   endStdin: boolean,
   carrier?: AcpCarrierIdentity,
+  canConfirmLateExit = true,
 ): Promise<void> {
   if (child.exitCode != null || child.signalCode != null) return Promise.resolve();
   return new Promise((resolve, reject) => {
@@ -76,11 +77,11 @@ export function shutdownAcpChild(
     const graceTimer = setTimeout(() => {
       forced = true;
       forcedTimer = setTimeout(() => {
-        if (endStdin) {
+        if (endStdin || !canConfirmLateExit) {
           finish(new Error('ACP process did not exit after forced shutdown'));
           return;
         }
-        // A late exit can confirm direct ownership ended. A forcibly killed Pi bridge cannot confirm its native writers.
+        // Only an exit that proves direct ownership ended can retire the carrier after the timeout.
         const exit = new Promise<Pick<AcpCarrierExit, 'exitedAt' | 'code' | 'signal'>>((confirm) =>
           child.once('exit', (code, signal) => confirm({ exitedAt: Date.now(), code, signal })),
         );
