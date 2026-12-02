@@ -298,7 +298,7 @@ export class AcpClient {
   private readonly liveSessions = new ActiveSessionCache();
   private child: ChildProcess | null = null;
   private carrier?: { carrierGeneration: string; carrierStartedAt: number; hostGeneration: string };
-  private canConfirmLateExit = true;
+  private canConfirmChildExit = true;
   /**
    * Exact environment the child received, captured at spawn. Host-side provider
    * evidence readers must resolve the same native home the CLI used — never the
@@ -469,7 +469,7 @@ export class AcpClient {
       carrierLease.bindWindowsJob(host.job);
     }
     // A Windows shell can exit without its native writer having stopped.
-    this.canConfirmLateExit = !IS_WINDOWS || !spawnOpts.shell;
+    this.canConfirmChildExit = !IS_WINDOWS || !spawnOpts.shell;
     this.child = host
       ? host.launch({ command, args, cwd: this.config.cwd, env: spawnOpts.env, shell: spawnOpts.shell })
       : (doSpawn(command, args, spawnOpts) as ChildProcess);
@@ -1174,13 +1174,15 @@ export class AcpClient {
 
     this.rl?.close();
     this.rejectAllPending(new Error('ACP client closed'));
+    if (!this.providerHost && !this.canConfirmChildExit && this.exited)
+      throw new Error('ACP wrapper exited; native retirement is unconfirmed');
     if (!this.providerHost && this.child?.pid !== undefined && !this.exited)
       await shutdownAcpChild(
         this.child,
         KILL_GRACE_MS,
         this.initResult?.agentInfo?.name === PI_BRIDGE_NAME,
         this.carrier,
-        this.canConfirmLateExit,
+        this.canConfirmChildExit,
       );
     const stopping = this.releaseStoppedCarrier();
     if (!this.providerHost || !stopping) return stopping;
@@ -1198,6 +1200,7 @@ export class AcpClient {
 
   private releaseStoppedCarrier(): Promise<void> | undefined {
     if (!this.carrierLease && !this.providerHost) return;
+    if (!this.providerHost && !this.canConfirmChildExit && this.child?.pid !== undefined) return;
     this.releasingCarrierLease ??= (async () => {
       // A failed preparation never launches a provider. Otherwise the Job owns the entire tree.
       const host = await this.providerHost?.catch(() => undefined);
@@ -1243,7 +1246,7 @@ export class AcpClient {
    * Transport errors can make `isAlive` false before the provider stops.
    */
   get hasExited(): boolean {
-    return this.providerHost ? this.providerTreeStopped : this.exited;
+    return this.providerHost ? this.providerTreeStopped : this.canConfirmChildExit && this.exited;
   }
 
   /** True when the latest prompt received a final RPC response, including a provider error. */

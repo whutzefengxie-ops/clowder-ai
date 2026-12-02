@@ -47,15 +47,17 @@ export class AcpProviderJobExitTimeout extends AcpChildExitTimeout {
   }
 }
 
-/** Resolve on an exit event, never on ChildProcess.killed or a grace-period timeout. */
+/** Wait for an exit event that can prove native retirement. */
 export function shutdownAcpChild(
   child: ChildProcess,
   graceMs: number,
   endStdin: boolean,
   carrier?: AcpCarrierIdentity,
-  canConfirmLateExit = true,
+  canConfirmChildExit = true,
 ): Promise<void> {
-  if (child.exitCode != null || child.signalCode != null) return Promise.resolve();
+  const wrapperExit = canConfirmChildExit ? undefined : new Error('ACP wrapper exited; native retirement is unconfirmed');
+  if (child.exitCode != null || child.signalCode != null)
+    return wrapperExit ? Promise.reject(wrapperExit) : Promise.resolve();
   return new Promise((resolve, reject) => {
     let forcedTimer: ReturnType<typeof setTimeout> | undefined;
     let forced = false;
@@ -69,7 +71,8 @@ export function shutdownAcpChild(
     };
     const exited = () =>
       finish(
-        endStdin && forced ? new Error('ACP process was forcibly killed; native retirement is unconfirmed') : undefined,
+        wrapperExit ??
+          (endStdin && forced ? new Error('ACP process was forcibly killed; native retirement is unconfirmed') : undefined),
       );
     const failed = () => finish(new Error('ACP process shutdown failed; retirement is not confirmed'));
     child.once('exit', exited);
@@ -77,7 +80,7 @@ export function shutdownAcpChild(
     const graceTimer = setTimeout(() => {
       forced = true;
       forcedTimer = setTimeout(() => {
-        if (endStdin || !canConfirmLateExit) {
+        if (endStdin || !canConfirmChildExit) {
           finish(new Error('ACP process did not exit after forced shutdown'));
           return;
         }

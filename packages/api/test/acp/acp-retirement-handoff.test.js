@@ -548,6 +548,66 @@ for (const shell of [undefined, 'cmd.exe', 'bash.exe']) {
   );
 }
 
+for (const shell of ['cmd.exe', 'bash.exe']) {
+  for (const timing of ['before close', 'during Stop']) {
+    test(
+      `Windows ACP ${shell} exit ${timing} cannot confirm native retirement`,
+      { skip: process.platform !== 'win32', timeout: 10_000 },
+      async (t) => {
+        const signals = [];
+        let released = 0;
+        const child = Object.assign(new EventEmitter(), {
+          pid: 12345,
+          exitCode: null,
+          signalCode: null,
+          stdin: new PassThrough(),
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          kill(signal) {
+            signals.push(signal);
+            return true;
+          },
+        });
+        t.after(() => {
+          child.stdout.end();
+          child.stderr.end();
+        });
+        child.stdin.on('data', (chunk) => {
+          const request = JSON.parse(chunk.toString());
+          child.stdout.write(JSON.stringify({ id: request.id, result: { agentInfo: { name: 'fixture' } } }) + '\n');
+        });
+        const client = new AcpClient({
+          command: 'fixture',
+          args: [],
+          cwd: process.cwd(),
+          preparedSpawn: { command: 'fixture', args: [], shell },
+          spawnFn: () => child,
+          acquireCarrierLease: async () => async () => {
+            released += 1;
+          },
+        });
+        await client.initialize();
+        const exitShell = () => {
+          child.signalCode = 'SIGTERM';
+          child.emit('exit', null, child.signalCode);
+        };
+        const barrier = new AcpRetirementBarrier();
+        if (timing === 'before close') exitShell();
+        const closing = barrier.track('carrier', () => client.close());
+        assert.deepEqual(signals, timing === 'during Stop' ? ['SIGTERM'] : []);
+        if (timing === 'during Stop') exitShell();
+        const error = await closing.catch((cause) => cause);
+        assert.ok(error instanceof Error, 'wrapper exit alone cannot make close succeed');
+        assert.match(error.message, /native retirement is unconfirmed/);
+        assert.equal(client.hasExited, false);
+        assert.ok(!(error instanceof AcpChildExitTimeout));
+        await assert.rejects(barrier.wait('carrier'), (cause) => cause === error);
+        assert.equal(released, 0, 'wrapper exit alone cannot release the native carrier lease');
+      },
+    );
+  }
+}
+
 for (const pi of [false, true]) {
   test(`idle eviction after a shutdown timeout ${pi ? 'keeps forced Pi retirement blocked' : 'recovers after real exit'}`, async () => {
     const retiring = gate();
