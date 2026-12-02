@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { catRegistry } from '@cat-cafe/shared';
+import Fastify from 'fastify';
+import { registerRuntimeCatalogRoute } from '../dist/routes/runtime-catalog-route.js';
 import { catalogRpc } from '../dist/routes/runtime-catalog-rpc.js';
 import { parseAcpCatalog } from '../dist/routes/runtime-model-catalog.js';
 
@@ -79,4 +82,67 @@ test('the reported default identifies its provider even when two providers use t
   assert.equal(result.defaultModel, '["custom","shared-model"]');
   assert.equal(result.defaultModelStatus, 'reported');
   assert.equal(result.defaultModelLabel, 'Custom Gateway / Shared Model');
+});
+
+test('a saved official DSH member never re-enters the legacy catalog or adopts its default', async (t) => {
+  const catId = 'catalog-fixture-bound-dsh';
+  const runtimeId = 'acp:' + catId;
+  const config = {
+    id: catId,
+    carrier: 'acp',
+    agentProvider: 'plugin:official.agent-dsh/dsh',
+    defaultModel: ' ["kit","selected-model"] ',
+  };
+  const registeredBefore = catRegistry.getAllConfigs();
+  catRegistry.register(catId, config);
+  const malformed = [
+    ['catalog-fixture-malformed-tuple', '["broken",42]'],
+    ['catalog-fixture-opaque-object', '{"model":"opaque"}'],
+    ['catalog-fixture-nested-route', '["provider","{}"]'],
+  ];
+  for (const [id, defaultModel] of malformed) catRegistry.register(id, { ...config, id, defaultModel });
+  t.after(() => {
+    catRegistry.reset();
+    for (const [id, saved] of Object.entries(registeredBefore)) catRegistry.register(id, saved);
+  });
+
+  let discoveries = 0;
+  let probes = 0;
+  const app = Fastify();
+  t.after(() => app.close());
+  registerRuntimeCatalogRoute(app, {
+    discoverRuntimes: async () => {
+      discoveries++;
+      return { runtimes: [{ id: 'dsh', installed: true, dshDesktop: true, models: ['wrong-default'] }] };
+    },
+    modelCatalogGeneration: async () => 'fixture',
+    discoverModelCatalog: async () => {
+      probes++;
+      return { status: 'live', models: [] };
+    },
+  });
+  const request = (payload) =>
+    app.inject({ method: 'POST', url: '/api/cats/runtime-models', headers: { 'x-cat-cafe-user': 'fixture' }, payload });
+  for (const payload of [{ runtimeId }, { runtimeId: 'dsh', catId, model: 'draft-model', refresh: true }]) {
+    const response = await request(payload);
+    assert.equal(response.statusCode, 200, response.payload);
+    assert.deepEqual(response.json(), {
+      status: 'configured',
+      models: [{ value: config.defaultModel, label: 'kit / selected-model' }],
+      selectedModel: config.defaultModel,
+      selectedModelLabel: 'kit / selected-model',
+      message: 'plugin_catalog_required',
+    });
+  }
+  for (const [id] of malformed)
+    assert.deepEqual((await request({ runtimeId: 'acp:' + id })).json(), {
+      status: 'configured',
+      models: [],
+      message: 'plugin_catalog_required',
+    });
+  assert.equal(discoveries, 0);
+  assert.equal(probes, 0);
+  const legacy = await request({ runtimeId: 'dsh' });
+  assert.deepEqual(legacy.json().models, [{ value: 'wrong-default', label: 'wrong-default' }]);
+  assert.equal(discoveries, 1);
 });

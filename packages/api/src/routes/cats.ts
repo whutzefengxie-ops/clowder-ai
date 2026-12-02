@@ -979,7 +979,9 @@ interface CatsRoutesOptions {
   resolveDshMemberConnectionClient?: ResolveDshMemberConnectionClient;
   nativeRuntimeDiscovery?: ReturnType<typeof registerAgentAccessRoutes>['readLegacyNativeRuntimes'];
   agentAccessDetection?: ReturnType<typeof registerAgentAccessRoutes>['readDetection'];
+  readAdapterModelCatalog?: import('./dsh-setup-route.js').DshSetupRouteOptions['readAdapterModelCatalog'];
   readDshAdapterDesktop?: ReturnType<typeof registerAgentAccessRoutes>['readDshAdapterDesktop'];
+  dshDesktopOnboardingOwned?: () => Promise<boolean>;
   resolveCarrierCapability?: (catId: CatId) => FreshnessCarrierCapability | undefined;
   runtimeCatalog?: RuntimeCatalogRouteOptions;
 }
@@ -1005,6 +1007,8 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
     runConnection: opts.runDshConnection,
     readDetection: opts.agentAccessDetection,
     readDshAdapterDesktop: opts.readDshAdapterDesktop,
+    dshDesktopOnboardingOwned: opts.dshDesktopOnboardingOwned,
+    readAdapterModelCatalog: opts.readAdapterModelCatalog,
     ...(opts.resolveDshMemberConnectionClient
       ? { isAvailable: async () => Boolean(await opts.resolveDshMemberConnectionClient?.()) }
       : {}),

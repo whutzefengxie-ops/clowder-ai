@@ -7487,6 +7487,106 @@ it.each([
   }
 }, 30_000);
 
+it.each([
+  'native',
+  'plugin',
+  'missing plugin',
+  'plugin at another path',
+  'another plugin',
+])('keeps the saved DSH source in the member editor (%s)', async (scenario) => {
+  const ref = 'plugin:official.agent-dsh/dsh';
+  const command = 'C:/DSH/resources/runtime/cli/bin/dsh.cmd';
+  const args = ['--profile', 'acp'];
+  const model = JSON.stringify(['owner-provider', 'chosen-model']);
+  const native = {
+    id: 'dsh',
+    label: 'Native Desktop',
+    dshDesktop: true,
+    installed: true,
+    models: [],
+    acp: { command },
+    form: {
+      ...initialState(),
+      clientId: 'acp',
+      carrier: 'acp',
+      configurationSource: 'native_tool',
+      acpCommand: command,
+      acpStartupArgs: args.join(' '),
+      acpTransport: 'stdio',
+    },
+  };
+  const pluginCommand = scenario === 'plugin at another path' ? 'D:/Other/resources/runtime/cli/bin/dsh.cmd' : command;
+  const plugin = {
+    ...native,
+    id: ref,
+    label: 'Official Desktop adapter',
+    acp: { command: pluginCommand, agentProvider: ref },
+    form: { ...native.form, acpCommand: pluginCommand, acpAgentProvider: ref },
+  };
+  const { isDshMember } = await import('@/lib/member-model-display');
+  const binding = scenario === 'native' ? undefined : scenario === 'another plugin' ? 'plugin:other/tool' : ref;
+  const saved = {
+    clientId: 'acp' as const,
+    agentProvider: binding,
+    acp: { command, startupArgs: args, transport: 'stdio' as const },
+  };
+  const meta = {
+    ...advancedMemberMetadata(),
+    dshMembers: isDshMember(saved) ? ['codex'] : [],
+    runtimes: scenario === 'missing plugin' ? [native] : [plugin, native],
+  };
+  const catalogs: { runtimeId?: string; ref?: string }[] = [];
+  const { dom, w } = await boot(
+    undefined,
+    (data) => {
+      Object.assign(data.cats[0], {
+        carrier: 'acp',
+        configurationSource: 'native_tool',
+        accountRef: '',
+        ...saved,
+        defaultModel: model,
+      });
+    },
+    undefined,
+    {},
+    (port) => {
+      const original = port.action;
+      port.action = (name, params, element) => {
+        if (name === 'membersRead') return meta;
+        if (name === 'memberRuntimeModels') {
+          catalogs.push(JSON.parse(params.value));
+          return { status: 'configured', models: [{ value: model, label: 'Chosen model' }] };
+        }
+        return original(name, params, element);
+      };
+    },
+  );
+  try {
+    w.eval("go('member-codex')");
+    await w.__settled();
+    const unavailable = scenario === 'missing plugin' || scenario === 'plugin at another path';
+    expect(w.eval('VM.member().form.runtimeChoice')).toBe(binding ?? '');
+    if (unavailable) {
+      expect.soft(w.eval('VM.member().form.clientName')).toBe(ref);
+      expect.soft(catalogs).toEqual([]);
+    } else if (scenario === 'another plugin') {
+      expect(w.eval('VM.member().form.dsh')).toBe(false);
+      expect(catalogs.map((row) => row.ref)).toEqual([binding]);
+    } else {
+      expect(catalogs.map((row) => row.runtimeId)).toContain(binding ?? 'dsh');
+      expect(catalogs.every((row) => row.runtimeId === (binding ?? 'dsh'))).toBe(true);
+    }
+    w.eval("go('members')");
+    await w.__settled();
+    w.eval("go('member-codex')");
+    await w.__settled();
+    expect(w.eval('VM.member().form.d.model')).toBe(model);
+    expect(w.eval('VM.member().form.save.n')).toBe(0);
+  } finally {
+    dom.window.close();
+  }
+});
+
 it.each(['desktop error', 'CLI only'])('keeps DSH member setup usable with %s', async (scenario) => {
   const meta = advancedMemberMetadata();
   const cli = scenario === 'CLI only';
@@ -10481,3 +10581,91 @@ describe('declared plugin ACP runtime picker', () => {
     }
   });
 });
+
+it.each([
+  'sys:1',
+  'pkg:v2',
+])('opens and resumes official AGY and Kimi account login from settings in %s', async (theme) => {
+  const profiles: Record<string, unknown>[] = [];
+  const commandFor = (agent: string) =>
+    `& 'G:/fake app/node/node.exe' 'G:/fake app/scripts/${agent}-account-login.js' --home 'G:/fake data/${agent} owner'`;
+  const posts: unknown[] = [];
+  const { dom, w } = await boot(undefined, undefined, undefined, {}, (port) => {
+    const { get, post } = port;
+    port.get = async (path, params) => {
+      if (path === '/api/config/console-themes') return { themes: { active: theme, customs: [] } };
+      if (path === '/api/accounts') return { providers: profiles.slice() };
+      if (path.startsWith('/api/accounts/')) return { selection: { members: [] } };
+      return get(path, params);
+    };
+    port.post = async (path, params, body) => {
+      if (path !== '/api/accounts') return post(path, params, body);
+      posts.push(body);
+      const fields = body as { kimiOAuth?: boolean; displayName: string; clientId: string };
+      const kimi = fields.kimiOAuth === true;
+      const command = commandFor(kimi ? 'kimi' : 'agy');
+      const profile = {
+        id: kimi ? 'kimi-fixture' : 'agy-fixture',
+        displayName: fields.displayName,
+        clientId: fields.clientId,
+        authType: 'oauth',
+        models: [],
+        ...(kimi
+          ? { kimiManagedOAuth: true, kimiLoginReady: false, kimiLoginCommand: command }
+          : { agy: { storage: 'cli_file' }, agyLoginStatus: 'not_logged_in', agyLoginCommand: command }),
+      };
+      profiles.push(profile);
+      return { profile };
+    };
+  });
+  try {
+    const click = (selector: string) => {
+      const target = w.document.querySelector<HTMLButtonElement>(selector);
+      expect(target, selector).not.toBeNull();
+      target?.click();
+    };
+    const openMenu = () => {
+      if (theme === 'pkg:v2') {
+        const menu = w.document.querySelector<HTMLDetailsElement>('.account-add');
+        expect(menu).not.toBeNull();
+        if (menu && !menu.open) click('.account-add summary');
+      } else {
+        const label = w.eval("tc('accounts.add')");
+        click('button[aria-label="' + label + '"]');
+      }
+    };
+    w.eval('go("accounts")');
+    await w.__settled();
+    await vi.waitFor(() => expect(w.eval('PACK_LOADED')).toBe(theme === 'pkg:v2' ? 'v2' : null));
+    for (const agent of ['agy', 'kimi']) {
+      openMenu();
+      click('[data-act="' + agent + 'Open"]');
+      expect(w.document.getElementById(agent + '-note')).not.toBeNull();
+      w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await w.__settled();
+      expect(posts).toHaveLength(agent === 'agy' ? 0 : 1);
+      openMenu();
+      click('[data-act="' + agent + 'Open"]');
+      const input = w.document.getElementById(agent + '-note') as HTMLInputElement;
+      input.value = agent + ' QA';
+      input.dispatchEvent(new w.Event('input', { bubbles: true }));
+      click('form[data-form="dialog"] button[type="submit"]');
+      await w.__settled();
+      await vi.waitFor(() =>
+        expect(posts.at(-1)).toEqual({
+          displayName: agent + ' QA',
+          clientId: agent === 'agy' ? 'google' : 'kimi',
+          authType: 'oauth',
+          [agent + 'OAuth']: true,
+        }),
+      );
+      await vi.waitFor(() => expect(w.document.body.textContent).toContain(commandFor(agent)));
+      click('[data-act="nativeLoginRefresh"]');
+      await w.__settled();
+      expect(w.document.body.textContent).toContain(commandFor(agent));
+    }
+    expect(posts).toHaveLength(2);
+  } finally {
+    dom.window.close();
+  }
+}, 60_000);

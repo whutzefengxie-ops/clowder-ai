@@ -7931,6 +7931,7 @@ pdl:
               change: md
               args:
                 k: model
+                modelId: $.form.d.modelId
               mono: true
               placeholder: t:memberForm.runtime.follow
               listFrom:
@@ -24112,6 +24113,22 @@ pdl:
           props:
             data: "@"
       bare: true
+    dlg.agy:
+      title: t:accounts.agy.title
+      ok: t:common.save
+      fields:
+        - label: t:accounts.form.noteName
+          id: agy-note
+          value: $.name
+          req: true
+    dlg.kimi:
+      title: t:accounts.kimi.title
+      ok: t:common.save
+      fields:
+        - label: t:accounts.form.noteName
+          id: kimi-note
+          value: $.name
+          req: true
     dlg.token:
       okArgs:
         name: t:accounts.token.longLivedToken

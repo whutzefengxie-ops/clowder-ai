@@ -270,6 +270,7 @@ export const agentAccessModelCatalogSchema = z.object({
   defaultModelSource: agentAccessCatalogSource.optional(),
   defaultEffortSource: agentAccessCatalogSource.optional(),
   selectedModel: z.string().optional(),
+  selectedModelLabel: z.string().optional(),
   selectedEffort: z.string().optional(),
   selectedEffortLabel: z.string().optional(),
   selectedEffortSource: agentAccessCatalogSource.optional(),
@@ -518,6 +519,7 @@ export type AgentAccessDetection = z.infer<typeof agentAccessDetectionSchema>;
 export interface AgentAccessDetectionContext {
   readonly projectRoot: string;
   readonly piBridgeEntry: string;
+  readonly omitDshDesktopOnboarding?: true;
   readonly members: readonly {
     readonly id: string;
     readonly clientId: string;

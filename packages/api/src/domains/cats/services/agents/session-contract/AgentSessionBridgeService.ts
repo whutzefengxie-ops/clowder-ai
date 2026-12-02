@@ -20,6 +20,7 @@ interface BridgeInput {
     ctx: { sessionId: string },
   ): void | Promise<void>;
   passHostOptions?: boolean;
+  resolveInstructions?(options: InvokeOptions): Promise<string>;
   metadata?: { provider: string; model: string };
   log?: { info(...a: unknown[]): void; warn(...a: unknown[]): void };
 }
@@ -81,13 +82,14 @@ export class AgentSessionBridgeService implements Service.AgentService {
       }),
     );
   }
-  private open(
+  private async open(
     host: BridgeHostSession,
     options: InvokeOptions,
     signal: AbortSignal,
   ): Promise<Contract.OpenSessionResult> {
-    const instructions =
-      options.registeredAcpLaunch?.agyProfile && options.frozenL0Input
+    const instructions = this.input.resolveInstructions
+      ? await this.input.resolveInstructions(options)
+      : options.registeredAcpLaunch?.agyProfile && options.frozenL0Input
         ? renderFrozenL0Input(options.frozenL0Input)
         : (options.systemPrompt ?? '');
     const { provider } = this.input;
@@ -214,15 +216,7 @@ export class AgentSessionBridgeService implements Service.AgentService {
     signal: AbortSignal,
     session: Extract<Contract.OpenSessionResult, { ok: true }>,
   ): AsyncIterable<AgentMessage> {
-    const cancel = () => {
-      this.close(live);
-      void this.input.provider
-        .cancelTurn(live.sessionId, live.turn, 'abort')
-        .catch(() => this.input.log?.warn('Session turn cancellation failed'));
-    };
     const iterator = events[Symbol.asyncIterator]();
-    signal.addEventListener('abort', cancel, { once: true });
-    if (signal.aborted) cancel();
     try {
       while (true) {
         const next = await iterator.next();
@@ -247,7 +241,6 @@ export class AgentSessionBridgeService implements Service.AgentService {
         if (next.value.type === 'done') return;
       }
     } finally {
-      signal.removeEventListener('abort', cancel);
       await iterator.return?.();
     }
   }
@@ -300,17 +293,33 @@ export class AgentSessionBridgeService implements Service.AgentService {
     if (error instanceof SessionFailure) return error;
     return new SessionFailure('session_contract_failed', error instanceof Error ? error.message : String(error));
   }
+  private cancelled(error: unknown, signal: AbortSignal): boolean {
+    if (!signal.aborted) return false;
+    if (error instanceof SessionFailure && error.code === 'cancelled') return true;
+    const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    return /abort|cancel|closed|terminated|SIGTERM/i.test(text);
+  }
   private async *run(prompt: Contract.PromptSource, options?: InvokeOptions): AsyncIterable<AgentMessage> {
     const metadata: MessageMetadata = {
       ...(this.input.metadata ?? { provider: 'session-contract', model: 'unknown' }),
     };
     const signal = options?.signal ?? new AbortController().signal;
     let live: LiveTurn | undefined;
+    let cancelLive: (() => void) | undefined;
     let startMayHaveAccepted = false;
     let terminal: AgentMessage | undefined;
     try {
       const prepared = await this.prepare(options, signal, prompt, metadata);
       live = prepared.live;
+      cancelLive = () => {
+        if (!live) return;
+        this.close(live);
+        void this.input.provider
+          .cancelTurn(live.sessionId, live.turn, 'abort')
+          .catch(() => this.input.log?.warn('Session turn cancellation failed'));
+      };
+      signal.addEventListener('abort', cancelLive, { once: true });
+      if (signal.aborted) cancelLive();
       const { host, session, invocation } = prepared;
       const fallback = session.resumeFallback;
       if (fallback) {
@@ -343,13 +352,15 @@ export class AgentSessionBridgeService implements Service.AgentService {
         yield message;
       }
     } catch (error) {
-      const failure = this.failure(error);
+      const failure =
+        signal.aborted && this.cancelled(error, signal) ? new SessionFailure('cancelled') : this.failure(error);
       terminal = this.message('done', metadata, {
         errorCode: failure.code,
         ...(startMayHaveAccepted ? { providerTeardown: 'unconfirmed' as const } : {}),
       });
       if (!signal.aborted) yield this.message('error', metadata, { errorCode: failure.code, error: failure.message });
     } finally {
+      if (cancelLive) signal.removeEventListener('abort', cancelLive);
       if (live) {
         this.active.delete(live.sessionId);
         this.close(live);

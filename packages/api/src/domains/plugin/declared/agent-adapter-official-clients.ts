@@ -1,3 +1,6 @@
+import type { CatConfig } from '@cat-cafe/shared';
+import type { SessionImplementationRef } from '../../cats/services/agents/session-contract/implementation-registry.js';
+import { resolveMemberSessionRef } from '../../cats/services/agents/session-contract/plugin-agent-provider.js';
 import type { PluginPackageProvenance } from '../host-inventory/types.js';
 
 export const officialDshClient = {
@@ -11,6 +14,18 @@ export const dshDesktopAdapterRef = 'plugin:official.agent-dsh/dsh';
 export const agyAdapterRef = 'plugin:official.agent-agy/agy';
 export const codexAdapterRef = 'plugin:official.agent-codex/codex';
 export const claudeAdapterRef = 'plugin:official.agent-claude-code/claude-code';
+export const kimiAdapter = { pluginId: 'official.agent-kimi', contributionId: 'kimi' } as const;
+export const kimiAdapterRef = `plugin:${kimiAdapter.pluginId}/${kimiAdapter.contributionId}` as const;
+/** The native Kimi carrier now belongs to its adapter. The saved member is unchanged. */
+export function resolveRuntimeMemberSessionRef(
+  member: Pick<CatConfig, 'clientId' | 'carrier' | 'agentProvider'>,
+  legacy?: SessionImplementationRef,
+  nested?: unknown,
+): SessionImplementationRef | undefined {
+  const saved = resolveMemberSessionRef(member.agentProvider, legacy, nested);
+  return saved ?? (member.clientId === 'kimi' && member.carrier !== 'acp' ? kimiAdapter : undefined);
+}
+
 // Exact Owner-installed archives approved for local use before catalog release.
 const approvedLocalArchiveOwners = new Map([
   [
@@ -49,9 +64,8 @@ const approvedLocalArchiveOwners = new Map([
 
 export const officialNativeClients = [
   {
-    pluginId: 'official.agent-kimi',
+    ...kimiAdapter,
     legacyDiscoveryId: 'kimi',
-    contributionId: 'kimi',
     catalogId: 'official.agent-kimi',
     packageName: '@clowder-ai/agent-kimi',
     command: 'kimi',
@@ -64,6 +78,7 @@ export const officialNativeClients = [
     catalogId: 'official.agent-codex',
     packageName: '@clowder-ai/agent-codex',
     command: 'codex',
+    terminalCommand: undefined,
   },
   {
     pluginId: 'official.agent-claude-code',
@@ -72,6 +87,7 @@ export const officialNativeClients = [
     catalogId: 'official.agent-claude-code',
     packageName: '@clowder-ai/agent-claude-code',
     command: 'claude',
+    terminalCommand: undefined,
   },
   {
     pluginId: 'official.agent-agy',
@@ -80,6 +96,7 @@ export const officialNativeClients = [
     catalogId: 'official.agent-agy',
     packageName: '@clowder-ai/agent-agy',
     command: 'agy',
+    terminalCommand: undefined,
   },
   { ...officialDshClient, legacyDiscoveryId: undefined, terminalCommand: undefined },
 ];

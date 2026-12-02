@@ -40,6 +40,9 @@ import {
   agyAdapterRef,
   claudeAdapterRef,
   codexAdapterRef,
+  kimiAdapter,
+  kimiAdapterRef,
+  resolveRuntimeMemberSessionRef,
 } from '../../../../plugin/declared/agent-adapter-official-clients.js';
 import type { AgentService, AgentServiceOptions } from '../../types.js';
 import {
@@ -230,13 +233,11 @@ export function freezeExecutionAccountBinding(input: {
     throw new Error(
       `account "${account.id}" is configured as api_key but has no API key set — add the key in Hub > account settings`,
     );
+  const nativeKimi = catConfig?.clientId === 'kimi' && resolveRuntimeMemberSessionRef(catConfig) === kimiAdapter;
+  if (nativeKimi && account?.syntheticNative && account.authType === 'oauth' && !effectiveAccountRef) account = null;
   const resolvedAccount = account ? deepFreeze(structuredClone(account)) : null;
   const kimiHome = resolvedAccount?.client === 'kimi' ? resolvedAccount.envVars?.KIMI_CODE_HOME : undefined;
-  if (
-    kimiHome &&
-    isKimiManagedOAuthDirectory(kimiHome) &&
-    catConfig?.agentProvider !== 'plugin:official.agent-kimi/kimi'
-  )
+  if (kimiHome && isKimiManagedOAuthDirectory(kimiHome) && catConfig?.agentProvider !== kimiAdapterRef && !nativeKimi)
     throw new Error('受管 Kimi OAuth 私有目录只用于独立 Kimi 插件。');
   if (
     agyAdapter &&
