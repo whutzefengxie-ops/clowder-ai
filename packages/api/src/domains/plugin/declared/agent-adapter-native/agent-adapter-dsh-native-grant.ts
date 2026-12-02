@@ -14,6 +14,10 @@ import {
 } from '../../../../utils/dsh-desktop-launch.js';
 import { AgentAdapterAcpClient as AcpClient } from '../../../cats/services/agents/providers/acp/AcpChildLauncher.js';
 import { resolveAcpBootstrapCwd } from '../../../cats/services/agents/providers/acp/acp-bootstrap-cwd.js';
+import {
+  resolveAcpBootstrap,
+  verifyAcpBootstrap,
+} from '../../../cats/services/agents/providers/acp/bootstrap/acp-bootstrap-context.js';
 import type { AgentServiceOptions } from '../../../cats/services/types.js';
 import type { AgentAdapterRuntimeGrant } from '../agent-adapter-access.js';
 import { createAgentAdapterAcpRuntime } from './agent-adapter-acp-runtime.js';
@@ -117,10 +121,44 @@ async function createDesktopClient(
     throw new Error('DSH startup request is outside the Host grant');
 
   const cwd = await realpath(launch.cwd);
-  const boot = () => resolveAcpBootstrapCwd(projectRoot, 'dsh-adapter-' + launch.catId);
-  const bootstrap = boot();
+  const profile = 'dsh-adapter-' + launch.catId;
+  const preparedEnv = {
+    ...Object.fromEntries(
+      ['SystemRoot', 'WINDIR', 'ComSpec', 'PATH', 'PATHEXT', 'SystemDrive', 'OS', 'ProgramFiles']
+        .filter((key) => process.env[key])
+        .map((key) => [key, process.env[key]]),
+    ),
+    ...desktop.env,
+    DSH_HOME: home,
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: home,
+    LOCALAPPDATA: home,
+    TEMP: home,
+    TMP: home,
+    DSH_TELEMETRY_DISABLED: '1',
+    NO_PROXY: '127.0.0.1,localhost',
+  };
+  const verified =
+    process.platform === 'win32' && process.env.CAT_CAFE_DSH_ACP_BOOTSTRAP_ROOT
+      ? verifyAcpBootstrap(
+          resolveAcpBootstrap(projectRoot, profile, config, ''),
+          profile,
+          undefined,
+          undefined,
+          false,
+          {
+            command: desktop.command,
+            args: [...desktop.args, ...args],
+            env: preparedEnv,
+          },
+        )
+      : undefined;
+  const bootstrap = verified?.cwd ?? resolveAcpBootstrapCwd(projectRoot, profile);
   const token = randomUUID();
   const startupPath = join(bootstrap, 'dsh-identity-' + token + '.patch.json');
+  const privateAsset = verified ? join(bootstrap, 'dsh-l0-' + token + '.mjs') : undefined;
+  const privateBinding = verified ? join(bootstrap, 'dsh-binding-' + token + '.patch.yml') : undefined;
   const credentials =
     compatibility.desktopVersion === '0.2.3-alpha.2' ? join(bootstrap, 'dsh-credentials-' + token + '.mjs') : undefined;
   // Alpha.2 exposes the same root context under Cordis's public symbol. Keep the saved bridge unchanged.
@@ -131,43 +169,39 @@ async function createDesktopClient(
       )
     : undefined;
   const content = buildDshDesktopStartupPatch({
-    patch: binding.patch,
+    patch: verified ? [] : binding.patch,
     bridge,
     ...(credentials ? { credentials } : {}),
-    asset,
+    asset: privateAsset ?? asset,
     marker,
     body: launch.instructions,
   });
   let client: AcpClient | undefined;
   try {
+    if (privateAsset) await writeFile(privateAsset, await readFile(asset), { flag: 'wx', mode: 0o600 });
+    if (privateBinding) await writeFile(privateBinding, binding.patchText, { flag: 'wx', mode: 0o600 });
     if (credentials && credentialBody) await writeFile(credentials, credentialBody, { flag: 'wx', mode: 0o600 });
     await writeFile(startupPath, content, { flag: 'wx', mode: 0o600 });
-    const env = Object.fromEntries(
-      ['SystemRoot', 'WINDIR', 'ComSpec', 'PATH', 'PATHEXT', 'SystemDrive', 'OS', 'ProgramFiles']
-        .filter((key) => process.env[key])
-        .map((key) => [key, process.env[key]]),
-    );
     client = new AcpClient({
       command: desktop.command,
       args: [],
       cwd: bootstrap,
       stdinShutdownGraceMs: 45_000,
-      preparedSpawn: { command: desktop.command, args: [...desktop.args, '--profile', 'acp', '--patch', startupPath] },
-      preparedEnv: {
-        ...env,
-        ...desktop.env,
-        DSH_HOME: home,
-        HOME: home,
-        USERPROFILE: home,
-        APPDATA: home,
-        LOCALAPPDATA: home,
-        TEMP: home,
-        TMP: home,
-        DSH_TELEMETRY_DISABLED: '1',
-        NO_PROXY: '127.0.0.1,localhost',
+      preparedSpawn: {
+        command: desktop.command,
+        args: [
+          ...desktop.args,
+          '--profile',
+          'acp',
+          ...(privateBinding ? ['--patch', privateBinding] : []),
+          '--patch',
+          startupPath,
+        ],
       },
-      verifyBootstrapCwd() {
-        if (boot() !== bootstrap) throw new Error('DSH ACP bootstrap directory changed');
+      preparedEnv,
+      verifyBootstrapCwd(command, startupArgs, env) {
+        const checked = verified?.verifyCwd(command, startupArgs, env) ?? resolveAcpBootstrapCwd(projectRoot, profile);
+        if (checked !== bootstrap) throw new Error('DSH ACP bootstrap directory changed');
       },
     });
     if (
@@ -183,7 +217,9 @@ async function createDesktopClient(
     await client?.close().catch(() => {});
     throw error;
   } finally {
-    await Promise.allSettled([unlink(startupPath), ...(credentials ? [unlink(credentials)] : [])]);
+    await Promise.allSettled(
+      [startupPath, privateAsset, privateBinding, credentials].map((path) => path && unlink(path)),
+    );
   }
 }
 

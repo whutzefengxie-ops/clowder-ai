@@ -45,7 +45,7 @@ export function verifyAcpBootstrap(
   bootstrapRoot?: string,
   env?: Record<string, string>,
   strictRoot = false,
-  launch: { readonly command: string; readonly args: readonly string[] } = base,
+  launch: { readonly command: string; readonly args: readonly string[]; readonly env?: NodeJS.ProcessEnv } = base,
 ): VerifiedAcpBootstrapContext {
   const isolatedDshRoot =
     process.platform === 'win32' && isDshLauncher(base.command, base.args)
@@ -66,7 +66,7 @@ export function verifyAcpBootstrap(
   const isolation = auditedWindowsAcpStartup(
     launch.command,
     [...launch.args],
-    buildChildEnv(env, { workingDirectory: base.projectRoot }),
+    launch.env ?? buildChildEnv(env, { workingDirectory: base.projectRoot }),
     isolatedDshRoot,
   );
   if (isolatedDshRoot && isolation !== 'dsh-desktop-0.2.2-rc.5')
@@ -88,7 +88,7 @@ export function verifyAcpBootstrap(
   const verifyCwd = (
     command = launch.command,
     args = [...launch.args],
-    childEnv = buildChildEnv(env, { workingDirectory: cwd }),
+    childEnv = launch.env ?? buildChildEnv(env, { workingDirectory: cwd }),
   ) => {
     if (isolation && auditedWindowsAcpStartup(command, args, childEnv, isolatedDshRoot) !== isolation) {
       if (isolatedDshRoot) throw new Error('dsh_setup_bootstrap_startup_changed');
