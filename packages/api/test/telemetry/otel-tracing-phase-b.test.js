@@ -70,7 +70,6 @@ test('F153 Phase B: parentSpan threading through call chain', async (t) => {
     'CodexAgentService.ts',
     'agy-native/agy-native-launch.ts',
     'OpenCodeAgentService.ts',
-    'KimiAgentService.ts',
   ];
 
   for (const file of CLI_PROVIDERS) {

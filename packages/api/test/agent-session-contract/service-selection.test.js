@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { AcpAgentService } from '../../dist/domains/cats/services/agents/providers/acp/AcpAgentService.js';
-import { KimiAgentService } from '../../dist/domains/cats/services/agents/providers/KimiAgentService.js';
+import { KimiAgentService } from '../fixtures/legacy/KimiAgentService.mjs';
 import { SessionImplementationRegistry } from '../../dist/domains/cats/services/agents/session-contract/implementation-registry.js';
 import {
   RegisteredSessionAgentService,

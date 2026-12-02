@@ -6,7 +6,7 @@ import { AgyNativeAgentService } from '../src/domains/cats/services/agents/provi
 import { ClaudeAgentService } from '../src/domains/cats/services/agents/providers/ClaudeAgentService.js';
 import { ClaudeSdkAgentService } from '../src/domains/cats/services/agents/providers/ClaudeSdkAgentService.js';
 import { CodexAgentService } from '../src/domains/cats/services/agents/providers/CodexAgentService.js';
-import { KimiAgentService } from '../src/domains/cats/services/agents/providers/KimiAgentService.js';
+import { KimiAgentService } from './fixtures/legacy/KimiAgentService.ts';
 import { sessionCacheRuntimeKey } from '../src/domains/cats/services/session/cache/session-cache-runtime.js';
 
 test('real catalog members and real service carrier declarations share canonical cache keys', () => {

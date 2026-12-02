@@ -8,7 +8,7 @@ import { writeCatalogAccount } from '../dist/config/catalog-accounts.js';
 import { prepareInvocationExecutionBinding } from '../dist/domains/cats/services/agents/invocation/invoke-single-cat.js';
 import { AcpAgentService } from '../dist/domains/cats/services/agents/providers/acp/AcpAgentService.js';
 import { ClaudeAgentService } from '../dist/domains/cats/services/agents/providers/ClaudeAgentService.js';
-import { KimiAgentService } from '../dist/domains/cats/services/agents/providers/KimiAgentService.js';
+import { KimiAgentService } from './fixtures/legacy/KimiAgentService.mjs';
 import { OpenCodeAgentService } from '../dist/domains/cats/services/agents/providers/OpenCodeAgentService.js';
 import { ExecutionAdmissionConflict } from '../dist/domains/cats/services/agents/registry/AgentServiceUnavailableError.js';
 import { isolateAccountAuthEnvironment } from './helpers/account-auth-environment.js';

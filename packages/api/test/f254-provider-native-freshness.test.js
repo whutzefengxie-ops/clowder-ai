@@ -9,7 +9,7 @@ import {
   classifyCodexProtocolItem,
   classifyCodexSafeBoundary,
 } from '../dist/domains/cats/services/agents/providers/codex-app-server-boundary.js';
-import { KimiAgentService } from '../dist/domains/cats/services/agents/providers/KimiAgentService.js';
+import { KimiAgentService } from './fixtures/legacy/KimiAgentService.mjs';
 import { FreshnessAttentionEventLog } from '../dist/domains/cats/services/freshness/FreshnessAttentionEventLog.js';
 import { buildTmuxAgentCarrierPaneCommand } from '../dist/domains/terminal/tmux-agent-carrier-session.js';
 import { buildProviderNativeFreshnessCoverage } from '../dist/infrastructure/harness-eval/freshness/provider-native-freshness-coverage.js';

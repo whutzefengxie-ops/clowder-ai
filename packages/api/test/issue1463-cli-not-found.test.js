@@ -23,7 +23,7 @@ const { AgyNativeStartupError } = await import(
 const { missingAgyNativeCliError } = await import(
   '../dist/domains/cats/services/agents/providers/agy-native/agy-native-launch.js'
 );
-const { KimiAgentService } = await import('../dist/domains/cats/services/agents/providers/KimiAgentService.js');
+const { KimiAgentService } = await import('./fixtures/legacy/KimiAgentService.mjs');
 const { CodexAgentService } = await import('../dist/domains/cats/services/agents/providers/CodexAgentService.js');
 const { catRegistry } = await import('@cat-cafe/shared');
 const { invalidateCliCommand, resolveCliCommand } = await import('../dist/utils/cli-resolve.js');

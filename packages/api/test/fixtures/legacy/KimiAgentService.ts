@@ -1,3 +1,4 @@
+// Archived executor used by historical Kimi regression fixtures. Production members use the independent adapter.
 /** Kimi Code service — native identity channel and stream-json replies. */
 
 import { readFileSync } from 'node:fs';
@@ -10,17 +11,17 @@ import type {
   AgentAccessKimiLaunch,
   AgentAccessNativeLaunchArguments,
 } from '@clowder-ai/agent-contract';
-import { getCatModel } from '../../../../../config/cat-models.js';
-import { estimateCostFromTokens } from '../../../../../config/model-pricing.js';
-import { createModuleLogger } from '../../../../../infrastructure/logger.js';
-import { buildCliNotFoundDiagnostic } from '../../../../../utils/cli-diagnostics.js';
-import { formatCliExitError } from '../../../../../utils/cli-format.js';
-import { formatCliNotFoundError } from '../../../../../utils/cli-resolve.js';
-import { isCliError, isCliTimeout, isLivenessWarning, spawnCli } from '../../../../../utils/cli-spawn.js';
-import type { SpawnFn } from '../../../../../utils/cli-types.js';
-import { resolveKimiCliRuntime, resolveKimiRuntimePaths } from '../../../../../utils/kimi-cli-runtime.js';
-import { readKimiModelMetadata } from '../../../../../utils/kimi-model-metadata.js';
-import { CliRawArchive } from '../../session/CliRawArchive.js';
+import { getCatModel } from '../../../src/config/cat-models.js';
+import { estimateCostFromTokens } from '../../../src/config/model-pricing.js';
+import { createModuleLogger } from '../../../src/infrastructure/logger.js';
+import { buildCliNotFoundDiagnostic } from '../../../src/utils/cli-diagnostics.js';
+import { formatCliExitError } from '../../../src/utils/cli-format.js';
+import { formatCliNotFoundError } from '../../../src/utils/cli-resolve.js';
+import { isCliError, isCliTimeout, isLivenessWarning, spawnCli } from '../../../src/utils/cli-spawn.js';
+import type { SpawnFn } from '../../../src/utils/cli-types.js';
+import { resolveKimiCliRuntime, resolveKimiRuntimePaths } from '../../../src/utils/kimi-cli-runtime.js';
+import { readKimiModelMetadata } from '../../../src/utils/kimi-model-metadata.js';
+import { CliRawArchive } from '../../../src/domains/cats/services/session/CliRawArchive.js';
 import type {
   AgentFreshnessCarrierCapability,
   AgentMessage,
@@ -29,11 +30,11 @@ import type {
   MessageMetadata,
   PreparedProviderRequestV1,
   ToolExecutionPolicy,
-} from '../../types.js';
-import type { RawArchiveSink } from '../providers/codex-audit-hooks.js';
-import { sanitizeRawEvent } from '../providers/codex-audit-hooks.js';
-import { collectImageAccessDirectories } from './image-cli-bridge.js';
-import { extractTrustedImagePaths } from './image-paths.js';
+} from '../../../src/domains/cats/services/types.js';
+import type { RawArchiveSink } from '../../../src/domains/cats/services/agents/providers/codex-audit-hooks.js';
+import { sanitizeRawEvent } from '../../../src/domains/cats/services/agents/providers/codex-audit-hooks.js';
+import { collectImageAccessDirectories } from '../../../src/domains/cats/services/agents/providers/image-cli-bridge.js';
+import { extractTrustedImagePaths } from '../../../src/domains/cats/services/agents/providers/image-paths.js';
 import {
   buildApiKeyEnv,
   readKimiConfiguredModel,
@@ -43,28 +44,28 @@ import {
   resolveKimiEffortLevel,
   resolveKimiModelAlias,
   resolveKimiShareDir,
-} from './kimi-config.js';
-import { buildKimiPrompt } from './kimi-event-parser.js';
+} from '../../../src/domains/cats/services/agents/providers/kimi-config.js';
+import { buildKimiPrompt } from '../../../src/domains/cats/services/agents/providers/kimi-event-parser.js';
 import {
   buildKimiL0AgentFileContent,
   isKimiNativeL0ChannelAvailable,
   KIMI_V2_ENGINE_ENV_KEY,
   removeKimiL0AgentFileDir,
   writeKimiL0AgentFile,
-} from './kimi-l0-agent-file.js';
+} from '../../../src/domains/cats/services/agents/providers/kimi-l0-agent-file.js';
 import {
   computeKimiL0Fingerprint,
   lookupKimiL0Fingerprint,
   recordKimiL0Fingerprint,
-} from './kimi-l0-session-fingerprint.js';
-import { captureKimiMcpConfig, type KimiMcpLease, prepareKimiMcpConfig } from './kimi-mcp-config.js';
-import { assertKimiMemberAccount, captureKimiMemberOptions, prepareKimiMemberProfile } from './kimi-scoped-native.js';
-import { ensureKimiSecretHooks } from './kimi-secret-hooks.js';
-import { compileL0ViaSubprocess } from './l0-compiler.js';
+} from '../../../src/domains/cats/services/agents/providers/kimi-l0-session-fingerprint.js';
+import { captureKimiMcpConfig, type KimiMcpLease, prepareKimiMcpConfig } from '../../../src/domains/cats/services/agents/providers/kimi-mcp-config.js';
+import { assertKimiMemberAccount, captureKimiMemberOptions, prepareKimiMemberProfile } from '../../../src/domains/cats/services/agents/providers/kimi-scoped-native.js';
+import { ensureKimiSecretHooks } from '../../../src/domains/cats/services/agents/providers/kimi-secret-hooks.js';
+import { compileL0ViaSubprocess } from '../../../src/domains/cats/services/agents/providers/l0-compiler.js';
 
 const log = createModuleLogger('kimi-agent');
 
-export { resolveKimiEffortLevel } from './kimi-config.js';
+export { resolveKimiEffortLevel } from '../../../src/domains/cats/services/agents/providers/kimi-config.js';
 
 interface KimiAgentServiceOptions {
   catId?: CatId;
@@ -139,7 +140,7 @@ export class KimiAgentService implements AgentService {
 
   assertScopedMemberAccount = assertKimiMemberAccount;
 
-  contextCapability(): import('../../types.js').AgentContextCapability {
+  contextCapability(): import('../../../src/domains/cats/services/types.js').AgentContextCapability {
     return {
       provider: 'kimi',
       carrier: 'stream_json',

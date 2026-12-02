@@ -36,7 +36,7 @@ export const KIMI_V2_ENGINE_ENV_KEY = 'KIMI_CODE_EXPERIMENTAL_FLAG';
  * Whether the native `--agent-file` L0 channel is usable on this machine:
  * Kimi Code (`kimi`) is the only supported runtime. A retired `kimi-cli`
  * installation must not disable the native channel.
- * Shared by KimiAgentService.injectsL0Natively() and the F237 compiled-preview
+ * Shared by the Kimi adapter and the F237 compiled-preview
  * route so both agree on whether kimi cats inject L0 natively *here*.
  */
 export function isKimiNativeL0ChannelAvailable(): boolean {

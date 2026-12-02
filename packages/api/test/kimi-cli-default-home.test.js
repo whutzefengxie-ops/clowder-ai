@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { KimiAgentService } from '../dist/domains/cats/services/agents/providers/KimiAgentService.js';
+import { KimiAgentService } from './fixtures/legacy/KimiAgentService.mjs';
 import { discoverAdditionalRuntimes } from '../dist/routes/native-additional-runtimes.js';
 import { invalidateCliCommand } from '../dist/utils/cli-resolve.js';
 import { resolveKimiRuntimePaths } from '../dist/utils/kimi-cli-runtime.js';

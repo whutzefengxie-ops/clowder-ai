@@ -16,7 +16,7 @@ import {
 
 after(isolateKimiTestEnvironment());
 
-const { KimiAgentService } = await import('../dist/domains/cats/services/agents/providers/KimiAgentService.js');
+const { KimiAgentService } = await import('./fixtures/legacy/KimiAgentService.mjs');
 const { invalidateCliCommand } = await import('../dist/utils/cli-resolve.js');
 
 const ENV_KEYS = [
