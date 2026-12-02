@@ -721,25 +721,35 @@ it('selects only managed Google AGY OAuth for the exact adapter and reads the sa
   });
 });
 
-it('preserves a declared ACP agentProvider in the member write payload', async () => {
-  const form = {
-    ...initialState(cats[0]),
-    catId: 'plugin-acp-member',
-    clientId: 'acp' as const,
-    carrier: 'acp' as const,
-    configurationSource: 'native_tool' as const,
-    acpAgentProvider: 'plugin:acme/agent',
-    acpCommand: 'plugin-agent',
-    acpStartupArgs: '',
-  };
-  await saveMember(form, null, undefined);
+it.each([
+  ['plugin:official.agent-opencode/opencode', 'opencode'],
+  ['plugin:official.agent-opencode/other', 'acp'],
+  ['plugin:acme/agent', 'acp'],
+])('projects and saves the exact plugin runtime %s as %s', async (ref, clientId) => {
+  const base = vi.mocked(apiFetch).getMockImplementation()!;
+  vi.mocked(apiFetch).mockImplementation((path, init) =>
+    path === '/api/agent-providers'
+      ? Promise.resolve(Response.json({ libraries: [{ clients: [{ ref, name: 'Plugin client', available: true }] }] }))
+      : base(path, init),
+  );
+
+  const settings = await readMemberSettings();
+  const runtime = settings.runtimes.find((candidate) => candidate.id === ref);
+  expect(runtime).toMatchObject({ clientId, acp: { agentProvider: ref } });
+  expect(runtime?.form).toMatchObject({ clientId, carrier: 'acp', acpAgentProvider: ref });
+  const saved = await saveMember(
+    { ...initialState(cats[0]), ...runtime?.form, catId: 'plugin-acp-member' },
+    null,
+    undefined,
+  );
   expect(writes.at(-1)?.body).toMatchObject({
     catId: 'plugin-acp-member',
-    clientId: 'acp',
+    clientId,
     carrier: 'acp',
-    agentProvider: 'plugin:acme/agent',
+    agentProvider: ref,
     acp: { command: 'plugin-agent', startupArgs: [] },
   });
+  expect(initialState(saved)).toMatchObject({ clientId, carrier: 'acp', acpAgentProvider: ref });
 });
 
 it('reads an old declared ACP binding and rebinds it to a new agentProvider', async () => {
