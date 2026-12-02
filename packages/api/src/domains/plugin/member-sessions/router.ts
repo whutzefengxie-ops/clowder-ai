@@ -173,7 +173,16 @@ export function createMemberSessionRouter(deps: MemberRouterServices) {
           // The Queue's stop proof is keyed by event identity, so a spread must carry it explicitly.
           if (claim && event.invocationId === claim.invocationId) {
             const windowsStop = pendingWindowsProviderStops.get(event);
-            if (windowsStop?.invocationId === claim.invocationId) pendingWindowsProviderStops.set(forwarded, windowsStop);
+            if (windowsStop?.invocationId === claim.invocationId) {
+              const originalClaim = claim;
+              pendingWindowsProviderStops.set(forwarded, {
+                ...windowsStop,
+                async settleMemberReceipt(responseMessageId) {
+                  if (responseMessageId !== originalClaim.responseMessageId) return;
+                  await executions.settle(originalClaim);
+                },
+              });
+            }
             const acpStop = pendingAcpStops.get(event);
             if (acpStop) pendingAcpStops.set(forwarded, acpStop);
           }

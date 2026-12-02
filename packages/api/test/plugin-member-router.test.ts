@@ -86,7 +86,7 @@ test('the actual Queue member signal cancels the controlled child while the shar
   assert.equal((await f.port.get(f.row.sessionId))?.consumedCursor, 0);
 });
 
-test('a controlled member forwards its exact late Job proof and reconciles only after its durable reply', async (t) => {
+test('a controlled member settles its own receipt in the late Job cycle after its durable reply', async (t) => {
   let checks = 0;
   setFixtureWindowsScope(async ({ execution }) => ({
     execution,
@@ -104,9 +104,10 @@ test('a controlled member forwards its exact late Job proof and reconciles only 
   assert.ok(stop, 'the Queue must receive the original non-wire Job proof on the forwarded event');
   assert.equal(stop.invocationId, forwarded.turnInvocationId);
   const input = { sessionId: f.row.sessionId, generation: f.row.generation, executionId: 'event-1' };
-  const running = await f.port.getExecution(input);
+  const running = (await f.store.get(input.sessionId))?.value.executions[input.executionId];
   assert.equal(running?.phase, 'running');
   assert.ok(running?.responseMessageId);
+  const readReceipt = () => f.store.journal.execution(input, input.executionId);
 
   const keepAlive = setTimeout(() => {}, 7_000);
   t.after(() => clearTimeout(keepAlive));
@@ -115,8 +116,7 @@ test('a controlled member forwards its exact late Job proof and reconciles only 
   assert.equal(checks, 2);
   const turn = await stop.settle(verifiedAt);
   assert.equal(turn?.status, 'succeeded');
-  const execute = () => f.port.execute({ ...input, semanticCursor: 7, content: 'LOCAL_EVENT' });
-  assert.equal((await execute()).phase, 'running', 'terminal child proof alone cannot complete the member receipt');
+  assert.notEqual((await readReceipt())?.phase, 'succeeded', 'terminal child proof alone cannot complete the receipt');
   await f.messages.commitLifecycleResponseTerminal(running.responseMessageId, {
     invocationId: stop.invocationId,
     status: 'completed',
@@ -124,9 +124,15 @@ test('a controlled member forwards its exact late Job proof and reconciles only 
     content: 'the original response',
     mentions: [],
   });
-  const receipt = await execute();
-  assert.equal(receipt.phase, 'succeeded');
+  await stop.settleMemberReceipt?.('unrelated-response');
+  assert.notEqual((await readReceipt())?.phase, 'succeeded', 'only the original durable reply owns this receipt');
+  await stop.settleMemberReceipt?.(running.responseMessageId);
+  const receipt = await readReceipt();
+  assert.equal(receipt?.phase, 'succeeded', 'the late proof must settle the durable receipt without a new execute');
   assert.equal(receipt.responseMessageId, running.responseMessageId);
+  assert.equal(receipt.invocationId, stop.invocationId);
+  await stop.settleMemberReceipt?.(running.responseMessageId);
+  assert.deepEqual(await readReceipt(), receipt);
   assert.equal(f.starts(), 1);
   assert.equal(f.sends(), 1);
 });

@@ -17,7 +17,7 @@ import {
   clearWindowsJobExecutionLink,
   recordWindowsJobExecutionLink,
 } from '../dist/utils/windows-job-execution-links.js';
-import { createWindowsProviderHostScope } from '../dist/utils/windows-provider-host.js';
+import { createWindowsProviderHostScope, pendingWindowsProviderStops } from '../dist/utils/windows-provider-host.js';
 import { harness, waitFor } from './helpers/issue1371-queue-harness.js';
 import { canonicalTestMessageInput, canonicalTestQueueInput } from './helpers/message-from-fixtures.js';
 
@@ -191,6 +191,8 @@ for (const kind of [
   'foreground-replacement-store-retry',
   'foreground-stop',
   'foreground-stop-during-proof-write',
+  'foreground-stop-during-proof-write-member-retry',
+  'foreground-stop-during-proof-write-member-pending',
   'foreground-stop-during-terminal-write',
   'stop-after-deadline',
   'success-before-stop-after-deadline',
@@ -198,7 +200,9 @@ for (const kind of [
   'batch-stop-after-deadline',
   'batch-force-reset-after-deadline',
 ]) {
-  const stopDuringProofWrite = kind === 'foreground-stop-during-proof-write';
+  const stopDuringProofWrite = kind.startsWith('foreground-stop-during-proof-write');
+  const transientMemberFailure = kind.endsWith('-member-retry');
+  const persistentMemberFailure = kind.endsWith('-member-pending');
   const stopDuringTerminalWrite = kind === 'foreground-stop-during-terminal-write';
   const foregroundStop = kind === 'foreground-stop' || stopDuringProofWrite || stopDuringTerminalWrite;
   const native = kind.startsWith('native') || (kind === 'foreground-stop' && process.platform === 'win32');
@@ -240,6 +244,7 @@ for (const kind of [
       let negativeChecks = 0;
       let positiveChecks = 0;
       let teardownWrites = 0;
+      let memberReceiptWrites = 0;
       let scope;
       const childId = 'late-job-child';
       const threadId = 'thread-1';
@@ -502,7 +507,26 @@ for (const kind of [
             },
           },
         )) {
-          if (event.providerTeardown === 'unconfirmed') status.resolve();
+          if (event.providerTeardown === 'unconfirmed') {
+            if (stopDuringProofWrite) {
+              const stop = pendingWindowsProviderStops.get(event);
+              assert.equal(stop?.invocationId, childId);
+              pendingWindowsProviderStops.set(event, {
+                ...stop,
+                async settleMemberReceipt(messageId) {
+                  assert.equal(messageId, responseId);
+                  const { lifecycle } = h.store.getById(messageId);
+                  assert.equal(lifecycle.invocationId, childId);
+                  assert.equal(lifecycle.status, 'canceled');
+                  assert.equal(lifecycle.reason, 'user_cancel');
+                  memberReceiptWrites++;
+                  if (persistentMemberFailure || (transientMemberFailure && memberReceiptWrites === 1))
+                    throw new Error('member receipt storage is unavailable');
+                },
+              });
+            }
+            status.resolve();
+          }
           if (event.type !== 'done') yield event;
         }
       });
@@ -684,7 +708,21 @@ for (const kind of [
         const finalStatus = stopWins ? 'canceled' : 'succeeded';
         assert.equal(h.store.getById(responseId).lifecycle.status, stopWins ? 'canceled' : 'completed');
         assert.equal(turns.get(childId).status, finalStatus);
-        await waitFor(() => !h.processor.hasProcessingSlotReservation(threadId, catId, 'inv-1'));
+        await waitFor(
+          () => memberReceiptWrites > 2 || !h.processor.hasProcessingSlotReservation(threadId, catId, 'inv-1'),
+        );
+        if (stopDuringProofWrite) {
+          assert.equal(
+            memberReceiptWrites,
+            transientMemberFailure || persistentMemberFailure ? 2 : 1,
+            'Queue must bound writes to the original member receipt',
+          );
+          const pendingWarnings = h.processor.deps.log.warn.mock.calls.filter(
+            ({ arguments: [, message] }) =>
+              message === '[QueueProcessor] Late Windows Stop member receipt remains pending',
+          );
+          assert.equal(pendingWarnings.length, persistentMemberFailure ? 1 : 0);
+        }
         if (forceReset) {
           assert.equal(calls, 1, 'a whole-thread reset does not auto-start its successor');
         } else {

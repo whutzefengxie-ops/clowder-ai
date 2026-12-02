@@ -54,6 +54,8 @@ export const pendingWindowsProviderStops = new WeakMap<
     invocationId: string;
     confirmation: () => Promise<number | undefined>;
     settle: (verifiedAt: number) => Promise<TurnExecutionRecord | undefined>;
+    /** Only the exact durable response can settle the controlled member's receipt. */
+    settleMemberReceipt?: (responseMessageId: string) => Promise<void>;
   }
 >();
 

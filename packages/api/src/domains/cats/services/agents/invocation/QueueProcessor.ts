@@ -7473,6 +7473,21 @@ export class QueueProcessor {
                     turn,
                   ),
                 );
+                const { settleMemberReceipt } = stop;
+                if (response.kind !== 'no_response' && settleMemberReceipt) {
+                  const responseMessageId = response.message.id;
+                  await settleMemberReceipt(responseMessageId)
+                    .catch(async () => {
+                      await delay(250, undefined, { ref: false });
+                      await settleMemberReceipt(responseMessageId);
+                    })
+                    .catch((err) =>
+                      log.warn(
+                        { err, threadId, invocationId: childId, catId, responseMessageId },
+                        '[QueueProcessor] Late Windows Stop member receipt remains pending',
+                      ),
+                    );
+                }
                 const status =
                   response.kind === 'no_response'
                     ? turn.status
