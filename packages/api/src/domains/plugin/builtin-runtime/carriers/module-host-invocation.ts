@@ -41,6 +41,7 @@ import {
 import { snapshotPluginProtocolData } from '../../carrier/plugin-protocol-data.js';
 import { RetainedRemoteValue } from '../../execution-worker/protocol.js';
 import { ExternalPluginRuntimeError } from '../../external-runtime/types.js';
+import { projectAgentAdapterProcess } from './project-agent-adapter-process.js';
 
 export interface ModuleHostInvocationDeps {
   /** The carrier holding the action table returned by an active module's start(). */
@@ -140,11 +141,16 @@ export function createModuleHostInvocation(deps: ModuleHostInvocationDeps): Modu
     const nativeRuntime = control?.nativeRuntime;
     const run = nativeRuntime?.run?.bind(nativeRuntime);
     const acp = nativeRuntime?.acp;
+    const openProcess = nativeRuntime?.openProcess?.bind(nativeRuntime);
+    const activation = openProcess ? deps.runtime.operationActivationSignal?.(targetId) : undefined;
     // A native stream is consumed over several Worker pulls. Keep its transferred readable
     // until the consumer closes it or the activation ends, independently of any one pull.
     const port = nativeRuntime
       ? {
           ...nativeRuntime,
+          ...(openProcess && control
+            ? { openProcess: projectAgentAdapterProcess(openProcess, control.signal, activation) }
+            : {}),
           ...(run
             ? {
                 run: async (...args: Parameters<typeof run>) =>

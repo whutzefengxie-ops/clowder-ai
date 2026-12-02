@@ -19,7 +19,7 @@ export {
   parseAgentAdapterDetection,
   parseAgentAdapterQuota,
 } from './adapter-declaration.js';
-export type { AgentAdapterNativeRuntime } from './adapter-native-runtime.js';
+export type { AgentAdapterNativeRuntime, AgentAdapterProcess } from './adapter-native-runtime.js';
 export {
   agentAdapterCancelResultSchema,
   agentAdapterEventSchema,
