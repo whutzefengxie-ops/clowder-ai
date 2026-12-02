@@ -187,6 +187,7 @@ export function completedDirectRelease({ repo, root, path }) {
     return null;
   }
   const records = new Map();
+  const repoKey = (path) => (process.platform === 'win32' && typeof path === 'string' ? path.replaceAll('\\', '/') : path);
   for (const line of lines) {
     let r;
     try {
@@ -199,7 +200,7 @@ export function completedDirectRelease({ repo, root, path }) {
       records.delete(path);
       continue;
     }
-    if (r.action !== 'release' || (r.repo !== undefined && r.repo !== repo)) continue;
+    if (r.action !== 'release' || (r.repo !== undefined && repoKey(r.repo) !== repoKey(repo))) continue;
     const previous = records.get(r.from);
     if (r.state === 'pending') records.set(r.from, { pending: r, done: null });
     else if (
@@ -249,9 +250,8 @@ export function directReleaseReceipt({ repo, root, path, owner, sourceRef }) {
     return null;
   const archiveRoot = join(dirname(root), RELEASE_ARCHIVES);
   if (dirname(r.archivePath) !== archiveRoot) throw new Error('release archive outside archive root');
-  const manifest = verifyReleaseArchive(r.archivePath, r.manifestSha256, repo);
+  const manifest = verifyReleaseArchive(r.archivePath, r.manifestSha256, r.repo ?? repo);
   if (
-    manifest.repo !== repo ||
     manifest.path !== path ||
     manifest.removedPath !== r.removedPath ||
     manifest.head !== r.head ||
