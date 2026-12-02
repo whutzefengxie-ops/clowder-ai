@@ -133,12 +133,11 @@ export async function acquireAgyNativeProfileTurnAsync(
   if (scope.trackWindowsCarrierJobs) {
     let jobs: readonly ProfileTurnWindowsJob[] = [];
     const updateJobs = (windowsCarrierJobs: readonly ProfileTurnWindowsJob[]) => {
-      const result = db.prepare(`UPDATE ${table} SET owner = ? WHERE ${key} = ? AND token = ?`).run(
-        JSON.stringify({ ...next, windowsCarrierJobs }),
-        value,
-        token,
-      );
-      if (result.changes !== 1) throw new AgyNativeProfileBusyError('Native profile ownership changed before Job update');
+      const result = db
+        .prepare(`UPDATE ${table} SET owner = ? WHERE ${key} = ? AND token = ?`)
+        .run(JSON.stringify({ ...next, windowsCarrierJobs }), value, token);
+      if (result.changes !== 1)
+        throw new AgyNativeProfileBusyError('Native profile ownership changed before Job update');
       jobs = windowsCarrierJobs;
     };
     release.bindWindowsCarrierJob = ({ jobName, sessionId, controller }) => {
