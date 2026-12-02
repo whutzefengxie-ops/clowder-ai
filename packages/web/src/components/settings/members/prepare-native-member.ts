@@ -6,7 +6,6 @@ import { type HubCatEditorFormState, initialState, splitCommandArgs } from '../.
 import { readAgentAccessDetection } from './agent-access-discovery';
 import { type DshInspection, dshSetupError, dshSetupRequest, type PreparedDshConnection } from './dsh-setup-client';
 import type { RuntimeChoice } from './member-runtime-draft';
-import { readMemberRuntimes } from './read-member-runtimes';
 
 /** Desktop intent is explicit; an installed Desktop must not adopt another DSH launcher. */
 export function usesDshDesktopSetup(
