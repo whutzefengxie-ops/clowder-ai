@@ -80,6 +80,7 @@ import type { SocketManager } from '../infrastructure/websocket/index.js';
 import { CHATGPT_CHAT_URL_REGEX } from '../utils/chatgpt-chat-url.js';
 import { migrateStoredProjectPath, validateNewProjectPath } from '../utils/persistent-project-path.js';
 import { resolveStrictUserId, resolveUserId } from '../utils/request-identity.js';
+import { createRequestStageTracker, trackStage } from '../utils/request-stage-progress.js';
 import { getMultiMentionOrchestrator } from './callback-multi-mention-routes.js';
 import { readRecentWorksView } from './recent-works-view.js';
 import {
@@ -1092,6 +1093,7 @@ export const threadsRoutes: FastifyPluginAsync<ThreadsRoutesOptions> = async (ap
       includeConciergeRaw === undefined;
     const sidebarCompositionStartedAt = isCanonicalSidebarSnapshot ? performance.now() : null;
     const sidebarTiming = isCanonicalSidebarSnapshot ? createSidebarCompositionTimer() : undefined;
+    const sidebarStages = isCanonicalSidebarSnapshot ? createRequestStageTracker(request) : undefined;
     const startup = isCanonicalSidebarSnapshot && scope === 'startup';
     const userId = resolveUserId(request, { defaultUserId: 'default-user' });
     if (!userId) return { threads: [] };
@@ -1104,9 +1106,9 @@ export const threadsRoutes: FastifyPluginAsync<ThreadsRoutesOptions> = async (ap
       });
     }
     const sidebarReadOptions = sidebarSignal ? { signal: sidebarSignal } : undefined;
-    const readUntilDisconnect = async <T>(read: () => T | Promise<T>) => {
+    const readUntilDisconnect = async <T>(stage: string, read: () => T | Promise<T>) => {
       try {
-        return await read();
+        return await trackStage(sidebarStages, stage, read);
       } catch (error) {
         if (sidebarSignal?.aborted && error === sidebarSignal.reason) return undefined;
         throw error;
@@ -1132,7 +1134,9 @@ export const threadsRoutes: FastifyPluginAsync<ThreadsRoutesOptions> = async (ap
     // Resolve the owner's one canonical concierge carrier before reading the
     // list. This also repairs a generated blank title without creating a thread.
     sidebarTiming?.mark('setupMs');
-    const canonicalConciergeId = await opts.conciergeThreadService?.findThreadId(userId);
+    const canonicalConciergeId = await trackStage(sidebarStages, 'sidebar_concierge', () =>
+      opts.conciergeThreadService?.findThreadId(userId),
+    );
     sidebarTiming?.mark('conciergeMs');
     if (sidebarSignal?.aborted) return reply.hijack();
     const migratedProjectPath = projectPath ? await resolveListProjectPath(projectPath) : undefined;
@@ -1145,11 +1149,13 @@ export const threadsRoutes: FastifyPluginAsync<ThreadsRoutesOptions> = async (ap
         : null;
     let threads = projectPathMatches
       ? [...new Map(projectPathMatches.flat().map((thread) => [thread.id, thread] as const)).values()]
-      : await readUntilDisconnect(() => threadStore.list(userId, sidebarReadOptions));
+      : await readUntilDisconnect('sidebar_thread_list', () => threadStore.list(userId, sidebarReadOptions));
     sidebarTiming?.mark('listMs');
     if (!threads || sidebarSignal?.aborted) return reply.hijack();
     if (canonicalConciergeId && !threads.some((thread) => thread.id === canonicalConciergeId)) {
-      const canonical = await threadStore.get(canonicalConciergeId);
+      const canonical = await trackStage(sidebarStages, 'sidebar_concierge_attach', () =>
+        threadStore.get(canonicalConciergeId),
+      );
       if (
         canonical &&
         !canonical.deletedAt &&
@@ -1165,7 +1171,7 @@ export const threadsRoutes: FastifyPluginAsync<ThreadsRoutesOptions> = async (ap
     if (
       view === 'sidebar' &&
       threads.some((thread) => thread.threadMetadata?.storageArchive?.at) &&
-      (await opts.archiveAvailable?.(userId))
+      (await trackStage(sidebarStages, 'sidebar_archive_availability', () => opts.archiveAvailable?.(userId)))
     ) {
       threads = threads.filter((thread) => !thread.threadMetadata?.storageArchive?.at);
     }
@@ -1186,13 +1192,16 @@ export const threadsRoutes: FastifyPluginAsync<ThreadsRoutesOptions> = async (ap
       );
       hasOlderThreads = threads.length < visible.length;
     }
-    threads = await mapThreadList(threads, async (thread) => {
-      if (sidebarSignal?.aborted) return thread;
-      return sanitizeThreadForResponse(
-        await migrateRuntimeProjectPath(thread, threadStore, resolveListProjectPath),
-        userId,
-      );
-    });
+    const threadsToMigrate = threads;
+    threads = await trackStage(sidebarStages, 'sidebar_path_migration', () =>
+      mapThreadList(threadsToMigrate, async (thread) => {
+        if (sidebarSignal?.aborted) return thread;
+        return sanitizeThreadForResponse(
+          await migrateRuntimeProjectPath(thread, threadStore, resolveListProjectPath),
+          userId,
+        );
+      }),
+    );
     sidebarTiming?.mark('pathMigrationMs');
     if (sidebarSignal?.aborted) return reply.hijack();
 
@@ -1283,7 +1292,7 @@ export const threadsRoutes: FastifyPluginAsync<ThreadsRoutesOptions> = async (ap
     const readStateStore = opts.readStateStore;
     if (readStateStore && messageStore && threads.length > 0) {
       const threadIds = threads.map((t) => t.id);
-      const summaries = await readUntilDisconnect(() =>
+      const summaries = await readUntilDisconnect('sidebar_unread_read', () =>
         readStateStore.getUnreadSummaries(
           userId,
           threadIds,
@@ -1306,7 +1315,9 @@ export const threadsRoutes: FastifyPluginAsync<ThreadsRoutesOptions> = async (ap
     // 否则浏览器只能自己 fold runtime 事件——那正是 F5 才恢复真相的根因。
     const presenceByThread =
       view === 'sidebar' && threads.length > 0
-        ? await composeSidebarPresence(threads, userId, opts.presenceSource)
+        ? await trackStage(sidebarStages, 'sidebar_presence', () =>
+            composeSidebarPresence(threads, userId, opts.presenceSource),
+          )
         : undefined;
     sidebarTiming?.mark('presenceMs');
     if (sidebarSignal?.aborted) return reply.hijack();
