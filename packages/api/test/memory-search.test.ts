@@ -13,6 +13,7 @@ import type {
 } from '../src/domains/memory/interfaces.js';
 import { SqliteEvidenceStore } from '../src/domains/memory/SqliteEvidenceStore.js';
 import { memoryPageReadRoutes } from '../src/routes/memory-page-read.js';
+import { createTasteBrowseFixture } from './helpers/taste-browse-fixture.js';
 
 let f: Awaited<ReturnType<typeof fixture>>;
 async function fixture() {

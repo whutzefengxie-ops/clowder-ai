@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import Fastify from 'fastify';
-import { isNewEvidenceDatabase, registerThreadIndexCatchUp } from '../dist/domains/memory/thread-index-startup.js';
+import { registerThreadIndexCatchUp } from '../dist/domains/memory/thread-index-startup.js';
 
 function deferred() {
   let resolve;
@@ -140,7 +138,7 @@ test('vector catch-up warnings retain native timeout diagnostics instead of an e
 test('a retained plugin can rebuild documents before it supports the thread writer', async () => {
   const { HostedProjectIndex } = await import('../dist/domains/memory/HostedProjectIndex.js');
   const { SqliteEvidenceStore } = await import('../dist/domains/memory/SqliteEvidenceStore.js');
-  const { MemoryProviderCallError } = await import('../dist/domains/plugin/host-surface/memory-plugin-host.js');
+  const { MemoryProviderCallError } = await import('../dist/domains/plugin/host-surface/memory/memory-plugin-host.js');
   const store = new SqliteEvidenceStore(':memory:');
   await store.initialize();
   try {

@@ -1,6 +1,6 @@
 import type { ProfileUpdateProposal } from '@cat-cafe/shared';
 import type { CorpusApprovalRequest, ProfileApprovalResult } from '@clowder-ai/plugin-memory-contract/profile';
-import { MemoryProviderCallError } from '../../../plugin/host-surface/memory-plugin-host.js';
+import { MemoryProviderCallError } from '../../../plugin/host-surface/memory/memory-plugin-host.js';
 
 export type ProfileApprovalWriter = (
   owner: string,

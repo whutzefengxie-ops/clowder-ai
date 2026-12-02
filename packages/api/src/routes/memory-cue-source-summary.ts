@@ -2,7 +2,7 @@ import { RECALL_RESOLVER_FAMILIES, type RecallResolverFamily } from '@cat-cafe/s
 import type Database from 'better-sqlite3';
 import type { FastifyPluginAsync } from 'fastify';
 import { MemoryCueSourceSummaryReader } from '../domains/memory/cue/MemoryCueSourceSummaryReader.js';
-import { MemoryProviderCallError } from '../domains/plugin/host-surface/memory-plugin-host.js';
+import { MemoryProviderCallError } from '../domains/plugin/host-surface/memory/memory-plugin-host.js';
 import { resolveDirectLocalAuthorizationUserId } from '../utils/request-identity.js';
 import type { createMatterCueReadProvider } from './memory-matter-provider.js';
 

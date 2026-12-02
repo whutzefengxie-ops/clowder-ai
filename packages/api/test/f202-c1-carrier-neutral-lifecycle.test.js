@@ -11,7 +11,7 @@ import { PluginRuntimeCarrierRouter } from '../dist/domains/plugin/carrier/runti
 import {
   MEMORY_HOST_REQUIRED_OPERATIONS,
   MemoryPluginHost,
-} from '../dist/domains/plugin/host-surface/memory-plugin-host.js';
+} from '../dist/domains/plugin/host-surface/memory/memory-plugin-host.js';
 import { snapshotInventoryFixture } from './helpers/snapshot-inventory-fixture.js';
 
 /**

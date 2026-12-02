@@ -9698,17 +9698,13 @@ pdl:
                 of: $.all.cat
                 map:
                   taste:
-                    t: chat.memoryEmpty.taste
-                    args:
-                      - of: $.all.cat
-                        map:
-                          taste: t:memoryOwners.category.taste
-                          profile: t:memoryOwners.layer.primer
-                          person: t:memoryOwners.category.person
-                          entity: t:memoryOwners.category.entity
-                          event: t:settingsUi.contribution.kind.events
-                          meeting: t:memoryOwners.category.meeting
-                          _: $.all.cat
+                    of: $.all.tasteUnpublished
+                    map:
+                      "true": t:memory.tasteNotPublished
+                      _:
+                        t: chat.memoryEmpty.taste
+                        args:
+                          - t:memoryOwners.category.taste
                   profile:
                     t: chat.memoryEmpty.taste
                     args:
@@ -9772,7 +9768,11 @@ pdl:
                   _: $.all.cat
               when: $.all
               load: $.all.load
-              error: t:memory.eventsError
+              error:
+                of: $.all.cat
+                map:
+                  event: t:memory.eventsError
+                  _: t:frame.loadError
               retry:
                 act: cafeMemRetry
                 args:

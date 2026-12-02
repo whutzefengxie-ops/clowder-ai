@@ -9,6 +9,7 @@ import Fastify from 'fastify';
 import { FileTasteRepository } from '../dist/domains/taste/services/TasteRepository.js';
 import { tasteBrowseRoutes } from '../dist/routes/taste-browse.js';
 import { tasteMemoryId, visibleTasteMemories } from '../dist/routes/taste-browse-model.js';
+import { createTasteBrowseFixture } from './helpers/taste-browse-fixture.js';
 
 const paths = Array.from({ length: 12 }, (_, i) => `docs/taste/vignettes/fixture-${i}.md`);
 const vignette = (quote) =>

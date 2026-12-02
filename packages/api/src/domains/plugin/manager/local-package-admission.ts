@@ -24,7 +24,7 @@ import {
   isAdmittedMemoryPackage,
   MEMORY_PLUGIN_ID,
   type MemoryPluginHost,
-} from '../host-surface/memory-plugin-host.js';
+} from '../host-surface/memory/memory-plugin-host.js';
 import { MAX_PLUGIN_PACKAGE_BYTES, publishPluginPackageArchive } from '../official-package-archive.js';
 import { OfficialPluginInstallError } from '../official-package-errors.js';
 import type { OfficialPluginReleaseFence } from '../official-package-installer.js';
@@ -103,6 +103,7 @@ const retainedMemoryPredecessors = new Map([
   ['0.1.0-candidate.35', '0.1.0-candidate.34'],
   ['0.1.0-candidate.36', '0.1.0-candidate.35'],
   ['0.1.0-candidate.37', '0.1.0-candidate.36'],
+  ['0.1.0-candidate.41', '0.1.0-candidate.37'],
 ]);
 
 export class LocalPluginPackageAdmissionError extends Error {
@@ -515,7 +516,7 @@ export class LocalPluginPackageAdmission {
   }
 
   /**
-   * Restore a verified predecessor with compatible V84 storage. A normal catalog update offers the newer release again.
+   * Restore a verified predecessor with compatible V84 storage. The normal catalog update offers the newer release again.
    */
   async rollbackRetainedMemory(
     release: OfficialPluginReleaseFence,

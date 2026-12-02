@@ -4277,6 +4277,110 @@ describe('unmodified runtime and project chat bindings', () => {
       dom.window.close();
     }
   });
+  it('opens the memory workbench from the official plugin sidebar entry', async () => {
+    const plugin = {
+      pluginId: 'official.memory',
+      displayName: 'Memory',
+      artifact: 'installed',
+      intent: 'enabled',
+      actions: {},
+      source: { kind: 'catalog' },
+    };
+    const fragment = {
+      inserts: [
+        {
+          id: 'workbench',
+          anchor: 'nav.cafe',
+          at: 'inside',
+          part: 'kids',
+          after: 'memory',
+          node: { title: 'Memory Plugin', icon: 'puzzle', open: { page: 'memoryPlugin' } },
+        },
+      ],
+    };
+    const owners = ownerData();
+    const { dom, w, errors } = await boot(
+      undefined,
+      undefined,
+      undefined,
+      {},
+      (port) => {
+        const original = port.get;
+        port.get = async (path, params) =>
+          path === '/api/plugin-manager/plugins'
+            ? { plugins: [plugin] }
+            : path === '/api/plugin-manager/pdl'
+              ? { fragments: { [plugin.pluginId]: fragment } }
+              : original(path, params);
+      },
+      {},
+      owners,
+    );
+    try {
+      w.document.querySelector('[data-entry="memory"]').click();
+      await w.__settled();
+      expect(w.location.hash).toBe('#memory');
+      expect(w.document.querySelector('[data-view="cafe.memory"]')).not.toBeNull();
+      w.document.querySelector('[data-entry="plugin:official.memory/workbench"]').click();
+      await w.__settled();
+      expect(w.location.hash).toBe('#memoryPlugin');
+      expect(w.document.querySelector('[data-view="cafe.memory"]')).not.toBeNull();
+      expect(w.document.querySelector('[data-view="page.ext"]')).toBeNull();
+      expect(w.eval("routeSpace('memoryPlugin')")).toBe('cafe');
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      dom.window.close();
+    }
+  });
+  it.each(['sys:1', 'pkg:v2'])('shows the unpublished Taste empty state in %s', async (theme) => {
+    const owners = ownerData();
+    owners.memory.reads.taste = {
+      data: { entries: [], readStatus: 'ready', publicationStatus: 'not_published' },
+      loading: false,
+      error: false,
+    };
+    const { dom, w } = await boot(
+      undefined,
+      undefined,
+      undefined,
+      {},
+      (port) => {
+        const get = port.get;
+        port.get = async (path, params) => {
+          if (path === '/api/config/console-themes') return { themes: { active: theme, customs: [] } };
+          if (path === '/api/accounts') return { providers: [] };
+          if (path.startsWith('/api/accounts/')) return { selection: { members: [] } };
+          return get(path, params);
+        };
+      },
+      {},
+      owners,
+    );
+    try {
+      w.eval('go("memory")');
+      await w.__settled();
+      expect(w.eval('PACK_LOADED')).toBe(theme === 'pkg:v2' ? 'v2' : null);
+      const page = w.document.querySelector('[data-view="cafe.memory"]') ?? w.document.body;
+      expect(page?.textContent).toContain('还没有已发布的偏好。');
+      expect(page?.querySelector('[data-act="cafeMemRetry"]')).toBeNull();
+    } finally {
+      dom.window.close();
+    }
+  });
+  it('keeps a Taste outage distinct from an event read failure', async () => {
+    const owners = ownerData();
+    owners.memory.reads.taste = { data: null, loading: false, error: true };
+    const { dom, w } = await boot(undefined, undefined, undefined, {}, undefined, {}, owners);
+    try {
+      w.eval('go("memory")');
+      await w.__settled();
+      const page = w.document.querySelector('[data-view="cafe.memory"]');
+      expect(page?.textContent).toContain('暂时读不到。');
+      expect(page?.textContent).not.toContain('暂时读不到事件。');
+    } finally {
+      dom.window.close();
+    }
+  });
   it('keeps a profile opening edit in the declared dialog until its actual writer succeeds and shows its rejection there', async () => {
     let finish!: () => void;
     const project = {

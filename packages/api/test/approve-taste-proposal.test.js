@@ -73,7 +73,7 @@ describe('approveTasteProposal checkpointed service', () => {
 
   it('keeps an unstarted plugin approval pending and a possibly published approval retryable', async () => {
     const { MemoryProviderCallError } = await import(
-      '../dist/domains/plugin/host-surface/memory-plugin-host.js'
+      '../dist/domains/plugin/host-surface/memory/memory-plugin-host.js'
     );
     const first = await makeProposal();
     const writer = (effect) => async () => {

@@ -311,9 +311,6 @@ function bindProject() {
       };
     });
   });
-  VM.filesRecovery = function () {
-    return projectData('workbench')?.workspace.projectRootRecovery;
-  };
   // A task's detail shown as 执行's sub-page: its generic back replaces the detail's own close.
   const execDetailModel = VM.execDetail;
   VM.execDetail = function () {
@@ -338,7 +335,7 @@ function bindProject() {
     };
   });
 
-  // Both entries open the same session-scoped memory workbench.
+  // The official package places this entry; the Host owns the workbench and its session-scoped reads.
   PAGES.memoryPlugin = PAGES.memory;
 
   VM.system = function () {
@@ -409,41 +406,15 @@ function bindProject() {
     };
   };
   const filePage = VM.filePage;
-  const inlineXlsx = function (file) {
-    return !!(chatPort.workspaceXlsxPreviews && file && /\.xlsx$/i.test(file.p) &&
-      !/^(?:[\\/]|[a-z]:)/i.test(file.p) &&
-      workbenchModels().worktrees.some(function (tree) { return tree.id === file.w || tree.rootIdentity === file.w; }));
-  };
-  PDL_COMPONENTS.workspaceXlsxPreview = function (p, sc, root) {
-    const target = pvDeep(p, root, sc);
-    const key = h(JSON.stringify([target.worktreeId, target.path]));
-    return '<div class="workspace-xlsx-preview" data-live-island data-island="workspace-xlsx:' +
-      key + '" data-workspace-xlsx-preview data-worktree-id="' + h(target.worktreeId) + '" data-path="' + h(target.path) + '"></div>';
-  };
-  onRender(function () {
-    if (chatPort.workspaceXlsxPreviews) {
-      chatPort.workspaceXlsxPreviews(Array.from(document.querySelectorAll('#app [data-workspace-xlsx-preview]')));
-    }
-  });
   let editingOfficeFile = null;
   VM.filePage = function () {
-    const selected = projectFiles[S.panel];
-    let model = filePage();
-    const inline = inlineXlsx(selected);
-    // The requested tab can switch before the host publishes that file's snapshot.
-    if (selected && (model?.filePath !== selected.p || model.worktreeId !== selected.w)) {
-      if (!inline) return { load: 'loading' };
-      model = { path: selected.p, name: selected.p.split('/').pop(), filePath: selected.p, worktreeId: selected.w };
-    }
-    if (inline && model.load !== 'error') model = Object.assign({}, model, { inlineXlsx: true, documentFrame: null });
-    const docs = documentModels();
-    const documentEditing = Boolean(model?.documentEditor && editingOfficeFile === model.documentFrame);
+    const model = filePage(),
+      docs = documentModels();
     return model
       ? Object.assign({}, model, {
           documentReview: docs.documentReview,
           annotations: docs.documentAnnotations,
-          documentEditing,
-          documentFrame: documentEditing ? model.documentFrame + '&mode=edit' : model.documentFrame,
+          documentFrame: model.documentEditor && model.documentFrame !== editingOfficeFile ? null : model.documentFrame,
         })
       : null;
   };
@@ -495,31 +466,6 @@ function bindProject() {
   };
   Object.keys(panels).forEach(function (key) {
     PANELS[key] = function () {
-      const recovery = key === 'files' && vmRead('filesRecovery');
-      if (recovery)
-        return emptyState({
-          text: tc('workbench.file.previousProjectRootUnavailable'),
-          sub: recovery.resolvedRoot,
-          actions: [{
-            label: tc('workbench.file.openConversationProject'),
-            act: 'wsRecoverProject',
-          }],
-        });
-      const tree = key === 'files' && vmRead('files')?.tree;
-      if (tree) {
-        const loaded = S.treeLoaded.wcFiles ||= {};
-        const open = S.folds[FOLD_TREE + 'wcFiles'];
-        // A present entry, including an empty array, means the snapshot has the directory's children.
-        Object.keys(loaded).forEach(function (path) {
-          if (Object.hasOwn(tree, path)) return;
-          delete loaded[path];
-          // The old children are gone. Opening the directory again can fetch the new snapshot.
-          if (open) delete open[path];
-        });
-        Object.keys(tree).forEach(function (path) {
-          if (path) loaded[path] = true;
-        });
-      }
       return pdlView(panels[key]);
     };
   });
@@ -593,18 +539,6 @@ function bindProject() {
   };
   A.worksRestart = function () {
     return chatAction('worksRestart');
-  };
-  A.worksFind = function () {
-    /* The search box stores its live term on S.wkQ; Enter submits that term.
-       The declared-key handler already prevents the default form-less Enter. */
-    return chatAction('worksFind', { v: S.wkQ || '' });
-  };
-  FORMS.worksFind = A.worksFind;
-  A.worksFindCancel = function () {
-    return chatAction('worksFind', { v: '' });
-  };
-  A.worksFindContinue = function () {
-    return chatAction('worksFindContinue');
   };
 
   A.wsRefluxDelete = function (d) {
@@ -1875,16 +1809,6 @@ function bindProject() {
     S.ws.dir = '';
     return chatAction('worktree', { v: v });
   };
-  A.wsRecoverProject = function () {
-    const recovery = projectData('workbench')?.workspace.projectRootRecovery;
-    if (!recovery) return;
-    const open = function () {
-      A.set({ path: 'wc.wt', v: recovery.id });
-    };
-    if (!workbenchModels().fileDraftDirty) return open();
-    const label = tc('workbench.file.openConversationProject');
-    dialog({ title: label, text: tc('workbench.file.recoverProjectUnsaved'), ok: label, on: open });
-  };
   SET_AFTER['wc.pane'] = function () {
     return chatAction('terminal:select');
   };
@@ -2196,35 +2120,13 @@ function bindProject() {
       if (!owner)
         return chatAction('fileOpenPath', { p: data.p }).then(function (result) {
           if (!result || !result.w) {
-            if (result?.code === 'directory_inventory_unavailable') {
-              dialog({
-                title: tc('work.sourceInventory'),
-                text: tc('workbench.file.inventoryRetry'),
-                ok: tc('common.retry'),
-                on: function () {
-                  return A.wsFile(d).then(function () {
-                    return true;
-                  });
-                },
-              });
-              return false;
-            }
-            const needsConnection = result?.code === 'connection_required';
-            if (needsConnection && result.root) {
-              dialog({
-                title: tc('workbench.file.needsConnection'),
-                text: tc('workbench.file.connectionRequiredHint'),
-                doc: {
-                  id: 'workspace-connection-directory',
-                  text: result.root,
-                  acts: [{ label: tc('composerPop.copyPath'), act: 'copy', args: { v: result.root } }],
-                },
-                ok: tc('common.close'),
-                ack: true,
-              });
-            } else {
-              toast(tc(needsConnection ? 'workbench.file.needsConnection' : 'workbench.file.unreadable'));
-            }
+            toast(
+              tc(
+                result && result.code === 'connection_required'
+                  ? 'workbench.file.needsConnection'
+                  : 'workbench.file.unreadable',
+              ),
+            );
             return false;
           }
           rtOpen('panel', projectFileKey(result), { preview: !!d.preview });
@@ -2233,12 +2135,6 @@ function bindProject() {
         });
       data.p = data.p.slice(owner.root.length + 1);
       data.w = owner.id;
-    }
-    if (inlineXlsx(data)) {
-      // The tab switch starts the file lookup alongside preview.
-      rtOpen('panel', projectFileKey(data), { preview: !!d.preview });
-      render(true);
-      return Promise.resolve(true);
     }
     return chatAction('fileOpen', data).then(function (result) {
       if (result !== false) {
@@ -2256,8 +2152,7 @@ function bindProject() {
     if (!panelScoped(key)) S.lastPanel = key;
     const data = projectFiles[key],
       model = data && workbenchModels().filePage;
-    if (data && (!model || model.load === 'error' || model.filePath !== data.p || model.worktreeId !== data.w))
-      chatAction('fileOpen', data);
+    if (data && (!model || model.filePath !== data.p || model.worktreeId !== data.w)) chatAction('fileOpen', data);
   };
   REGION_TABS.panel.restore = function (key) {
     if (projectFiles[key]) projectFileKey(projectFiles[key]);
@@ -3164,9 +3059,6 @@ function bindProject() {
   };
   A.mediaSelectionSave = function () {
     return chatAction('mediaSelectionSave');
-  };
-  SET_AFTER['cs.ws.mode'] = function (value) {
-    return chatAction('workTextMode', { v: value });
   };
   SET_AFTER['cs.lb'] = function (value) {
     if (!value) return chatAction('workClose');

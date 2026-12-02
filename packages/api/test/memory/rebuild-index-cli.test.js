@@ -113,7 +113,7 @@ doc_kind: spec
 it('the rebuild CLI forwards the Owner request and cannot write local evidence', async () => {
   const { LibraryCatalog } = await import('../../dist/domains/memory/LibraryCatalog.js');
   const { MemoryProviderCallError } = await import(
-    '../../dist/domains/plugin/host-surface/memory-plugin-host.js'
+    '../../dist/domains/plugin/host-surface/memory/memory-plugin-host.js'
   );
   const { sessionAuthPlugin, sessionRoute } = await import('../../dist/infrastructure/session-auth.js');
   const { libraryRoutes } = await import('../../dist/routes/library.js');

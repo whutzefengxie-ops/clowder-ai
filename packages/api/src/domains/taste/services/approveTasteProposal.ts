@@ -1,7 +1,7 @@
 import type { TasteProposal } from '@cat-cafe/shared';
 import type { SessionMutex } from '../../cats/services/agents/invocation/SessionMutex.js';
 import type { IMessageStore } from '../../cats/services/stores/ports/MessageStore.js';
-import { MemoryProviderCallError } from '../../plugin/host-surface/memory-plugin-host.js';
+import { MemoryProviderCallError } from '../../plugin/host-surface/memory/memory-plugin-host.js';
 import type { ITasteProposalStore } from '../stores/ports/TasteProposalStore.js';
 import type { TasteDecisionAuthorityFence } from './RedisTasteDecisionAuthority.js';
 import { type TasteDecisionSnapshot, tasteContentSnapshot } from './taste-decision-snapshot.js';

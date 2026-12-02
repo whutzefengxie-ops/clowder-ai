@@ -46,7 +46,10 @@ describe('callback read-profile route', () => {
             : repository.readPrimer({ userId: owner, catId: 'fixture', relationshipKey: memoryId.slice(7) });
       return snapshot ? { ...snapshot, id: memoryId } : null;
     };
-    registerCallbackReadProfileRoutes(app, { repository, profileMemory: { get: (...args) => readProfileMemory(...args) } });
+    registerCallbackReadProfileRoutes(app, {
+      repository,
+      profileMemory: { get: (...args) => readProfileMemory(...args) },
+    });
     await app.ready();
   });
 
