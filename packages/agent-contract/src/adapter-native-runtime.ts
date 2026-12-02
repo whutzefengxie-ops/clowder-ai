@@ -9,7 +9,9 @@ interface AgentAdapterAcpRuntime {
       startup?: { moduleUrl: string; config: Readonly<Record<string, string>> };
     },
     signal: AbortSignal,
-  ): Promise<{ ok: true; nativeSessionId: string } | { ok: false; code: 'resume_unavailable' | 'failed' }>;
+  ): Promise<
+    { ok: true; nativeSessionId: string } | { ok: false; code: 'resume_unavailable' | 'failed'; reason?: string }
+  >;
   prompt(
     input: { hostSessionId: string; prompt: string },
     signal: AbortSignal,

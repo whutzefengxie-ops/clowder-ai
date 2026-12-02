@@ -1,7 +1,7 @@
 import { addAbortListener } from 'node:events';
+import { type AcpClient, AcpProtocolError } from '@clowder-ai/agent-access/runtime/acp/AcpClient';
 import type { AgentAdapterNativeRuntime } from '@clowder-ai/agent-contract';
 import { createModuleLogger } from '../../../../infrastructure/logger.js';
-import { type AcpClient, AcpProtocolError } from '@clowder-ai/agent-access/runtime/acp/AcpClient';
 
 const log = createModuleLogger('plugin/agent-adapter-acp');
 
@@ -27,6 +27,7 @@ export function createAgentAdapterAcpRuntime(
     signal: AbortSignal,
   ) => Promise<{ client: NativeClient; cwd: string; openSession?: () => Promise<{ sessionId: string }> }>,
   activation: AbortSignal,
+  describeResumeFailure?: (error: AcpProtocolError) => string | undefined,
 ): AcpRuntime {
   const sessions = new Map<
     string,
@@ -71,8 +72,10 @@ export function createAgentAdapterAcpRuntime(
       return { ok: true, nativeSessionId: native.sessionId };
     } catch (error) {
       scope.throwIfAborted();
-      if (input.resumeNativeSessionId && error instanceof AcpProtocolError)
-        return { ok: false, code: 'resume_unavailable' };
+      if (input.resumeNativeSessionId && error instanceof AcpProtocolError) {
+        const reason = describeResumeFailure?.(error);
+        return reason ? { ok: false, code: 'failed', reason } : { ok: false, code: 'resume_unavailable' };
+      }
       throw error;
     } finally {
       close[Symbol.dispose]();
@@ -98,7 +101,8 @@ export function createAgentAdapterAcpRuntime(
           } else {
             await release(hostSessionId);
           }
-          await open({ hostSessionId, startup, resumeNativeSessionId: nativeId }, scope);
+          const reopened = await open({ hostSessionId, startup, resumeNativeSessionId: nativeId }, scope);
+          if (!reopened.ok && reopened.reason) throw new Error(reopened.reason);
           session = sessions.get(hostSessionId);
         }
         if (!session) throw new Error('Native ACP session is unavailable');

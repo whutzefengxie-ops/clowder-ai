@@ -35,7 +35,10 @@ test('adapter admission requires a complete, versioned executable declaration', 
     /two agent contribution protocols/,
   );
   assert.match(
-    packageCapabilityRejection({ runtime }, undefined, '.', undefined, undefined, { ...declaration, protocolVersion: 1 }),
+    packageCapabilityRejection({ runtime }, undefined, '.', undefined, undefined, {
+      ...declaration,
+      protocolVersion: 1,
+    }),
     /Invalid/,
   );
   assert.match(
@@ -205,7 +208,10 @@ test(
     const restartEffort = await Array.fromAsync(
       invoke('preferences-effort', { executionPreferences: { model: 'new-model', effort: 'low' } }),
     );
-    assert.equal(restartEffort.find(({ type }) => type === 'text')?.content, 'older-id:new-model:low:preferences-effort:2');
+    assert.equal(
+      restartEffort.find(({ type }) => type === 'text')?.content,
+      'older-id:new-model:low:preferences-effort:2',
+    );
     assert.equal(restartEffort.at(-1).metadata.sessionId, 'older-id');
     const stop = new AbortController();
     const cancelled = [];
@@ -238,6 +244,9 @@ test(
     assert.equal(registry.has(ref), false);
     assert.equal((await Array.fromAsync(invoke('unavailable'))).at(-1).errorCode, 'session_implementation_unavailable');
     await toggle(true);
-    assert.equal((await Array.fromAsync(invoke('resume', { sessionId: 'older-id' }))).at(-1).metadata.sessionId, 'older-id');
+    assert.equal(
+      (await Array.fromAsync(invoke('resume', { sessionId: 'older-id' }))).at(-1).metadata.sessionId,
+      'older-id',
+    );
   },
 );

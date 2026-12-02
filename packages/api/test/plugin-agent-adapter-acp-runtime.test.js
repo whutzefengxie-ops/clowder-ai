@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { AcpProtocolError } from '@clowder-ai/agent-access/runtime/acp/AcpClient';
+import { describeDshResumeFailure } from '../dist/domains/cats/services/agents/providers/acp/dsh/dsh-resume-failure.js';
 import { createAgentAdapterAcpRuntime } from '../dist/domains/plugin/declared/agent-adapter-native/agent-adapter-acp-runtime.js';
+import { createAgentAdapterSessionProvider } from '../dist/domains/plugin/declared/agent-adapter-session-provider.js';
 
 test(
   'an acknowledged ACP session close allows a new process to resume while the old process exits',
@@ -66,3 +69,51 @@ test(
     ]);
   },
 );
+
+test('an ACP adapter can report a resume failure that keeps the old binding instead of opening a new one', async () => {
+  const signal = new AbortController().signal;
+  const calls = [];
+  const reason = 'dsh_resume_file_access: 无法打开原会话文件（EBUSY），已保留原历史。';
+  const runtime = createAgentAdapterAcpRuntime(
+    async () => ({
+      cwd: 'workspace',
+      client: {
+        async resumeSession(id) {
+          calls.push(`resume ${id}`);
+          throw new AcpProtocolError(-32603, 'Internal error', { details: 'EBUSY: synthetic-private-path' });
+        },
+        async newSession() {
+          calls.push('new');
+          return { sessionId: 'different-id' };
+        },
+        async close() {
+          calls.push('close');
+        },
+      },
+    }),
+    signal,
+    (error) => (error.code === -32603 ? describeDshResumeFailure(error.data) : undefined),
+  );
+  const provider = createAgentAdapterSessionProvider(async (_, input) => {
+    const result = await runtime.open(
+      { hostSessionId: input.sessionId, resumeNativeSessionId: input.resume?.nativeSessionId },
+      signal,
+    );
+    return result.ok
+      ? { ok: true, binding: { state: 'bound', nativeSessionId: result.nativeSessionId } }
+      : { ...result, reason: result.reason ?? 'Native resume unavailable' };
+  }, signal);
+  assert.deepEqual(
+    await provider.openSession(
+      {
+        sessionId: 'host',
+        cwd: 'workspace',
+        instructions: 'identity',
+        resume: { nativeSessionId: 'old-id', onUnavailable: 'start_new' },
+      },
+      signal,
+    ),
+    { ok: false, code: 'failed', reason },
+  );
+  assert.deepEqual(calls, ['resume old-id', 'close']);
+});

@@ -18,6 +18,7 @@ import {
   resolveAcpBootstrap,
   verifyAcpBootstrap,
 } from '../../../cats/services/agents/providers/acp/bootstrap/acp-bootstrap-context.js';
+import { describeDshResumeFailure } from '../../../cats/services/agents/providers/acp/dsh/dsh-resume-failure.js';
 import type { AgentServiceOptions } from '../../../cats/services/types.js';
 import type { AgentAdapterRuntimeGrant } from '../agent-adapter-access.js';
 import { createAgentAdapterAcpRuntime } from './agent-adapter-acp-runtime.js';
@@ -261,11 +262,15 @@ export const grantAgentAdapterDshDesktop: AgentAdapterRuntimeGrant = (request) =
       return;
     if (!state && action === 'openSession') {
       const launches = new Map<string, SessionLaunch>();
-      const acp = createAgentAdapterAcpRuntime(({ hostSessionId, startup }, signal) => {
-        const launch = launches.get(hostSessionId);
-        if (!launch) throw new Error('DSH ACP launch authorization is unavailable');
-        return createDesktopClient(launch, startup, signal);
-      }, activation);
+      const acp = createAgentAdapterAcpRuntime(
+        ({ hostSessionId, startup }, signal) => {
+          const launch = launches.get(hostSessionId);
+          if (!launch) throw new Error('DSH ACP launch authorization is unavailable');
+          return createDesktopClient(launch, startup, signal);
+        },
+        activation,
+        (error) => (error.code === -32603 ? describeDshResumeFailure(error.data) : undefined),
+      );
       state = { acp, launches };
       activations.set(activation, state);
     }
