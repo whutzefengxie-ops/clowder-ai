@@ -312,7 +312,7 @@ async function ensureAcpPool(
             inheritParentEnv: false,
             permissionHandler: denyAgyAcpPermission,
             antigravityDiagnostics: true,
-            acquireCarrierLease: () => retainAgyAcpProfileCarrier(agyProfileHome),
+            acquireCarrierLease: () => retainAgyAcpProfileCarrier(agyProfileHome, process.platform === 'win32'),
             ...(process.platform === 'win32' ? { prepareProviderHost: prepareWindowsProviderHost } : {}),
           }
         : {}),

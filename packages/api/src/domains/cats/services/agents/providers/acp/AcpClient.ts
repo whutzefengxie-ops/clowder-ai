@@ -22,7 +22,7 @@ import { resolveCliCommandOrBare } from '../../../../../../utils/cli-resolve.js'
 import { buildChildEnv } from '../../../../../../utils/cli-spawn.js';
 import { resolveWindowsSpawnPlan } from '../../../../../../utils/cli-spawn-win.js';
 import { buildUnixSupervisedSpawnPlan } from '../../../../../../utils/cli-supervised-process.js';
-import { clearWindowsJobOwner } from '../../../../../../utils/windows-job-owner.js';
+import { clearWindowsJobOwner, type WindowsJobOwnerRecord } from '../../../../../../utils/windows-job-owner.js';
 import type { WindowsProviderHost } from '../../../../../../utils/windows-provider-host.js';
 import { PI_BRIDGE_NAME, PI_SESSION_BINDING_ERROR } from '../pi/pi-bridge-contract.js';
 import { AcpCwdIdentityTracker } from './acp-cwd-identity.js';
@@ -103,6 +103,10 @@ export type AcpPermissionHandler = (
  */
 export type AcpSessionRequestHandler = (req: AcpAgentRequest) => Promise<Record<string, unknown>>;
 
+type AcpCarrierLease = (() => Promise<void>) & {
+  bindWindowsJob?: (job: WindowsJobOwnerRecord) => void;
+};
+
 export interface AcpClientConfig {
   /** CLI command (e.g. 'gemini') */
   command: string;
@@ -123,7 +127,7 @@ export interface AcpClientConfig {
   /** Official AGY 1.4 reports some errors as text + end_turn; exact provider stderr supplies failure provenance. */
   antigravityDiagnostics?: boolean;
   /** Optional profile ownership held from before spawn until the process is known to have stopped. */
-  acquireCarrierLease?: () => Promise<() => Promise<void>>;
+  acquireCarrierLease?: () => Promise<AcpCarrierLease>;
   /** Windows providers whose profile ownership must outlive the direct child. */
   prepareProviderHost?: () => Promise<WindowsProviderHost>;
   /** Inject spawn function for testing */
@@ -460,9 +464,10 @@ export class AcpClient {
       spawnOpts.env = supervised.env;
     }
 
+    let carrierLease: AcpCarrierLease | undefined;
     if (this.config.acquireCarrierLease) {
       this.carrierLease = this.config.acquireCarrierLease();
-      await this.carrierLease;
+      carrierLease = await this.carrierLease;
       if (this.closed) throw new Error('ACP client closed before spawn');
       startupSignal?.throwIfAborted();
     }
@@ -474,6 +479,11 @@ export class AcpClient {
     if (IS_WINDOWS && !this.config.spawnFn) this.config.verifyBootstrapCwd?.(command, args, childEnv);
     this.cwdIdentityTracker.capture();
     startupSignal?.throwIfAborted();
+    // Persist the exact Job on its profile lease while the host is still waiting to launch.
+    if (carrierLease?.bindWindowsJob) {
+      if (!host) throw new Error('ACP carrier requires a prepared Windows provider Job');
+      carrierLease.bindWindowsJob(host.job);
+    }
     this.child = host
       ? host.launch({ command, args, cwd: this.config.cwd, env: spawnOpts.env, shell: spawnOpts.shell })
       : (doSpawn(command, args, spawnOpts) as ChildProcess);
