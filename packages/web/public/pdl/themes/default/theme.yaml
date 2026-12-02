@@ -17574,7 +17574,7 @@ pdl:
                       - text: t:delivery.recovery.repeated
                         variant: meta
                         when: "@repeated"
-                    help: "@help"
+                    sub: "@help"
                     cols:
                       - control:
                           - type: button

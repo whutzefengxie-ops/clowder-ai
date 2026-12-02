@@ -1844,9 +1844,21 @@ describe('unmodified runtime and project chat bindings', () => {
         { threadId: 'pdl-test', sourceMessageId: 'user-1', targets: '["codex"]' },
         undefined,
       );
-      port.data.project.chatOwners.delivery['["pdl-test","user-1"]'].codex.value = {
-        status: 'unavailable',
-        remediation: { kind: 'check_session_plugin', pluginId: 'official.agent-kimi', pluginDisabled: true },
+      port.data.project = {
+        chatOwners: {
+          ...chatPlacementData(),
+          delivery: {
+            '["pdl-test","user-1"]': {
+              codex: {
+                load: '',
+                value: {
+                  status: 'unavailable',
+                  remediation: { kind: 'check_session_plugin', pluginId: 'official.agent-kimi', pluginDisabled: true },
+                },
+              },
+            },
+          },
+        },
       };
       w.clowderChat.update(port);
       await w.__settled();
@@ -1854,6 +1866,7 @@ describe('unmodified runtime and project chat bindings', () => {
       expect(detail.help).toContain('official.agent-kimi');
       expect(detail.settingsPage).toBe('extItem-official.agent-kimi');
       expect(detail.canRetry || detail.canRepeat).toBe(false);
+      expect(w.document.querySelector('[data-pop="chat.pop"]')?.textContent).toContain(detail.help);
     } finally {
       await w.__settled();
       dom.window.close();
