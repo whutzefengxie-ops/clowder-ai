@@ -6,6 +6,7 @@ import { type HubCatEditorFormState, initialState, splitCommandArgs } from '../.
 import { readAgentAccessDetection } from './agent-access-discovery';
 import { type DshInspection, dshSetupError, dshSetupRequest, type PreparedDshConnection } from './dsh-setup-client';
 import type { RuntimeChoice } from './member-runtime-draft';
+import { readMemberRuntimes } from './read-member-runtimes';
 
 /** Desktop intent is explicit; an installed Desktop must not adopt another DSH launcher. */
 export function usesDshDesktopSetup(
@@ -17,14 +18,14 @@ export function usesDshDesktopSetup(
     form.configurationSource === 'native_tool' &&
     !form.accountRef &&
     form.carrier === 'acp' &&
-    isDshLauncher(form.acpCommand, splitCommandArgs(form.acpStartupArgs)) &&
     (form.acpAgentProvider
       ? form.acpAgentProvider === 'plugin:official.agent-dsh/dsh'
-      : /\/resources\/runtime\/cli\/bin\/dsh\.cmd$/i.test(form.acpCommand.replaceAll('\\', '/')) ||
-        runtimes.some(
-          (runtime) => runtime.dshDesktop && !runtime.acp?.agentProvider && runtime.acp?.command === form.acpCommand,
-        ) ||
-        (!editing && form.acpCommand === 'dsh' && form.acpStartupArgs === '--profile acp'))
+      : isDshLauncher(form.acpCommand, splitCommandArgs(form.acpStartupArgs)) &&
+        (/\/resources\/runtime\/cli\/bin\/dsh\.cmd$/i.test(form.acpCommand.replaceAll('\\', '/')) ||
+          runtimes.some(
+            (runtime) => runtime.dshDesktop && !runtime.acp?.agentProvider && runtime.acp?.command === form.acpCommand,
+          ) ||
+          (!editing && form.acpCommand === 'dsh' && form.acpStartupArgs === '--profile acp')))
   );
 }
 
@@ -79,11 +80,14 @@ export async function prepareNativeMember(
       explicit ??
       choices.find((choice) => choice.provider === inspection.provider && choice.model === inspection.model);
     if (!selected) throw Error('dsh_setup_credential_missing');
+    const saved = baseline ? initialState(baseline) : undefined;
     const prepared = await dshSetupRequest<PreparedDshConnection>('prepare', {
       runtimeId: source.id,
       revision: inspection.revision,
       ...selected,
-      ...(baseline && baseline.acp?.command === form.acpCommand ? { memberId: baseline.id } : {}),
+      ...(baseline && saved?.acpCommand === form.acpCommand && saved.acpAgentProvider === form.acpAgentProvider
+        ? { memberId: baseline.id }
+        : {}),
     });
     return {
       ...form,
