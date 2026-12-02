@@ -5,7 +5,6 @@ import type { GroupUndoReceipt } from '@/components/ThreadSidebar/search-group-t
 import type { ThreadAttentionGroupCommand } from '@/components/ThreadSidebar/use-attention-clusters';
 import { useChatStore } from '@/stores/chatStore';
 import type { ThreadLabel } from '@/stores/label-store';
-import { useChatStore } from '@/stores/chatStore';
 import type { SidebarSnapshotRow } from '@/stores/sidebarProjectionStore';
 import { useSidebarProjectionStore } from '@/stores/sidebarProjectionStore';
 import { apiSessionIdentity } from '@/utils/api-session-identity';

@@ -867,13 +867,7 @@ function bindMembers() {
       }),
     );
     if (f.acpAgentProvider === officialDshAdapter || isDsh) {
-      const selected = catalogState?.value?.models.find((item) => item.value === f.defaultModel);
       d.modelId = typeof f.defaultModel === 'string' ? f.defaultModel : JSON.stringify(f.defaultModel);
-      d.model = dshModelLabel(
-        selected?.label ||
-          (catalogState?.value?.selectedModel === d.modelId && catalogState.value.selectedModelLabel) ||
-          f.defaultModel,
-      );
     }
     d.aliases = splitList(f.mentionPatterns);
     d.tags = splitList(f.strengths);
@@ -1090,7 +1084,7 @@ function bindMembers() {
     const state = draft(),
       key = memberFields[e.target.dataset.k] || e.target.dataset.k;
     if (!state) return;
-    if (key === 'defaultModel' && e.target.dataset.modelId && e.target.value === form().d.model) return;
+    if (key === 'defaultModel' && e.target.dataset.modelId && e.target.value === form().modelDisplay) return;
     if (key === 'clientId') {
       const f = state.form;
       const fromDsh = !f.acpAgentProvider && isDshDraft(state);

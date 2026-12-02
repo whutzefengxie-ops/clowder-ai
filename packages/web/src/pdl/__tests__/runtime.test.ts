@@ -4309,8 +4309,8 @@ describe('unmodified runtime and project chat bindings', () => {
         port.get = async (path, params) =>
           path === '/api/plugin-manager/plugins'
             ? { plugins: [plugin] }
-            : path === '/api/plugin-manager/pdl'
-              ? { fragments: { [plugin.pluginId]: fragment } }
+            : path === '/api/plugin-manager/pdl/' + plugin.pluginId + '/index'
+              ? { fragment }
               : original(path, params);
       },
       {},
@@ -4334,11 +4334,11 @@ describe('unmodified runtime and project chat bindings', () => {
   });
   it.each(['sys:1', 'pkg:v2'])('shows the unpublished Taste empty state in %s', async (theme) => {
     const owners = ownerData();
-    owners.memory.reads.taste = {
+    Object.assign(owners.memory.reads.taste, {
       data: { entries: [], readStatus: 'ready', publicationStatus: 'not_published' },
       loading: false,
       error: false,
-    };
+    });
     const { dom, w } = await boot(
       undefined,
       undefined,
@@ -10620,13 +10620,13 @@ it.each([
   });
   try {
     const click = (selector: string) => {
-      const target = w.document.querySelector<HTMLButtonElement>(selector);
+      const target = (w.document as Document).querySelector<HTMLButtonElement>(selector);
       expect(target, selector).not.toBeNull();
       target?.click();
     };
     const openMenu = () => {
       if (theme === 'pkg:v2') {
-        const menu = w.document.querySelector<HTMLDetailsElement>('.account-add');
+        const menu = (w.document as Document).querySelector<HTMLDetailsElement>('.account-add');
         expect(menu).not.toBeNull();
         if (menu && !menu.open) click('.account-add summary');
       } else {
