@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { nativeClaudeQuotaSourceKnown } from '../../../../../config/claude-quota-source.js';
 import { observeClaudeQuotaMessage } from '../../../../../config/claude-quota-store.js';
 import { redactClaudeLaunchToken } from '../../../../../config/claude-token-account.js';
@@ -651,6 +652,7 @@ import {
   type ITurnExecutionStore,
   type TurnExecutionCausalRefs,
   type TurnExecutionKind,
+  type TurnExecutionRecord,
   type TurnExecutionTerminalInput,
 } from '../../stores/ports/TurnExecutionStore.js';
 import type { ToolEventLog } from '../../tool-usage/ToolEventLog.js';
@@ -2516,45 +2518,64 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
     if (!turnStore || !ownsTurnExecution || !lateExit) return undefined;
     lateAcpSettlement = lateExit
       .then(async (exit) => {
-        const child = await turnStore.get(invocationId);
-        if (
-          child?.invocationId !== invocationId ||
-          child.parentInvocationId !== executionParentInvocationId ||
-          child.threadId !== threadId ||
-          child.userId !== userId ||
-          child.catId !== catId ||
-          child.startedAt !== executionStartedAt ||
-          child.providerStartedAt === undefined
-        )
-          return null;
-        await turnStore.recordProviderTeardown(invocationId, exit.exitedAt, {
-          ...exit,
-          execution: {
-            invocationId,
-            parentInvocationId: executionParentInvocationId,
-            threadId,
-            userId,
-            catId,
-            startedAt: executionStartedAt,
-          },
-        });
-        const verified = await turnStore.get(invocationId);
-        if (!verified || verified.startedAt !== executionStartedAt || verified.providerTeardownAt === undefined)
-          return null;
-        const userStopped =
-          verified.userStopRequestedAt !== undefined ||
+        const readOriginalChild = async () => {
+          const child = await turnStore.get(invocationId);
+          return child?.invocationId === invocationId &&
+            child.parentInvocationId === executionParentInvocationId &&
+            child.threadId === threadId &&
+            child.userId === userId &&
+            child.catId === catId &&
+            child.startedAt === executionStartedAt &&
+            child.providerStartedAt !== undefined
+            ? child
+            : null;
+        };
+        const userStopped = (child: TurnExecutionRecord) =>
+          child.userStopRequestedAt !== undefined ||
           callerSignal?.reason === 'user_cancel' ||
           callerSignal?.reason === 'cancel_all';
-        const childOutcome =
-          verified.status === 'running'
-            ? (
-                await turnStore.transitionTerminal(invocationId, {
-                  status: userStopped ? 'canceled' : 'interrupted',
-                  terminalReason: userStopped ? 'user_cancel' : 'provider_exited_without_terminal',
-                  endedAt: Math.max(exit.exitedAt, verified.userStopRequestedAt ?? exit.exitedAt),
-                })
-              ).record
-            : verified;
+        const persist = async <T>(step: string, write: (child: TurnExecutionRecord) => Promise<T>): Promise<T | null> => {
+          const child = await readOriginalChild();
+          if (!child) return null;
+          try {
+            return await write(child);
+          } catch (err) {
+            if (!userStopped(child)) throw err;
+            await delay(250);
+            if (await deps.isRuntimeShuttingDown?.()) throw err;
+            const original = await readOriginalChild();
+            if (!original) return null;
+            log.warn({ invocationId, step, err }, 'Retrying persisted settlement of the original ACP Stop');
+            return write(original);
+          }
+        };
+        const recorded = await persist('provider_teardown', async () => {
+          await turnStore.recordProviderTeardown(invocationId, exit.exitedAt, {
+            ...exit,
+            execution: {
+              invocationId,
+              parentInvocationId: executionParentInvocationId,
+              threadId,
+              userId,
+              catId,
+              startedAt: executionStartedAt,
+            },
+          });
+          return true;
+        });
+        if (!recorded) return null;
+        const childOutcome = await persist('child_terminal', async (verified) => {
+          if (verified.providerTeardownAt === undefined) return null;
+          if (verified.status !== 'running') return verified;
+          const stopped = userStopped(verified);
+          return (
+            await turnStore.transitionTerminal(invocationId, {
+              status: stopped ? 'canceled' : 'interrupted',
+              terminalReason: stopped ? 'user_cancel' : 'provider_exited_without_terminal',
+              endedAt: Math.max(exit.exitedAt, verified.userStopRequestedAt ?? exit.exitedAt),
+            })
+          ).record;
+        });
         if (!childOutcome || childOutcome.status === 'running') return null;
         log.info(
           { invocationId, exitedAt: exit.exitedAt, code: exit.code, signal: exit.signal },

@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { InvocationTracker } from '../../dist/domains/cats/services/agents/invocation/InvocationTracker.js';
 import { invokeSingleCat } from '../../dist/domains/cats/services/agents/invocation/invoke-single-cat.js';
+import { pendingAcpStops } from '../../dist/domains/cats/services/agents/invocation/pending-acp-stops.js';
 import { QueueProcessor } from '../../dist/domains/cats/services/agents/invocation/QueueProcessor.js';
 import { lifecycleResponseIdempotencyKey } from '../../dist/domains/cats/services/agents/invocation/response-draft-settlement.js';
 import { AcpAgentService } from '../../dist/domains/cats/services/agents/providers/acp/AcpAgentService.js';
@@ -27,7 +28,7 @@ async function until(predicate, description) {
   }
 }
 
-async function exerciseLateExit(t, bridged) {
+async function exerciseLateExit(t, bridged, failedWrite) {
   const f = await taskNativeCallbackFixture(t);
   const tracker = new InvocationTracker();
   let oldAuth;
@@ -40,6 +41,8 @@ async function exerciseLateExit(t, bridged) {
   let client, child;
   let signalChild;
   let childExit;
+  let carrierStarts = 0;
+  let lateSettlement;
   const signals = [];
   const poolKey = { projectPath: process.cwd(), providerProfile: 'late-stop' };
   const pool = new AcpProcessPool(
@@ -51,6 +54,7 @@ async function exerciseLateExit(t, bridged) {
         args: [providerFixture, '--state-dir', process.env.USERPROFILE],
         cwd: process.env.USERPROFILE,
         spawnFn(command, args, options) {
+          carrierStarts++;
           if (child) return spawn(command, args, { ...options, windowsHide: true });
           child = spawn(command, args, { ...options, windowsHide: true });
           const write = child.stdin.write.bind(child.stdin);
@@ -110,7 +114,7 @@ async function exerciseLateExit(t, bridged) {
                 yield { type: 'done', catId, timestamp: Date.now() };
               },
             };
-      yield* invokeSingleCat(
+      const stream = invokeSingleCat(
         {
           registry: f.registry,
           messageStore: f.messages,
@@ -143,6 +147,10 @@ async function exerciseLateExit(t, bridged) {
           onLifecycleInvocationStarted: options.onLifecycleInvocationStarted,
         },
       );
+      for await (const message of stream) {
+        if (failedWrite) lateSettlement ??= pendingAcpStops.get(message);
+        yield message;
+      }
     },
   };
   const processor = new QueueProcessor({
@@ -226,9 +234,28 @@ async function exerciseLateExit(t, bridged) {
   assert.equal((await f.invocationRecords.get(old.parentInvocationId)).status, 'running');
   assert.equal(processor.hasProcessingSlotReservation(f.home.id, 'codex', old.parentInvocationId), true);
   assert.equal(child.exitCode, null);
+  let oldWrites = 0;
+  if (failedWrite) {
+    assert.ok(lateSettlement, 'the original unconfirmed Stop carries an ACP settlement');
+    const write = f.turns[failedWrite].bind(f.turns);
+    f.turns[failedWrite] = (invocationId, ...args) => {
+      if (invocationId === old.invocationId && ++oldWrites === 1) throw new Error('transient original Stop write failure');
+      return write(invocationId, ...args);
+    };
+  }
   const exitRequestedAt = Date.now();
   signalChild();
   await childExit;
+  if (failedWrite) {
+    const settled = await lateSettlement;
+    assert.equal(settled?.invocationId, old.invocationId, `${failedWrite} must settle the original ACP child after retry`);
+    assert.equal(settled.status, 'canceled');
+    assert.equal(settled.terminalReason, 'user_cancel');
+    assert.ok(settled.providerTeardownAt >= exitRequestedAt);
+    assert.equal(settled.providerTeardownEvidence?.execution.invocationId, old.invocationId);
+    assert.equal(oldWrites, 2);
+    assert.equal(carrierStarts, 1, 'settlement retries must reuse the exit of the original carrier');
+  }
   await until(
     async () => starts.length === 2 && (await f.invocationRecords.get(old.parentInvocationId)).status !== 'running',
     'late native exit never settled the original Queue and Task',
@@ -255,6 +282,12 @@ async function exerciseLateExit(t, bridged) {
   const replacement = await pool.acquire(poolKey);
   assert.notEqual(replacement.client.pid, child.pid);
   await replacement.release();
+}
+
+for (const failedWrite of ['recordProviderTeardown', 'transitionTerminal']) {
+  test(`late ACP Stop retries ${failedWrite} for its original child`, { timeout: 25_000 }, (t) =>
+    exerciseLateExit(t, false, failedWrite),
+  );
 }
 
 for (const bridged of [false, true]) {
