@@ -1620,9 +1620,14 @@ window.clowderChat = {
       applyAssets();
       // the address after # reopens the page it names (settings, member, plugin…); the thread itself is in the path
       const address = (location.hash || '').replace('#', '');
+      const topicAddress = /^topic\/[^/?#]+$/;
+      // A work-topic deep link scopes the composer and works on the home or conversation page.
+      ENGINE_PARTS.addressHash = function (hash) {
+        return (hash === '#home' || hash === '#chat') && topicAddress.test(location.hash.slice(1)) ? location.hash : hash;
+      };
       const threadPage = chatPort.threadId === 'default' ? 'home' : 'chat';
       if (chatPort.exportMids !== undefined) go('export-' + chatPort.threadId);
-      else if (address && !/^(chat|home|export)(-|$)/.test(address)) {
+      else if (address && !topicAddress.test(address) && !/^(chat|home|export)(-|$)/.test(address)) {
         const options = { address: true, deferMissing: true };
         if (go(address, options) === false) {
           go(threadPage);
