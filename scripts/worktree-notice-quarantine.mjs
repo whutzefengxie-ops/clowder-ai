@@ -7,8 +7,9 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { mergedNoticeKey } from './lib/worktree-merged-notices.mjs';
 import { parsePrSource, readPrTruth, worktreePrBinding } from './lib/worktree-pr.mjs';
 import { moveToQuarantine, quarantineRoot, readQuarantineRecords } from './lib/worktree-quarantine.mjs';
-import { classifyEntry } from './lib/worktree-reaper-core.mjs';
-import { isAncestor, officialMergeRef, safeRealpath } from './lib/worktree-reaper-probes.mjs';
+import { classifyEntry, DEFAULT_POLICY } from './lib/worktree-reaper-core.mjs';
+import { isAncestor, latestTrackedWriteMs, officialMergeRef, safeRealpath } from './lib/worktree-reaper-probes.mjs';
+import { latestIgnoredWriteMs } from './lib/worktree-reaper-risk.mjs';
 import { windowsWorktreeBusy } from './lib/worktree-windows-occupancy.mjs';
 import { planReapEntry } from './worktree-reaper.mjs';
 
@@ -42,10 +43,26 @@ export function priorQuarantine(root, { path, head, owner, threadId, userId, sou
 }
 
 /** Only this PR-bound checkout may move; Git inspection stays off the API event loop. */
-export async function quarantineMergedNotice({ repo, notice, readOwnerState, readPr = readPrTruth, now, cwdProbe }) {
+export async function quarantineMergedNotice({
+  repo,
+  notice,
+  readOwnerState,
+  readPr = readPrTruth,
+  now = Date.now(),
+  cwdProbe,
+  inspectOnly = false,
+}) {
   const { head, owner, threadId, userId, sourceRef, key } = notice;
   // Git enumerates the long Windows name even when TEMP or the notice used an 8.3 parent.
   const path = join(safeRealpath(dirname(notice.path)), basename(notice.path));
+  const recentWrite = (lastActivityAt) =>
+    lastActivityAt && now - lastActivityAt <= DEFAULT_POLICY.mergedIdleDays * 86_400_000
+      ? { reason: 'recently-active', lastActivityAt, activitySource: 'worktree-file' }
+      : null;
+  const keepWithActivity = ({ reason, risk }) =>
+    (reason === 'preserved-git-state' && /^ignored=[1-9]/.test(risk) && recentWrite(latestIgnoredWriteMs(path))) || {
+      reason,
+    };
   const root = quarantineRoot(dirname(safeRealpath(repo)));
   const prior = priorQuarantine(root, { ...notice, path });
   if (prior) {
@@ -64,7 +81,17 @@ export async function quarantineMergedNotice({ repo, notice, readOwnerState, rea
   const target =
     repository === 'zts212653/clowder-ai' ? 'next' : repository === 'zts212653/clowder-ai-plugins' ? 'main' : null;
   if (!target || !official?.endsWith(`/${target}`)) return { reason: 'merge-unverified' };
+  const protectOwnerActivity = (ownerState) => {
+    if (ownerState?.shared) return { reason: 'shared-worktree' };
+    if (
+      Number.isFinite(ownerState?.lastActiveAt) &&
+      now - ownerState.lastActiveAt <= DEFAULT_POLICY.mergedIdleDays * 86400000
+    )
+      return { reason: 'recently-active', lastActivityAt: ownerState.lastActiveAt, activitySource: 'conversation' };
+  };
   const state = await readOwnerState();
+  const held = protectOwnerActivity(state);
+  if (held) return held;
   const nativeWindows = process.platform === 'win32' && !cwdProbe;
   const opts = {
     repo,
@@ -94,7 +121,7 @@ export async function quarantineMergedNotice({ repo, notice, readOwnerState, rea
     worktreePrBinding(entry.lifecycle, head).sourceRef !== sourceRef
   )
     return { reason: 'origin-changed' };
-  if (entry.verdict !== 'quarantine') return { reason: entry.reason };
+  if (entry.verdict !== 'quarantine') return keepWithActivity(entry);
   const truth = readPr(sourceRef);
   if (
     truth.sourceRef !== sourceRef ||
@@ -106,11 +133,27 @@ export async function quarantineMergedNotice({ repo, notice, readOwnerState, rea
   )
     return { reason: 'merge-unverified' };
   const checked = inspect(true);
-  if (checked?.verdict !== 'quarantine') return { reason: checked?.reason ?? 'origin-changed' };
+  if (!checked) return { reason: 'origin-changed' };
+  if (checked.verdict !== 'quarantine') return keepWithActivity(checked);
   if (checked.head !== head || !isDeepStrictEqual(checked.lifecycle, entry.lifecycle))
     return { reason: 'origin-changed' };
-  const final = classifyEntry({ ...checked, ownerState: await readOwnerState() }, undefined, now);
+  const ownerState = await readOwnerState();
+  const currentHold = protectOwnerActivity(ownerState);
+  if (currentHold) return currentHold;
+  const final = classifyEntry({ ...checked, ownerState }, undefined, now);
   if (final.verdict !== 'quarantine') return { reason: final.reason };
+  const writtenAt = latestTrackedWriteMs(path);
+  if (writtenAt === null) return { reason: 'idle-unknown' };
+  const activeWrite = recentWrite(writtenAt);
+  if (activeWrite) return activeWrite;
+  if (inspectOnly) {
+    const activity = [
+      { lastActivityAt: now - checked.idleDays * 86_400_000, activitySource: 'checkout' },
+      { lastActivityAt: writtenAt, activitySource: 'worktree-file' },
+      { lastActivityAt: ownerState?.lastActiveAt ?? 0, activitySource: 'conversation' },
+    ].sort((a, b) => b.lastActivityAt - a.lastActivityAt)[0];
+    return { eligible: true, ...activity };
+  }
   const to = moveToQuarantine({
     repo,
     root,
