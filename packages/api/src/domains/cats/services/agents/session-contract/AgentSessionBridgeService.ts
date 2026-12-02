@@ -56,7 +56,14 @@ function dispatchResult(
 /** Internal / unstable. No provider-specific policy or Host invocation machinery crosses this boundary. */
 export class AgentSessionBridgeService implements Service.AgentService {
   readonly cancellationMode = 'drain' as const;
-  private readonly sessions = new Map<string, { instructions: string; opened: Promise<Contract.OpenSessionResult> }>();
+  private readonly sessions = new Map<
+    string,
+    {
+      instructions: string;
+      preferences: InvokeOptions['executionPreferences'];
+      opened: Promise<Contract.OpenSessionResult>;
+    }
+  >();
   private readonly active = new Set<string>();
   constructor(private readonly input: BridgeInput) {}
   invoke(prompt: string, options?: InvokeOptions): AsyncIterable<AgentMessage> {
@@ -95,7 +102,14 @@ export class AgentSessionBridgeService implements Service.AgentService {
         : (options.systemPrompt ?? '');
     const { provider } = this.input;
     const cached = this.sessions.get(host.sessionId);
-    if (cached && (!provider.revalidateInstructions || cached.instructions === instructions)) return cached.opened;
+    const instructionsChanged = provider.revalidateInstructions && cached?.instructions !== instructions;
+    const preferences = provider.usesExecutionPreferences ? options.executionPreferences : undefined;
+    if (
+      cached &&
+      !instructionsChanged &&
+      !provider.requiresReopenForExecutionPreferences?.(cached.preferences, preferences)
+    )
+      return cached.opened;
     const opened = Promise.resolve().then(async () => {
       let previousSessionId = host.resumeNativeSessionId;
       if (cached) {
@@ -103,7 +117,10 @@ export class AgentSessionBridgeService implements Service.AgentService {
         if (this.active.has(host.sessionId)) throw new SessionFailure('session_busy');
         if (previous.ok) {
           if (previous.binding.state === 'bound') previousSessionId = previous.binding.nativeSessionId;
-          const released = await provider.release(host.sessionId, 'instructions_changed');
+          const released = await provider.release(
+            host.sessionId,
+            instructionsChanged ? 'instructions_changed' : 'execution_preferences_changed',
+          );
           if (!released.ok) throw new SessionFailure('session_release_failed', released.reason);
         }
       }
@@ -112,9 +129,7 @@ export class AgentSessionBridgeService implements Service.AgentService {
           sessionId: host.sessionId,
           instructions,
           cwd: options.workingDirectory ?? process.cwd(),
-          ...(provider.usesExecutionPreferences && options.executionPreferences
-            ? { model: options.executionPreferences.model, config: { effort: options.executionPreferences.effort } }
-            : {}),
+          ...(preferences ? { model: preferences.model, config: { effort: preferences.effort } } : {}),
           ...(this.input.passHostOptions
             ? {
                 hostOptions: options,
@@ -136,7 +151,7 @@ export class AgentSessionBridgeService implements Service.AgentService {
         signal,
       );
     });
-    const entry = { instructions, opened };
+    const entry = { instructions, preferences, opened };
     this.sessions.set(host.sessionId, entry);
     const forget = () => {
       if (this.sessions.get(host.sessionId) === entry) this.sessions.delete(host.sessionId);

@@ -10,6 +10,7 @@ import type { PluginRuntimeAdmission } from '../carrier/runtime-carrier.js';
 import { ExternalPluginRuntimeError } from '../external-runtime/types.js';
 import type { PluginInventoryStore } from '../host-inventory/ports.js';
 import {
+  type AgentAdapterDeclaration,
   type AgentAdapterOperation,
   agentAdapterAccount,
   agentAdapterDescription,
@@ -20,11 +21,22 @@ import { createAgentAdapterV2SessionProvider } from './agent-adapter-v2-session-
 
 type Ref = { pluginId: string; contributionId: string };
 type AccountSlot = { operator: string; ref: string; dataRoot: string };
-type CallOptions = { lifetime?: AbortSignal; signal?: AbortSignal };
+type TransportInvoke = (
+  action: AgentAdapterOperation,
+  params: Record<string, unknown>,
+  signal: AbortSignal,
+) => Promise<unknown>;
+export type ResolveAgentAdapterV2Transport = (
+  admission: PluginRuntimeAdmission,
+  declaration: AgentAdapterDeclaration,
+  invokeModule: TransportInvoke,
+) => TransportInvoke | undefined;
+type CallOptions = { lifetime?: AbortSignal; signal?: AbortSignal; transport?: TransportInvoke };
 
 export function createAgentAdapterV2Access(
   inventory: Pick<PluginInventoryStore, 'readCurrentAuthority'>,
   runtime: Pick<ModulePluginRuntime, 'agentAdapterV2' | 'invoke' | 'operationActivationSignal'>,
+  resolveTransport?: ResolveAgentAdapterV2Transport,
 ) {
   async function active(ref: Ref) {
     const authority = await inventory.readCurrentAuthority(ref.pluginId);
@@ -74,7 +86,9 @@ export function createAgentAdapterV2Access(
       subscription = addAbortListener(signal, () => reject(signal.reason));
     });
     const response = await Promise.race([
-      runtime.invoke(current.instance.pluginInstanceId, action, params, { signal }),
+      options?.transport
+        ? options.transport(action, params, signal)
+        : runtime.invoke(current.instance.pluginInstanceId, action, params, { signal }),
       aborted,
     ]).finally(() => {
       clearTimeout(timer);
@@ -96,6 +110,11 @@ export function createAgentAdapterV2Access(
       const declaration = runtime.agentAdapterV2(instance.pluginInstanceId, instance.packageDigest);
       const lifetime = runtime.operationActivationSignal(instance.pluginInstanceId);
       if (!declaration || !lifetime || lifetime.aborted) return;
+      // Package activation verifies identity and lifecycle. The Host separately selects an allowed transport.
+      const transport = resolveTransport?.(admission, declaration, (action, params, signal) =>
+        runtime.invoke(instance.pluginInstanceId, action, params, { signal }),
+      );
+      if (!transport) return;
       const ref = { pluginId: instance.pluginId, contributionId: declaration.id };
       const providers = new Map<string, ReturnType<typeof createAgentAdapterV2SessionProvider>>();
       return registry.register(
@@ -104,7 +123,7 @@ export function createAgentAdapterV2Access(
           const provider =
             providers.get(catId) ??
             createAgentAdapterV2SessionProvider(
-              (action, params, signal) => invoke(ref, action, params, { signal, lifetime }),
+              (action, params, signal) => invoke(ref, action, params, { signal, lifetime, transport }),
               lifetime,
             );
           providers.set(catId, provider);

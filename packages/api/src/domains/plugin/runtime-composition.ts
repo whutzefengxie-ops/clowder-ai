@@ -53,7 +53,10 @@ import { PluginRuntimeCarrierRouter } from './carrier/runtime-carrier.js';
 import { ContentEditorPluginRuntime } from './content-editor-runtime/runtime.js';
 import { ContentEditorSemanticWorker } from './content-editor-runtime/semantic-worker.js';
 import { type AgentAdapterRuntimeGrant, createAgentAdapterAccess } from './declared/agent-adapter-access.js';
-import { createAgentAdapterV2Access } from './declared/agent-adapter-v2-access.js';
+import {
+  createAgentAdapterV2Access,
+  type ResolveAgentAdapterV2Transport,
+} from './declared/agent-adapter-v2-access.js';
 import { grantAgentAdapterNativeRuntime } from './declared/agent-adapter-native/agent-adapter-native-grant.js';
 import { recoverAgentClientMetadata } from './declared/agent-client-metadata.js';
 import type { CloudConversationHostRegistry } from './declared/cloud-conversation-host-registry.js';
@@ -247,6 +250,7 @@ export interface DormantPluginRuntimeCompositionOptions {
   readonly isDeclaredAgentProviderAvailable?: import('./agent-access/role-store.js').DeclaredAgentProviderAvailability;
   readonly agentSessionImplementations?: SessionImplementationRegistry;
   readonly grantAgentAdapterNativeRuntime?: AgentAdapterRuntimeGrant;
+  readonly resolveAgentAdapterV2Transport?: ResolveAgentAdapterV2Transport;
   readonly agentSessionProviders?: (
     packages: VerifiedPluginPackageLocator,
     configuration: PluginRuntimeConfigurationPort,
@@ -778,7 +782,7 @@ export function createDormantPluginRuntimeComposition(
     moduleRuntime,
     options.grantAgentAdapterNativeRuntime ?? grantAgentAdapterNativeRuntime,
   );
-  const agentAdaptersV2 = createAgentAdapterV2Access(inventoryStore, moduleRuntime);
+  const agentAdaptersV2 = createAgentAdapterV2Access(inventoryStore, moduleRuntime, options.resolveAgentAdapterV2Transport);
   const supervisor = new PluginRuntimeCarrierRouter(
     inventoryStore,
     {
