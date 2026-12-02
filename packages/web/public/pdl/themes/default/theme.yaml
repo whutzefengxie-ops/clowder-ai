@@ -17145,6 +17145,7 @@ pdl:
                   span: l
                   prefix: t:composer.sendTo
                   who: $.target.who
+                  keepValue: $.home
                   parts:
                     - text: $.target.name
                     - text: $.target.handle
