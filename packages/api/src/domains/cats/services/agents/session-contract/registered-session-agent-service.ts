@@ -43,7 +43,9 @@ export class RegisteredSessionAgentService implements AgentService {
   readonly cancellationMode = 'drain' as const;
   /** The concrete carrier owns this capability; the registered view must not invent coverage. */
   get windowsProviderHosts(): AgentService['windowsProviderHosts'] {
-    return this.hostService()?.windowsProviderHosts;
+    const source = this.input.registry.resolve(this.input.ref, { catId: this.input.catId });
+    const service = source?.hostService?.();
+    return service ? service.windowsProviderHosts : source?.windowsProviderHosts;
   }
   private cached?: SessionBridgeLifetime & { provider: AgentSessionProvider };
   private readonly activeTurnBridges = new Set<SessionBridgeLifetime>();
@@ -154,11 +156,11 @@ export class RegisteredSessionAgentService implements AgentService {
   }
   forInvocation(): AgentService {
     const binding = this.preparedBinding();
-    const { service } = binding;
+    const { service, source } = binding;
     const view: AgentService = {
       cancellationMode: this.cancellationMode,
       usesSessionInstructions: binding.provider?.usesSessionInstructions === true,
-      windowsProviderHosts: service?.windowsProviderHosts,
+      windowsProviderHosts: service ? service.windowsProviderHosts : source?.windowsProviderHosts,
       forInvocation: () => view,
       implementationSnapshot: () => this.snapshot(binding),
       injectsL0Natively: service?.injectsL0Natively?.bind(service) ?? this.input.nativePreparation?.injectsL0Natively,

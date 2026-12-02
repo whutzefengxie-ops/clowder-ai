@@ -26,7 +26,8 @@ import {
 
 type Ref = { pluginId: string; contributionId: string };
 type AccountSlot = { operator: string; ref: string; dataRoot: string };
-interface TransportInvoke extends Pick<HostSessionImplementation, 'sessionLifetime'> {
+interface TransportInvoke
+  extends Pick<HostSessionImplementation, 'sessionLifetime' | 'windowsProviderHosts' | 'usesSessionInstructions'> {
   (
     action: AgentAdapterOperation,
     params: Record<string, unknown>,
@@ -138,7 +139,7 @@ export function createAgentAdapterV2Access(
         });
       });
       if (!transport) return;
-      const { sessionLifetime } = transport;
+      const { sessionLifetime, windowsProviderHosts, usesSessionInstructions } = transport;
       const ref = { pluginId: instance.pluginId, contributionId: declaration.id };
       const providers = new Map<string, HostSessionImplementation>();
       return registry.register(
@@ -151,6 +152,8 @@ export function createAgentAdapterV2Access(
               lifetime,
             ),
             ...(sessionLifetime ? { sessionLifetime } : {}),
+            ...(sessionLifetime === 'turn' && windowsProviderHosts === true ? { windowsProviderHosts } : {}),
+            ...(usesSessionInstructions === true ? { usesSessionInstructions } : {}),
           };
           providers.set(catId, provider);
           return provider;
