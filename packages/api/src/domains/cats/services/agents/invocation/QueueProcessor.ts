@@ -7365,6 +7365,18 @@ export class QueueProcessor {
                   turnStore: this.deps.turnExecutionStore,
                   ...(getParent ? { invocationRecords: { get: getParent } } : {}),
                   emit: (recipient, message) => this.emitLifecycleMessageUpdated(recipient, message),
+                  async commitResponseTerminal(messageId, patch) {
+                    try {
+                      return await messageStore.commitLifecycleResponseTerminal(messageId, patch);
+                    } catch (err) {
+                      log.warn(
+                        { err, threadId, invocationId: child.invocationId, catId, messageId },
+                        '[QueueProcessor] Retrying the verified ACP Stop response write',
+                      );
+                      await delay(250);
+                      return messageStore.commitLifecycleResponseTerminal(messageId, patch);
+                    }
+                  },
                 },
                 {
                   userId,

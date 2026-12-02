@@ -58,6 +58,8 @@ export interface ResponseDraftSettlementDeps {
   invocationRecords?: Pick<IInvocationRecordStore, 'get'>;
   /** Publishes the terminal R to its user's live timeline. */
   emit?: (userId: string, message: StoredMessage) => void;
+  /** Optionally handles a non-failure terminal write without replaying settlement or notifications. */
+  commitResponseTerminal?: IMessageStore['commitLifecycleResponseTerminal'];
   /** Same failed-result/caller-wake transaction as normal execution; throws before clearing the ledger. */
   commitFailedResponse?: (response: StoredMessage, patch: LifecycleResponseTerminalPatch) => Promise<StoredMessage>;
 }
@@ -333,6 +335,8 @@ async function commitFailedTerminal(
     ) {
       throw new Error('failed response settlement requires the caller-wake transaction');
     }
+  } else if (deps.commitResponseTerminal) {
+    return deps.commitResponseTerminal(response.id, patch);
   }
   return deps.messageStore.commitLifecycleResponseTerminal(response.id, patch);
 }
