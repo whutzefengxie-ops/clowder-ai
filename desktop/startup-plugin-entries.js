@@ -21,7 +21,9 @@ function samplePluginEntries() {
         owner: insert.anchor,
         block,
         selector,
-        skipped: (PDL_INSERT_SKIPS[plugin] ?? []).some((item) => item.id === insert.id),
+        skipped:
+          typeof PDL_INSERT_SKIPS !== 'undefined' &&
+          (PDL_INSERT_SKIPS[plugin] ?? []).some((item) => item.id === insert.id),
       });
     }
   }
@@ -81,6 +83,7 @@ module.exports = async function observeStartupPluginEntries(window, origin, time
       !window.isDestroyed() &&
       window.isVisible() &&
       !window.isMinimized() &&
+      !contents.isDestroyed?.() &&
       contents.getURL().startsWith(origin + '/');
     const states = visible()
       ? await contents.executeJavaScript(script, false).catch(() => {
@@ -121,4 +124,11 @@ module.exports = async function observeStartupPluginEntries(window, origin, time
     maxGapMs: Math.round(maxGapMs),
     entries: [...observed.values()],
   });
+};
+
+let observerStarted = false;
+module.exports.startOnce = function (window, origin, timeline) {
+  if (observerStarted) return;
+  observerStarted = true;
+  void module.exports(window, origin, timeline).catch(() => timeline.mark('plugin-entry-observer-failed'));
 };

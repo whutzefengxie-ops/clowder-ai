@@ -62,7 +62,7 @@ export function reportApiConnectionFailure(error: unknown): boolean {
 export interface ApiFetchOptions {
   /** Mutation transport deadline. Use null only for native UI that waits for the user. */
   mutationTimeoutMs?: number | null;
-  /** Suppress the global connection-failure notice for a non-critical mutation. */
+  /** Suppress the global connection-failure notice for an independently handled request. */
   notifyFailure?: boolean;
   /**
    * A mutation happened while this exact GET may already be active. Attach the

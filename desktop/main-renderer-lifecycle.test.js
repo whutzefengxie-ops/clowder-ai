@@ -19,6 +19,7 @@ function mainWindowFixture({
   platform = 'win32',
   withSplash = false,
   entryTiming,
+  pendingUpdate = false,
   loadEntryObserver = () => {
     throw new Error('unexpected QA observer load');
   },
@@ -125,7 +126,13 @@ function mainWindowFixture({
     dbg() {},
     installMainWindowLifecycle: (options) => installMainWindowLifecycle({ ...options, platform }),
     lifecycle: (name, details) => events.push({ name, details }),
-    updatePrompt: { markRendererUnavailable: () => invalidations++, presentPending: () => false },
+    updatePrompt: {
+      markRendererUnavailable: () => invalidations++,
+      presentPending() {
+        if (pendingUpdate) window.show();
+        return pendingUpdate;
+      },
+    },
     startupTimeline,
     createHiddenMainWindow,
     showVisibleRenderer: useVisibleRenderer ? showVisibleRenderer : async () => {},
@@ -161,13 +168,25 @@ function mainWindowFixture({
 }
 
 test('only an explicit QA startup samples the owned main renderer on the existing timeline', async () => {
-  for (const entryTiming of [undefined, '0', '1']) {
+  for (const [entryTiming, pendingUpdate] of [
+    [undefined, false],
+    ['0', false],
+    ['1', false],
+    ['1', true],
+  ]) {
     const calls = [];
     const fixture = mainWindowFixture({
-      useVisibleRenderer: true, entryTiming,
+      useVisibleRenderer: true,
+      entryTiming,
+      pendingUpdate,
       loadEntryObserver(id) {
         assert.equal(id, './startup-plugin-entries');
-        return (window, origin, timeline) => calls.push({ window, origin, timeline });
+        return {
+          startOnce: (window, origin, timeline) => {
+            assert.ok(fixture.events.some(({ name }) => name === 'show'));
+            calls.push({ window, origin, timeline });
+          },
+        };
       },
     });
     const starting = fixture.start();

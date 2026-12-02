@@ -151,10 +151,8 @@ async function createMainWindow() {
         splashWindow = null;
         if (splash && !splash.isDestroyed()) splash.close();
         startupAppearance?.requestSavedMode();
-        if (!startupEntriesObserved && process.env.CLOWDER_QA_ENTRY_TIMING === '1') {
-          startupEntriesObserved = true;
-          void require('./startup-plugin-entries')(mainWindow, APP_ORIGIN, startupTimeline);
-        }
+        if (process.env.CLOWDER_QA_ENTRY_TIMING === '1')
+          require('./startup-plugin-entries').startOnce(mainWindow, APP_ORIGIN, startupTimeline);
       },
     }),
   );
@@ -179,7 +177,6 @@ function requestQuit(source = 'unknown') {
   lifecycle('quit-requested', { source });
   return shutdown.quitApp({ restart: source === 'same-instance-restart' });
 }
-
 const quitApp = () => requestQuit('startup-failure');
 
 const getLifecycleState = () => ({ isQuitting, quitSource, trayAvailable: Boolean(tray), startupPhase });
@@ -330,6 +327,7 @@ app.on('ready', async () => {
     arch: process.arch,
   }));
   const upgradeResult = await updater.checkPendingUpgrade();
+  if (upgradeResult === 'quitting' || isQuitting) return; // Installer/quit must not start services later.
   try {
     if (upgradeResult === 'quitting' || isQuitting || startupPhase === 'failed') return;
     if (process.platform === 'win32') await waitForStartupSplash(splashWindow, startupController.signal);
