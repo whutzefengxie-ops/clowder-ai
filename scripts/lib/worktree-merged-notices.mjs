@@ -2,7 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
 import { completedDirectRelease, directReleaseReceipt } from './worktree-direct-release.mjs';
 import { validateOrigin } from './worktree-origin.mjs';
 import { readPrTruth, worktreePrBinding } from './worktree-pr.mjs';
@@ -91,9 +91,13 @@ export function completedMergedNoticeRelease(repo, subject, { readPr = readPrTru
     if (pr.sourceRef !== subject.sourceRef || pr.state !== 'MERGED' || !pr.commits.includes(r.head)) return null;
     mergedAt = pr.mergedAt;
   }
-  const exact = mergedNoticeKey(repo, r.from, r.head, r.owner, subject.sourceRef, mergedAt, birth);
-  const legacy = mergedNoticeKey(repo, r.from, r.head, r.owner, subject.sourceRef, mergedAt);
-  if (subject.key !== exact && (subject.key !== legacy || !unambiguousLegacyRelease(root, r.from, r.txn))) return null;
+  // Git and native callers historically used different separators for the same Windows repository.
+  const roots = process.platform === 'win32' ? [win32.normalize(repo), repo.replaceAll('\\', '/')] : [repo];
+  const matches = (createdAt) =>
+    roots.some((repoPath) =>
+      subject.key === mergedNoticeKey(repoPath, r.from, r.head, r.owner, subject.sourceRef, mergedAt, createdAt),
+    );
+  if (!matches(birth) && (!matches() || !unambiguousLegacyRelease(root, r.from, r.txn))) return null;
   return receipt;
 }
 
