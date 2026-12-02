@@ -132,6 +132,24 @@ test('the reviewed Claude Code local archive can detect without gaining account 
 
 const reviewedClientArchives = [
   {
+    pluginId: 'official.agent-dsh',
+    contributionId: 'dsh',
+    packageName: '@clowder-ai/agent-dsh',
+    digest: 'sha512-+Lr0Ims0+r4qLWmoNlrYx1/OFXKypj7NqTexOqgXfdX8TJfQSj9vXWNOWZK/UR0v/n8mJ91/kwRlibgjb/k4cg==',
+  },
+  {
+    pluginId: 'official.agent-claude-code',
+    contributionId: 'claude-code',
+    packageName: '@clowder-ai/agent-claude-code',
+    digest: 'sha512-uD2JX/MlKolXQ2EhcuF7Ul05zfXNgju57a5po6EKWGDxYSEHpI/Y5jpFvlv9AKIx6CDTnxQbqiGVXou6vrmRYQ==',
+  },
+  {
+    pluginId: 'official.agent-codex',
+    contributionId: 'codex',
+    packageName: '@clowder-ai/agent-codex',
+    digest: 'sha512-TdIsSWJNo/Z7VIn5nTe//IOfBYF5NVl6XCPBK07dy53ibgo2YMjZU4yOAG3Iip45ASRag0S69rkbH9HgH2q4DA==',
+  },
+  {
     pluginId: 'official.agent-kimi',
     contributionId: 'kimi',
     packageName: '@clowder-ai/agent-kimi',
@@ -183,6 +201,7 @@ for (const reviewed of reviewedClientArchives) {
       { pluginId: 'other.agent' },
       { contributionId: 'other' },
       { packageProvenance: { kind: 'local-directory', packageName: reviewed.packageName } },
+      { packageProvenance: { kind: 'git', url: 'https://example.invalid/custom', packageName: reviewed.packageName } },
       { packageProvenance: { kind: 'local-archive', packageName: '@other/agent' } },
     ]) {
       assert.equal(grantAgentAdapterNativeRuntime({ ...request, ...mismatch }), undefined);
