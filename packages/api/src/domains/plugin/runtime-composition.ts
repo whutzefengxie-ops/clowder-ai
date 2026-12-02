@@ -86,7 +86,12 @@ import type { PackageAdmissionContractRuntime } from './host-inventory/manifest-
 import { PLUGIN_HOST_ENTRIES, pluginHostRoot } from './host-inventory/plugin-host-layout.js';
 import type { PluginInstanceRecord, PluginInventorySnapshot } from './host-inventory/types.js';
 import { createMemoryEmbeddingHost } from './host-surface/memory/memory-embedding-host.js';
-import { isAdmittedMemoryPackage, type MemoryPluginHost } from './host-surface/memory/memory-plugin-host.js';
+import {
+  isAdmittedMemoryPackage,
+  MEMORY_PACKAGE_NAME,
+  MEMORY_PLUGIN_ID,
+  type MemoryPluginHost,
+} from './host-surface/memory/memory-plugin-host.js';
 import { createMemorySourceHost } from './host-surface/memory/memory-source-host.js';
 import {
   createMemoryThreadKvPort,

@@ -18,7 +18,6 @@ export function isClowderJobName(name: string): boolean {
 }
 export const HELPER_READY = 'JOB_READY_HELPER_OUTSIDE';
 export const HELPER_TIMEOUT = 'JOB_FAILED_TIMEOUT';
-export const HELPER_TIMEOUT = 'JOB_FAILED_TIMEOUT';
 export const INTEROP_LOAD_FAILURE = 'JOB_FAILED_INTEROP_LOAD';
 export const WINDOWS_JOB_INTEROP_DLL = 'native/ClowderJobInterop.dll';
 

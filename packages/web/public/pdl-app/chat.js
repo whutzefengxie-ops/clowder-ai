@@ -631,6 +631,7 @@ window.clowderChat = {
         });
       });
     });
+    const workspaceTreeReads = new Set();
     apiProvide({
       get: port.get,
       post: port.post,
@@ -645,6 +646,24 @@ window.clowderChat = {
           });
         }
         if (name === 'tree:open') {
+          if (data.l === 'wcFiles') {
+            const threadId = port.threadId, worktreeId = S.ws.wt;
+            const scope = JSON.stringify([threadId, worktreeId, data.p]);
+            if (workspaceTreeReads.has(scope)) return;
+            workspaceTreeReads.add(scope);
+            return chatAction('fileChildren', { p: data.p })
+              .then(function (result) {
+                // Success is rendered from the snapshot. Close a failed branch so it can be retried.
+                if (result?.loaded || port.threadId !== threadId || S.ws.wt !== worktreeId) return;
+                const open = S.folds[FOLD_TREE + data.l];
+                if (!open?.[data.p]) return;
+                open[data.p] = false;
+                toast(tc('frame.loadError'));
+              })
+              .finally(function () {
+                workspaceTreeReads.delete(scope);
+              });
+          }
           chatAction('fileChildren', { p: data.p }).then(function () {
             (chatEvents['tree:loaded'] || []).forEach(function (fn) {
               fn(data);
