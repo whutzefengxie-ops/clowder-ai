@@ -13,7 +13,7 @@ import {
 
 type Http = Extract<ConnectionDiagnosticEvent, { kind: 'http' }>;
 type Coordinate = Pick<Http, 'clientRequestId' | 'route'>;
-const failures = new WeakMap<object, { coordinate: Coordinate; localTimeout: boolean }>();
+const failures = new WeakMap<object, { coordinate: Coordinate; localTimeout: boolean; unconfirmedWrite: boolean }>();
 const methods = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 
 function failureKind(error: unknown): NonNullable<Http['errorKind']> {
@@ -39,8 +39,8 @@ export function recordConnectionNotice(error: Error, shown: boolean): void {
   });
 }
 
-export function isLocalConnectionTimeout(error: Error): boolean {
-  return failures.get(error)?.localTimeout === true;
+export function apiConnectionFailure(error: Error) {
+  return failures.get(error);
 }
 
 /** Called only after GET coordination, once per physical request (including a fresh 401 attempt). */
@@ -83,9 +83,20 @@ export async function diagnosticFetch(
     const durationMs = Math.round(performance.now() - started);
     const errorKind = failureKind(error);
     if (error instanceof Object) {
-      // The sidebar owns recovery for this optional read. A session timeout is a different physical request.
-      const localTimeout = errorKind === 'timeout' && method === 'GET' && path === '/api/plugin-manager/pdl';
-      failures.set(error, { coordinate, localTimeout });
+      const [pathname, search] = path.split('?');
+      const query = new URLSearchParams(search);
+      // These three reads have their own error and retry states. Session timeouts still report globally.
+      const localTimeout =
+        errorKind === 'timeout' &&
+        method === 'GET' &&
+        (path === '/api/plugin-manager/pdl' ||
+          (pathname === '/api/artifacts' && query.get('view') === 'recent-works') ||
+          (pathname === '/api/memory/recall' && query.get('days') === '0' && query.has('threadId')));
+      failures.set(error, {
+        coordinate,
+        localTimeout,
+        unconfirmedWrite: !['GET', 'HEAD', 'OPTIONS'].includes(method),
+      });
     }
     recordConnectionDiagnostic({
       ...common,
