@@ -227,6 +227,7 @@ import { createRequestGenerationRecorder } from './request-generation-recorder.j
 import { captureScopedMemberLaunch, scopedMemberInvocationDeps } from './scoped-member-launch.js';
 import { resolveManagedSessionPolicySnapshot } from './session-policy-snapshot.js';
 import { prepareSharedMcpLaunch } from './shared-mcp-launch.js';
+import { isProviderEvidenceMessage, toToolSurfaceUsage } from './tool-surface-telemetry.js';
 
 const log = createModuleLogger('invoke');
 const tracer = trace.getTracer('cat-cafe-api', '0.1.0');
@@ -1186,7 +1187,11 @@ export interface InvocationDeps {
     opts: import('../../../../../infrastructure/scheduler/types.js').DeliverOpts,
   ) => Promise<string>;
   readonly ordinaryTaskHandoffs?: import('../../../../ball-custody/OrdinaryTaskHandoffService.js').OrdinaryTaskHandoffService;
-  readonly resolveInvocationPluginMcpView?: () => Promise<
+  readonly resolveInvocationPluginMcpView?: (context?: {
+    readonly threadId: string;
+    readonly userId: string;
+    readonly catId: string;
+  }) => Promise<
     import('../../../../../config/capabilities/invocation-plugin-mcp-view.js').InvocationPluginMcpView | undefined
   >;
   readonly resolveTrustedImagePath?: (hmrId: string) => Promise<string | undefined>;
@@ -1569,7 +1574,13 @@ export async function prepareInvocationExecutionBinding(
       captureOptions || captureOpenCodeMcp || captureSharedMcp
         ? await preflightRace(
             Promise.resolve().then(async () => {
-              const view = isScopedMember ? undefined : await deps.resolveInvocationPluginMcpView?.();
+              const view = isScopedMember
+                ? undefined
+                : await deps.resolveInvocationPluginMcpView?.({
+                    threadId: input.threadId,
+                    userId: input.userId,
+                    catId: input.catId,
+                  });
               isPluginMcpCurrent = () => view?.isCurrent?.() !== false;
               input.signal?.throwIfAborted();
               return withInvocationPluginMcpView(
@@ -1611,7 +1622,12 @@ export async function prepareInvocationExecutionBinding(
                 },
                 view,
                 input.ownerAuthProvenance === 'strict' && exposureProject
-                  ? { kind: 'member', projectRoot: exposureProject, memberCatId: input.catId }
+                  ? {
+                      kind: 'member',
+                      projectRoot: exposureProject,
+                      memberCatId: input.catId,
+                      threadId: input.threadId,
+                    }
                   : undefined,
               );
             }),
@@ -2578,11 +2594,19 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
   const observeCurrentRequestGeneration = async (message: AgentMessage): Promise<void> => {
     if (!requestGenerationRecorder || !currentRequestGenerationCommit || currentRequestGenerationSettled) return;
     const metadata = message.metadata as Record<string, unknown> | undefined;
+    const telemetryUsage = toToolSurfaceUsage(metadata?.usage);
+    // Locally synthesized warnings/errors/end events are not evidence that the
+    // request reached the provider; they must not mint an `invoked` stage.
+    if (!isProviderEvidenceMessage(message)) {
+      if (telemetryUsage) requestGenerationRecorder.recordUsage(currentRequestGenerationCommit, telemetryUsage);
+      return;
+    }
     try {
       await requestGenerationRecorder.recordObserved(currentRequestGenerationCommit, {
         evidenceRef: `provider_event:${invocationId}:${currentRequestGenerationCommit.generationOrdinal}:${message.type}:${message.timestamp}`,
         ...(message.sessionId ? { runtimeSessionId: message.sessionId } : {}),
         ...(typeof metadata?.model === 'string' ? { model: metadata.model } : {}),
+        ...(telemetryUsage ? { usage: telemetryUsage } : {}),
       });
     } catch (error) {
       log.error(
@@ -6265,7 +6289,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
         !(await deps.turnExecutionStore.markProviderStarted(invocationId, Date.now()))
       )
         throw new Error('provider_entry_fence_rejected');
-      const localPluginMcpView = await deps.resolveInvocationPluginMcpView?.();
+      const localPluginMcpView = await deps.resolveInvocationPluginMcpView?.({ threadId, userId, catId });
       // Durable compatibility permits a newly captured turn after rebuild; this frozen turn still needs its live generation.
       const currentImplementation = service.implementationSnapshot?.();
       const frozenImplementation = frozenExecutionBinding.implementation;
@@ -6286,7 +6310,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
                 : service.invoke(effectivePrompt, options))[Symbol.asyncIterator](),
             localPluginMcpView,
             params.ownerAuthProvenance === 'strict' && exposureProject
-              ? { kind: 'member', projectRoot: exposureProject, memberCatId: catId }
+              ? { kind: 'member', projectRoot: exposureProject, memberCatId: catId, threadId }
               : undefined,
           ),
         windowsHostScope,
