@@ -497,23 +497,13 @@ function chatReplying(mid) {
       }))
   );
 }
-/* Views that read the clock redraw each half-minute, and immediately when the page returns to the foreground. */
-function refreshChatClock(resume) {
-  if (!CS) return;
-  const now = Date.now(),
-    beat = Math.floor(now / 30000) * 30000;
-  if (resume ? CS.clock === now : CS.clock >= beat && CS.clock < beat + 30000) return;
-  CS.clock = resume ? now : beat;
-  chatDataRender();
-}
+/* Time as data: a half-minute clock in UI state. What reads it (the replying line: tip every 30 s, silent minutes) redraws when it moves */
 RUN_TICK.push(function () {
-  refreshChatClock(false);
+  const at = Math.floor(Date.now() / 30000) * 30000;
+  if (CS.clock === at) return;
+  CS.clock = at;
+  chatDataRender();
 });
-function refreshVisibleChatClock() {
-  if (document.visibilityState === 'visible') refreshChatClock(true);
-}
-window.addEventListener('focus', refreshVisibleChatClock);
-document.addEventListener('visibilitychange', refreshVisibleChatClock);
 function chatLive(id, turn, threadId) {
   const source = chatDataSnapshot.chat.live && chatDataSnapshot.chat.live[threadId];
   if (!source || (turn != null && !chatReplying(turn))) return '';
@@ -641,7 +631,6 @@ window.clowderChat = {
         });
       });
     });
-    const workspaceTreeReads = new Set();
     apiProvide({
       get: port.get,
       post: port.post,
@@ -656,25 +645,6 @@ window.clowderChat = {
           });
         }
         if (name === 'tree:open') {
-          if (data.l === 'wcFiles') {
-            const threadId = port.threadId,
-              worktreeId = S.ws.wt;
-            const scope = JSON.stringify([threadId, worktreeId, data.p]);
-            if (workspaceTreeReads.has(scope)) return;
-            workspaceTreeReads.add(scope);
-            return chatAction('fileChildren', { p: data.p })
-              .then(function (result) {
-                // Success is rendered from the snapshot. Close a failed branch so it can be retried.
-                if (result?.loaded || port.threadId !== threadId || S.ws.wt !== worktreeId) return;
-                const open = S.folds[FOLD_TREE + data.l];
-                if (!open?.[data.p]) return;
-                open[data.p] = false;
-                toast(tc('frame.loadError'));
-              })
-              .finally(function () {
-                workspaceTreeReads.delete(scope);
-              });
-          }
           chatAction('fileChildren', { p: data.p }).then(function () {
             (chatEvents['tree:loaded'] || []).forEach(function (fn) {
               fn(data);
@@ -1008,7 +978,6 @@ window.clowderChat = {
     });
     A.cafeQueueSend = function (d) {
       const entry = chatRead('chatComposer').queue.items[+d.i];
-      if (entry.taskHandoff) return chatAction('cafeQueueSend', { id: entry.key, mode: 'handoff_check' });
       return dialog({
         kind: 'queueSend',
         args: {
@@ -1621,7 +1590,7 @@ window.clowderChat = {
       }
     });
     bindAppearance();
-    const openWhenPluginReady = bindPluginSpaces();
+    const pluginsReady = bindPluginSpaces();
     bindPluginRequests();
     bindOwnerProjections();
     bindProject();
@@ -1658,8 +1627,8 @@ window.clowderChat = {
           go(threadPage);
           const fallbackUrl = location.href;
           // A plugin deep link may become available after boot. Keep a conversation the user chose meanwhile.
-          openWhenPluginReady(function () {
-            return location.href !== fallbackUrl || go(address, options) !== false;
+          void pluginsReady().then(function () {
+            if (location.href === fallbackUrl) go(address, options);
           });
         }
       } else go(threadPage);

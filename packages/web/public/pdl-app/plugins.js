@@ -1,26 +1,22 @@
 /* Project-owned package declarations. Rendering stays in the existing PDL tables and page.plug. */
 'use strict';
 function bindPluginSpaces() {
-  const fragments = {};
-  const indexes = new Map();
-  const inflightIndexes = new Set();
-  let loaded = false,
+  let fragments = {},
+    loaded = false,
     load = 'loading',
     started = false,
-    deferredOpen,
-    pendingRead,
-    pendingStartupRefresh,
-    startupRecoveryTimer;
+    inventoryReady;
+  // A newer refresh can complete the first inventory read used by deferred plugin links.
+  const initialRead = new Promise(function (resolve) {
+    inventoryReady = resolve;
+  });
   // plugin id → the fragment it is registered with: install, update and uninstall re-register only what changed
   const registered = {};
   let companion = { load: 'loading' };
   // The export view has no project data: no plugin identities to resolve.
-  const normalizePluginRows = function (rows) {
-    return Array.isArray(rows) ? rows : rows && Array.isArray(rows.plugins) ? rows.plugins : [];
-  };
   const pluginRows = function () {
     const settings = placementData();
-    return normalizePluginRows(settings && settings.plugins ? settings.plugins.plugins : []);
+    return settings && settings.plugins ? settings.plugins.plugins : [];
   };
   const mutationErrors = {};
   // Install / update / uninstall in flight, per plugin: the button itself shows it until the request settles.
@@ -41,11 +37,6 @@ function bindPluginSpaces() {
   }
   // The plugin list is always read (entries follow it); a pushed operation change re-reads it.
   api.on('cat-cafe:plugin-operation-changed', function () {
-    if (startupRecoveryTimer !== undefined) return;
-    if (pendingRead) {
-      if (pendingStartupRefresh !== undefined) pendingStartupRefresh = true;
-      return;
-    }
     settleHold(read());
   });
   function opOf(plugin) {
@@ -174,7 +165,6 @@ function bindPluginSpaces() {
   }
   S.plugins = {};
   function receivePlugins(rows) {
-    rows = normalizePluginRows(rows);
     const previous = S.plugins;
     const next = Object.fromEntries(
       rows.map(function (plugin) {
@@ -191,115 +181,28 @@ function bindPluginSpaces() {
     S.plugins = next;
     return true;
   }
-  function readIndexes() {
-    // Two slow packages can occupy slots while the third keeps serving the rest of the list.
-    for (const [id, entry] of indexes) {
-      if (inflightIndexes.size >= 3) break;
-      if (entry.state !== 'queued' || inflightIndexes.has(id)) continue;
-      inflightIndexes.add(id);
-      entry.state = 'loading';
-      void api
-        .get('/api/plugin-manager/pdl/' + encodeURIComponent(id) + '/index')
-        .then(
-          function (result) {
-            if (indexes.get(id) !== entry) return;
-            if (result.fragment) fragments[id] = result.fragment;
-            entry.state = 'ready';
-          },
-          function () {
-            if (indexes.get(id) === entry) entry.state = 'error';
-          },
-        )
-        .finally(function () {
-          inflightIndexes.delete(id);
-          if (started && indexes.get(id) === entry) {
-            if (register() && deferredOpen?.()) deferredOpen = undefined;
-            void chatDataRender();
-          }
-          readIndexes();
-        });
-    }
-  }
-  A.pluginPdlRetry = function (args) {
-    const entry = indexes.get(args.id);
-    if (!entry || entry.state !== 'error') return;
-    entry.state = 'queued';
-    readIndexes();
-    void chatDataRender();
-  };
-  function read(startupAttempt) {
-    if (pendingRead) return pendingRead;
-    clearTimeout(startupRecoveryTimer);
-    startupRecoveryTimer = undefined;
-    if (loaded) return readPlugins(startupAttempt);
-    // An automatic startup read keeps one later event; an explicit retry owns its single attempt.
-    pendingStartupRefresh = startupAttempt === undefined ? undefined : false;
-    pendingRead = readPlugins(startupAttempt).finally(function () {
-      pendingRead = undefined;
-      const refresh = pendingStartupRefresh;
-      pendingStartupRefresh = undefined;
-      if (refresh && startupRecoveryTimer === undefined) settleHold(read());
-    });
-    return pendingRead;
-  }
-  function retryPlugins(startupAttempt) {
-    if (load !== 'error' || pendingRead) return;
-    load = 'loading';
-    const retry = read(startupAttempt);
-    render();
-    return settleHold(retry);
-  }
-  A.pluginsReadRetry = function () {
-    return retryPlugins();
-  };
-  VM.pluginEntriesLoad = function () {
-    return chatPort.exportMids === undefined ? load : '';
-  };
-  async function readPlugins(startupAttempt) {
+  async function read() {
     if (chatPort.exportMids !== undefined) return; // the read-only export view has no plugin list
     let changed;
-    let actionRows;
     try {
-      actionRows = await chatPort.action('settingsPluginsRead', {});
-      if (!actionRows) return;
-    } catch (error) {
-      if (loaded) return; // A temporary inventory failure leaves the available entries usable.
-      const transient = error?.name === 'PdlReadError' && ['TimeoutError', 'TypeError'].includes(error.cause?.name);
-      if (startupAttempt === 'first' && transient) return readPlugins('retry');
-      changed = load !== 'error';
+      if (!(await chatPort.action('settingsPluginsRead', {}))) return;
+      changed = receivePlugins(placementData().plugins.plugins) || load !== '';
+      fragments = placementData().pluginFragments;
+      loaded = true;
+      load = '';
+      if (started) changed = register() || changed;
+    } catch {
+      changed = receivePlugins([]) || load !== 'error';
+      fragments = {};
+      loaded = false;
       load = 'error';
-      // Keep the bounded startup recovery for the inventory transport.
-      if (transient && (startupAttempt === 'retry' || startupAttempt === 'recovery')) {
-        startupRecoveryTimer = setTimeout(function () {
-          retryPlugins(startupAttempt === 'retry' ? 'recovery' : 'final');
-        }, 30_000);
-      }
-      if (started && changed) render();
-      return;
     }
-    const actionList = normalizePluginRows(actionRows);
-    const rows = actionList.length ? actionList : pluginRows();
-    changed = receivePlugins(rows) || load !== '';
-    const installed = new Map(
-      rows.filter((plugin) => plugin.artifact === 'installed').map((plugin) => [plugin.pluginId, plugin]),
-    );
-    for (const [id, entry] of indexes) {
-      const plugin = installed.get(id);
-      if (plugin && plugin.packageDigest === entry.digest) continue;
-      indexes.delete(id);
-      delete fragments[id];
-    }
-    for (const [id, plugin] of installed) {
-      if (!indexes.has(id)) indexes.set(id, { digest: plugin.packageDigest, state: 'queued' });
-    }
-    loaded = true;
-    load = '';
-    readIndexes();
-    if (started && (register() || changed)) render();
+    inventoryReady();
+    if (started && changed) render();
   }
   onStart('data', function () {
     // Optional plugin contributions must not delay the ordinary conversation shell.
-    settleHold(read('first'));
+    settleHold(read());
   });
   // A plugin's contributions that did not take effect in this theme (host key, missed insert)
   function skipLines(id) {
@@ -332,13 +235,6 @@ function bindPluginSpaces() {
       frames(id);
       changed = true;
     });
-    if (changed) {
-      const order = new Map(pluginRows().map((plugin, i) => [plugin.pluginId, i]));
-      const rank = (id) => order.get(id) ?? -1;
-      PDL_PLUGINS.sort((a, b) => rank(a) - rank(b));
-      Object.values(PDL_REPLACES).forEach((items) => items.sort((a, b) => rank(a.pk) - rank(b.pk)));
-      Object.values(PDL_SLOT_ITEMS).forEach((items) => items.sort((a, b) => rank(a.plugin) - rank(b.plugin)));
-    }
     return changed;
   }
   onStart('pdl', function () {
@@ -357,7 +253,7 @@ function bindPluginSpaces() {
   function frames(id) {
     Object.keys(fragments[id].views || {}).forEach(function (key) {
       const frame = PDL_VIEWS[key];
-      if (frame?.type !== 'frame') return;
+      if (frame.type !== 'frame') return;
       // Whether it opens as a tab is decided by the entry that opens it (pdlOpenOf); this only gives the content
       PANELS[key] = function () {
         return pdlView('page.plug');
@@ -404,14 +300,7 @@ function bindPluginSpaces() {
   };
   VM.ext = function () {
     if (navArg('pluginId')) S.extSel = ownerPluginId(navArg('pluginId'));
-    if (!loaded)
-      return {
-        load: load,
-        q: S.extQuery || '',
-        scope: S.extScope || 'all',
-        counts: { all: 0, attention: 0, installed: 0, available: 0 },
-        browserGroups: [],
-      };
+    if (!loaded) return { load: load, q: S.extQuery || '', scope: S.extScope || 'all', browserGroups: [] };
     const query = S.extQuery || '';
     const matches = pluginRows().filter(function (plugin) {
       return (plugin.displayName + ' ' + plugin.pluginId).toLowerCase().indexOf(query.toLowerCase()) >= 0;
@@ -478,7 +367,6 @@ function bindPluginSpaces() {
                 : detailFailed[chosen.pluginId]
                   ? 'error'
                   : 'loading',
-            pdlLoad: indexes.get(chosen.pluginId)?.state ?? '',
             name: chosen.displayName,
             icon: chosen.icon,
             publisher: chosen.publisher,
@@ -489,8 +377,6 @@ function bindPluginSpaces() {
             version: chosen.installedVersion || chosen.availableVersion,
             pkg: chosen.source.packageName || '',
             desc: description(chosen),
-            retainedRollback: placementData().pluginDetails[chosen.pluginId]?.retainedRollback,
-            rollingBack: opOf(chosen) === 'rollback',
             canRestart: !!chosen.actions.repair,
             need: selected.need,
             blocked: S.extBlocked === chosen.pluginId && chosen.config !== 'ready',
@@ -775,10 +661,7 @@ function bindPluginSpaces() {
           {},
           { expectedVersion: plugin.availableVersion, expectedRevision: plugin.lifecycleRevision },
         )
-        .then(async function () {
-          await read();
-          await readDetail(d.k);
-        }),
+        .then(read),
     );
   };
   A.install = function (d) {
@@ -802,43 +685,6 @@ function bindPluginSpaces() {
       }),
     );
   };
-  A.pluginRetainedRollback = function (d) {
-    if (ops[d.k] === 'rollback') return;
-    const plugin = placementData().pluginDetails[d.k];
-    if (!plugin?.retainedRollback || plugin.source.kind !== 'catalog') return;
-    const path = '/api/plugin-manager/plugins/install';
-    const request = {
-      source: { kind: 'catalog', catalogId: plugin.source.catalogId },
-      expectedVersion: plugin.retainedRollback.version,
-      expectedDigest: plugin.retainedRollback.packageDigest,
-    };
-    pluginOp(
-      d.k,
-      'rollback',
-      api.post(path, {}, { ...request, rollback: {} }).catch(function (error) {
-        if (error.status !== 409 || error.code !== 'ARCHIVE_REPLACEMENT_CONFIRMATION_REQUIRED' || !error.replacement)
-          throw error;
-        if (S.dialog) return;
-        const offer = error.replacement;
-        dialog({
-          kind: 'pluginRetainedRollback',
-          args: offer,
-          on: function () {
-            pluginOp(
-              d.k,
-              'rollback',
-              api
-                .post(path, {}, { ...request, rollback: { confirmation: offer.confirmation } })
-                .then(read)
-                .then(function () {
-                  return readDetail(d.k);
-                }),
-            );
-          },
-        });
-      }),
-    );
-  };
   A.installFile = function () {
     let input = null;
     CHANGES.capFile = function (e) {
@@ -847,19 +693,8 @@ function bindPluginSpaces() {
     return dialog({
       kind: 'pluginFile',
       on: async function () {
-        const selected = input;
-        const result = await chatPort.action('pluginArchive', {}, selected);
-        const offer = result && result.replacement;
-        if (!offer) return read();
-        if (S.dialog) return;
-        dialog({
-          kind: 'pluginArchiveReplace',
-          args: offer,
-          on: async function () {
-            await chatPort.action('pluginArchive', { replacement: JSON.stringify(offer.confirmation) }, selected);
-            await read();
-          },
-        });
+        await chatPort.action('pluginArchive', {}, input);
+        await read();
       },
     });
   };
@@ -1135,8 +970,8 @@ function bindPluginSpaces() {
       );
     },
   };
-  return function (open) {
-    if (!open()) deferredOpen = open;
+  return function () {
+    return initialRead;
   };
 }
 /*

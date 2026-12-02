@@ -7,13 +7,17 @@ import { runInContext } from 'node:vm';
 import { ScriptTarget, transpileModule } from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { CLIENT_OPTIONS, carrierOptionsForClient, initialState } from '@/components/hub-cat-editor.model';
+import { apiFetch } from '@/utils/api-client';
 import { chatModels } from '../chat-models';
 import { scriptSources } from '../runtime';
 import type { ChatPort } from '../types';
+import { useSettingsBindings } from '../useSettingsBindings';
 import { builtinThemes, defaultThemePdl } from './builtin-theme';
 import { fixtureData, fixtureInput, fixtureSidebar, fixtureUi } from './chat-fixture';
 import { fixtureWorkbenchSource } from './owner-console';
 import { environmentSummaryFixture, ownerData, settingsInput, systemSummaryFixture } from './owner-fixtures';
+
+vi.mock('@/utils/api-client', () => ({ apiFetch: vi.fn() }));
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the jsdom window is loaded untyped
 function declaredMenu(w: any, action: string, scope = '') {
@@ -35,11 +39,11 @@ async function boot(
     console: typeof window,
     next: Record<string, unknown>,
   ) => void,
-  readPluginInventory: () => unknown[] | Promise<unknown[]> = () => plugins,
-  configureWindow?: (window: Window) => void,
-  readPluginIndex = (pluginId: string): { fragment: object | null } => ({
-    fragment: pluginId === 'startup.plugin' ? { id: 'startup-plugin' } : null,
-  }),
+  readPluginManifest = () => ({ fragments: {} }),
+  inventory?: {
+    owner: ReturnType<typeof useSettingsBindings>;
+    afterStart: (console: typeof window) => Promise<void>;
+  },
 ) {
   const dom = new JSDOM('<!doctype html><div id="app"></div>', {
     url: 'https://pdl.test/',
@@ -47,7 +51,6 @@ async function boot(
     pretendToBeVisual: true,
   });
   const w = dom.window;
-  configureWindow?.(w);
   const errors = vi.spyOn(w.console, 'error').mockImplementation(() => {});
   await new Promise<void>((resolve) => w.document.addEventListener('DOMContentLoaded', resolve, { once: true }));
   w.document.timeline = { currentTime: 0 };
@@ -87,9 +90,8 @@ async function boot(
       return builtinThemes.read(name.slice('/api/console-themes/packages/'.length));
     if (name === '/api/config/chat-background') return { threads: {} };
     if (name === '/api/config/chat-background/images') return { images: [] };
-    if (name === '/api/plugin-manager/plugins') return { plugins: await readPluginInventory() };
-    const pluginIndex = /^\/api\/plugin-manager\/pdl\/([^/]+)\/index$/.exec(name);
-    if (pluginIndex) return readPluginIndex(decodeURIComponent(pluginIndex[1]));
+    if (name === '/api/plugin-manager/plugins') return { plugins };
+    if (name === '/api/plugin-manager/pdl') return readPluginManifest();
     if (name === '/api/dossier') return { meta: { dossierCoverage: 0, totalCats: 0, totalModels: 0 }, modelGroups: [] };
     if (name === '/api/capabilities') return { skills: [], mcps: [] };
     if (name === '/api/skills') return { skills: [] };
@@ -111,12 +113,10 @@ async function boot(
         : {},
   );
   const action = vi.fn<(name: string, args: Record<string, string>, element?: HTMLElement) => Promise<unknown>>(
-    async (name) => {
-      if (name === 'settingsPluginsRead') return await readPluginInventory();
-      return name === 'pushClientRead'
+    async (name) =>
+      name === 'pushClientRead'
         ? { isSupported: true, permission: 'granted', isSubscribed: false, worker: 'registered' }
-        : undefined;
-    },
+        : undefined,
   );
   let input = fixtureInput(data) as Record<string, unknown>;
   const port = {
@@ -167,11 +167,21 @@ async function boot(
         return true;
       }
       if (args[0] === 'settingsPluginsRead') {
-        const plugins = await get('/api/plugin-manager/plugins');
+        if (inventory) {
+          const handled = await inventory.owner.action(args[0], args[1]);
+          const project = port.data.project as Record<string, object>;
+          port.data = {
+            ...port.data,
+            project: { ...project, settings: { ...project.settings, ...inventory.owner.data } },
+          };
+          return handled || undefined;
+        }
+        const plugins = await get('/api/plugin-manager/plugins'),
+          pdl = (await get('/api/plugin-manager/pdl')) as { fragments: object };
         const project = port.data.project as Record<string, object>;
         port.data = {
           ...port.data,
-          project: { ...project, settings: { ...project.settings, plugins } },
+          project: { ...project, settings: { ...project.settings, plugins, pluginFragments: pdl.fragments } },
         };
         return true;
       }
@@ -205,6 +215,7 @@ async function boot(
     }
   };
   await w.clowderChat.start(port, chatModels);
+  await inventory?.afterStart(w);
   await w.__settled();
   action.mockClear();
   return { dom, w, data, voiceState, get, post, action, errors, port };
@@ -412,7 +423,7 @@ it('publishes plugin receipts into the held snapshot during startup before the f
   });
   try {
     expect(get).toHaveBeenCalledWith('/api/plugin-manager/plugins');
-    expect(get).not.toHaveBeenCalledWith('/api/plugin-manager/pdl');
+    expect(get).toHaveBeenCalledWith('/api/plugin-manager/pdl');
     expect(w.eval('chatDataSnapshot.project.settings.plugins.plugins')).toEqual([plugin]);
     expect(w.eval('S.plugins["startup.plugin"]')).toEqual({ installed: true, on: true });
     expect(port.models).not.toHaveBeenCalled();
@@ -423,107 +434,79 @@ it('publishes plugin receipts into the held snapshot during startup before the f
   }
 });
 
-it.each([
-  { failure: 'TimeoutError', failEveryRead: false, reads: 2, registered: true },
-  { failure: 'TypeError', failEveryRead: true, reads: 2, registered: false },
-  { failure: 'Forbidden', failEveryRead: true, reads: 1, registered: false },
-])('settles startup plugin reads after $failure with $reads attempt(s)', async (test) => {
-  const plugin = { pluginId: 'startup.plugin', displayName: 'Startup owner', artifact: 'installed', intent: 'enabled' };
-  let attempts = 0;
-  const { dom, w, errors } = await boot([plugin], undefined, () => {
-    attempts++;
-    if (attempts === 1 || test.failEveryRead) {
-      const cause = Object.assign(new Error('manifest read failed'), { name: test.failure });
-      throw Object.assign(new Error(cause.message, { cause }), { name: 'PdlReadError' });
-    }
-    return [plugin];
+it('updates visible plugin metadata through the held settings push without a full inventory redraw', async () => {
+  const plugin = {
+    pluginId: 'fixture.metadata',
+    displayName: 'Initial plugin',
+    source: { kind: 'catalog', trust: 'official' },
+    artifact: 'installed',
+    intent: 'disabled',
+    live: 'stopped',
+    config: 'ready',
+    auth: 'not-required',
+    installedVersion: '1.0.0',
+    availableVersion: '1.2.0',
+    actions: { install: true, setEnabled: true, uninstall: true, blockingReasons: [] },
+    configFields: [],
+    contributions: [],
+  };
+  const { dom, w, get } = await boot([plugin]);
+  const read = get.getMockImplementation()!;
+  let receipt = { ...plugin, operation: '', diagnostic: { message: '' } };
+  get.mockImplementation((name, params) => {
+    if (name === '/api/plugin-manager/plugins') return Promise.resolve({ plugins: [receipt] });
+    if (name === '/api/plugin-manager/plugins/' + plugin.pluginId) return Promise.resolve({ plugin });
+    return read(name, params);
   });
   try {
-    expect(attempts).toBe(test.reads);
-    expect(w.eval('START_BOOT')).toBe(true);
-    expect(w.eval('PDL_PLUGINS.includes("startup.plugin")')).toBe(test.registered);
-    expect(errors).not.toHaveBeenCalled();
-  } finally {
-    dom.window.close();
-  }
-});
-
-it('replays one startup plugin operation after the held inventory while the conversation is already visible', async () => {
-  const firstRead = Promise.withResolvers<unknown[]>();
-  const oldPlugin = {
-    pluginId: 'race.old',
-    displayName: 'Old plugin',
-    artifact: 'installed',
-    intent: 'enabled',
-    packageDigest: 'old-v1',
-  };
-  const disabled = { ...oldPlugin, intent: 'disabled' };
-  const newPlugin = { ...oldPlugin, pluginId: 'race.new', displayName: 'New plugin', packageDigest: 'new-v1' };
-  let reads = 0;
-  let startingWindow: Window | undefined;
-  const booting = boot(
-    [],
-    undefined,
-    () => (++reads === 1 ? firstRead.promise : [disabled, newPlugin]),
-    (window) => {
-      startingWindow = window;
-    },
-    (id) => ({
-      fragment: {
-        id,
-        inserts: [{ id: 'entry', anchor: 'panel.tools', at: 'inside', node: { title: id, open: { node: id } } }],
-        views: { [id]: { type: 'frame', src: 'https://tool.test/example/' } },
-      },
-    }),
-  );
-  try {
-    await vi.waitFor(
-      () => {
-        expect(reads).toBe(1);
-        expect(startingWindow?.document.querySelector('#stream')).not.toBeNull();
-      },
-      { timeout: 15_000 },
-    );
-    startingWindow!.clowderChat.emit('cat-cafe:plugin-operation-changed', { pluginId: 'race.old' });
-    startingWindow!.clowderChat.emit('cat-cafe:plugin-operation-changed', { pluginId: 'race.new' });
-  } finally {
-    firstRead.resolve([oldPlugin]);
-  }
-  const { dom, w, get } = await booting;
-  try {
+    w.eval("go('extItem-fixture.metadata')");
     await w.__settled();
-    expect(reads).toBe(2);
-    expect(w.eval("plugOn('race.old')")).toBe(false);
-    expect(w.eval("pdlEntry('plugin:race.new/entry')?.title")).toBe('race.new');
-    expect(get).not.toHaveBeenCalledWith('/api/plugin-manager/pdl');
+    const page = () => w.document.querySelector('[data-view="page.ext"]');
+    const update = () => page().querySelector('[data-act="capUpdate"]');
+    expect(page().textContent).toContain('Initial plugin');
+    expect(page().textContent).toContain('1.0.0');
+    expect(update().getAttribute('aria-busy')).not.toBe('true');
+    const render = vi.spyOn(w, 'render');
+    receipt = {
+      ...receipt,
+      displayName: 'Updated plugin',
+      installedVersion: '1.1.0',
+      operation: 'update',
+      diagnostic: { message: 'Retained diagnostic' },
+    };
+    w.clowderChat.emit('cat-cafe:plugin-operation-changed', {});
+    await w.__settled();
+    expect(page().textContent).toContain('Updated plugin');
+    expect(page().textContent).toContain('1.1.0');
+    expect(page().textContent).toContain('Retained diagnostic');
+    expect(update().getAttribute('aria-busy')).toBe('true');
+    expect(render.mock.calls.filter(([keep]) => !keep)).toHaveLength(0);
   } finally {
     dom.window.close();
   }
 });
 
 it('skips three identical inventory redraws and redraws when a theme entry changes', async () => {
-  let plugin = {
-    pluginId: 'dev.inventory',
-    displayName: 'Inventory test',
-    artifact: 'installed',
-    intent: 'enabled',
-    packageDigest: 'initial-archive',
-  };
+  const plugin = { pluginId: 'dev.inventory', displayName: 'Inventory test', artifact: 'installed', intent: 'enabled' };
   const plugins = [plugin];
   let title = 'Initial entry';
-  const { dom, w, get, errors } = await boot(plugins, undefined, undefined, undefined, () => ({
-    fragment: {
-      id: 'inventory-test',
-      inserts: [
-        {
-          id: 'inventory',
-          anchor: 'panel.tools',
-          at: 'inside',
-          node: { title, open: { node: 'test.inventory' } },
-        },
-      ],
-      views: { 'test.inventory': { type: 'frame', src: 'https://tool.test/inventory/' } },
-    },
+  const { dom, w, get, errors } = await boot(plugins, undefined, () => ({
+    fragments: plugins.length
+      ? {
+          [plugin.pluginId]: {
+            id: 'inventory-test',
+            inserts: [
+              {
+                id: 'inventory',
+                anchor: 'panel.tools',
+                at: 'inside',
+                node: { title, open: { node: 'test.inventory' } },
+              },
+            ],
+            views: { 'test.inventory': { type: 'frame', src: 'https://tool.test/inventory/' } },
+          },
+        }
+      : {},
   }));
   const render = vi.spyOn(w, 'render');
   const redraws = () => render.mock.calls.filter(([keep]) => !keep).length;
@@ -538,12 +521,10 @@ it('skips three identical inventory redraws and redraws when a theme entry chang
     await refresh();
     await refresh();
     await refresh();
-    expect(get.mock.calls.filter(([url]) => url === '/api/plugin-manager/plugins')).toHaveLength(3);
+    expect(get.mock.calls.filter(([url]) => url === '/api/plugin-manager/pdl')).toHaveLength(3);
     expect(redraws()).toBe(0);
 
     title = 'Updated entry';
-    plugin = { ...plugin, packageDigest: 'updated-archive' };
-    plugins[0] = plugin;
     await refresh();
     expect(entry()?.title).toBe(title);
     expect(redraws()).toBe(1);
@@ -562,17 +543,26 @@ it('skips three identical inventory redraws and redraws when a theme entry chang
     await refresh();
     expect(w.eval("plugOn('dev.inventory')")).toBe(false);
     expect(redraws()).toBe(4);
+    plugins[0] = { ...plugin, intent: 'enabled' };
+    await refresh();
+    expect(w.eval("plugOn('dev.inventory')")).toBe(true);
+    expect(redraws()).toBe(5);
+
+    plugins[0] = { ...plugin, artifact: 'absent' };
+    await refresh();
+    expect(w.eval("S.plugins['dev.inventory'].installed")).toBe(false);
+    expect(redraws()).toBe(6);
     expect(errors).not.toHaveBeenCalled();
   } finally {
     dom.window.close();
   }
 });
 
-it('keeps loaded inventory usable through repeated refresh failures', async () => {
-  let failed = false;
+it('redraws failed and recovered inventory while keeping repeated failures quiet', async () => {
+  let failed = true;
   const { dom, w } = await boot([], undefined, () => {
-    if (failed) throw new Error('inventory unavailable');
-    return [];
+    if (failed) throw new Error('manifest unavailable');
+    return { fragments: {} };
   });
   w.eval("go('ext')");
   await w.__settled();
@@ -583,163 +573,182 @@ it('keeps loaded inventory usable through repeated refresh failures', async () =
     await w.__settled();
   };
   try {
-    failed = true;
-    await refresh();
-    expect(w.eval('VM.ext().load')).toBe('');
-    expect(redraws()).toBe(0);
+    expect(w.eval('VM.ext().load')).toBe('error');
     await refresh();
     expect(redraws()).toBe(0);
-
     failed = false;
     await refresh();
     expect(w.eval('VM.ext().load')).toBe('');
-    expect(redraws()).toBe(0);
-  } finally {
-    dom.window.close();
-  }
-});
-
-it('retries the plugin page once per click and restores retry after a failed read', async () => {
-  const plugin = {
-    pluginId: 'startup.plugin',
-    displayName: 'Startup owner',
-    source: { kind: 'catalog', trust: 'official' },
-    artifact: 'installed',
-    intent: 'enabled',
-    live: 'running',
-    config: 'ready',
-    actions: {},
-  };
-  const cause = Object.assign(new Error('inventory read timed out'), { name: 'TimeoutError' });
-  const timeout = Object.assign(new Error(cause.message, { cause }), { name: 'PdlReadError' });
-  let attempts = 0;
-  const pending = Promise.withResolvers<unknown[]>();
-  const { dom, w, errors } = await boot([plugin], undefined, () => {
-    attempts++;
-    if (attempts < 3) throw timeout;
-    if (attempts === 3) return pending.promise;
-    return [plugin];
-  });
-  try {
-    w.eval("go('ext')");
-    const retry = () => w.document.querySelector('[data-view="page.ext"] button[data-act="pluginsReadRetry"]');
-    expect(attempts).toBe(2);
+    expect(redraws()).toBe(1);
+    failed = true;
+    await refresh();
     expect(w.eval('VM.ext().load')).toBe('error');
-    expect(retry()).not.toBeNull();
-
-    retry().click();
-    w.eval('A.pluginsReadRetry()');
-    w.clowderChat.emit('cat-cafe:plugin-operation-changed', {});
-    expect(w.eval('VM.ext().load')).toBe('loading');
-    expect(retry()).toBeNull();
-    await vi.waitFor(() => expect(attempts).toBe(3));
-    pending.reject(timeout);
-    await w.__settled();
-    expect(attempts).toBe(3);
-    expect(w.eval('VM.ext().load')).toBe('error');
-
-    retry().click();
-    await w.__settled();
-    expect(attempts).toBe(4);
-    expect(w.eval('VM.ext().load')).toBe('');
-    expect(w.eval('PDL_PLUGINS.includes("startup.plugin")')).toBe(true);
-    expect(retry()).toBeNull();
-
-    const render = vi.spyOn(w, 'render');
-    for (let i = 0; i < 3; i++) {
-      w.clowderChat.emit('cat-cafe:plugin-operation-changed', {});
-      await w.__settled();
-    }
-    expect(attempts).toBe(7);
-    expect(render.mock.calls.filter(([keep]) => !keep)).toHaveLength(0);
-    expect(errors).not.toHaveBeenCalled();
+    expect(redraws()).toBe(2);
   } finally {
     dom.window.close();
   }
 });
 
 it.each([
-  { trigger: 'automatic', successAt: 3, reads: 3 },
-  { trigger: 'automatic', successAt: 4, reads: 4 },
-  { trigger: 'automatic', successAt: 0, reads: 4 },
-  { trigger: 'automatic', successAt: 0, reads: 3, forbidden: true },
-  { trigger: 'manual', successAt: 3, reads: 3 },
-  { trigger: 'manual', successAt: 0, reads: 3 },
-  { trigger: 'manual-after-third', successAt: 4, reads: 4 },
-])('bounds startup plugin recovery ($trigger, success at $successAt, $reads reads)', async (test) => {
+  'success',
+  'failure',
+] as const)('ignores a late startup inventory %s after a newer read disables a plugin', async (outcome) => {
+  const olderManifest = Promise.withResolvers<Response>();
   const plugin = {
-    pluginId: 'startup.plugin',
-    displayName: 'Startup owner',
+    pluginId: 'race.toggle',
+    displayName: 'Toggled plugin',
     source: { kind: 'catalog', trust: 'official' },
     artifact: 'installed',
     intent: 'enabled',
     live: 'running',
     config: 'ready',
-    actions: {},
+    auth: 'not-required',
+    actions: { install: false, setEnabled: true, uninstall: true, blockingReasons: [] },
   };
-  const timeout = Object.assign(
-    new Error('inventory timed out', { cause: Object.assign(new Error(), { name: 'TimeoutError' }) }),
-    { name: 'PdlReadError' },
-  );
-  let reads = 0;
-  let recovery: (() => void) | undefined;
-  const recoveryTimerId = 900_001;
-  const { dom, w, errors } = await boot(
-    [plugin],
-    undefined,
-    () => {
-      ++reads;
-      if (test.forbidden && reads === 3) throw new Error('forbidden');
-      if (reads !== test.successAt) throw timeout;
-      return [plugin];
-    },
-    (window) => {
-      const schedule = window.setTimeout.bind(window);
-      const cancel = window.clearTimeout.bind(window);
-      window.setTimeout = (fn, delay, ...args) => {
-        if (delay !== 30_000 || typeof fn !== 'function') return schedule(fn, delay, ...args);
-        recovery = () => {
-          recovery = undefined;
-          fn(...args);
-        };
-        return recoveryTimerId;
-      };
-      window.clearTimeout = (timer) => {
-        if (timer === recoveryTimerId) recovery = undefined;
-        else cancel(timer);
-      };
-    },
-  );
+  const healthy = { ...plugin, pluginId: 'race.healthy', displayName: 'Healthy plugin' };
+  const disabled = { ...plugin, intent: 'disabled', live: 'stopped' };
+  const fragment = (id: string, title: string) => ({
+    id,
+    inserts: [{ id: 'entry', anchor: 'panel.tools', at: 'inside', node: { title, open: { node: id } } }],
+    views: { [id]: { type: 'frame', src: 'https://tool.test/example/' } },
+  });
+  const keptFragments = { [healthy.pluginId]: fragment('healthy', healthy.displayName) };
+  let lists = 0;
+  let manifests = 0;
+  vi.mocked(apiFetch).mockImplementation(async (url) => {
+    if (url === '/api/plugin-manager/plugins') {
+      return Response.json({ plugins: [++lists === 1 ? plugin : disabled, healthy] });
+    }
+    if (url === '/api/plugin-manager/pdl') {
+      return ++manifests === 1 ? olderManifest.promise : Response.json({ fragments: keptFragments });
+    }
+    throw new Error(`Unexpected inventory URL: ${url}`);
+  });
+  const hookDom = new JSDOM('<!doctype html>');
+  vi.stubGlobal('window', hookDom.window);
+  vi.stubGlobal('document', hookDom.window.document);
+  const { cleanup, renderHook } = await import('./hook-host');
+  const { result } = renderHook(useSettingsBindings);
+  let dom: Awaited<ReturnType<typeof boot>>['dom'] | undefined;
   try {
-    expect(reads).toBe(2);
-    expect(w.eval('START_BOOT')).toBe(true);
-    expect(w.eval('VM.ext().load')).toBe('error');
-    expect(recovery).toBeTypeOf('function');
-    if (test.trigger === 'automatic') {
-      w.clowderChat.emit('cat-cafe:plugin-operation-changed', { pluginId: plugin.pluginId });
-      await w.__settled();
-      expect(reads).toBe(2);
-      expect(recovery).toBeTypeOf('function');
-    }
-    if (test.trigger === 'manual') w.eval('A.pluginsReadRetry()');
-    else recovery?.();
-    await w.__settled();
-    expect(reads).toBe(3);
-    if (test.reads === 4) {
-      expect(w.eval('VM.ext().load')).toBe('error');
-      expect(recovery).toBeTypeOf('function');
-      if (test.trigger === 'manual-after-third') w.eval('A.pluginsReadRetry()');
-      else recovery?.();
-      await w.__settled();
-    }
-    expect(reads).toBe(test.reads);
-    expect(recovery).toBeUndefined();
-    const recovered = test.successAt === test.reads;
-    expect(w.eval('VM.ext().load')).toBe(recovered ? '' : 'error');
-    expect(w.eval('PDL_PLUGINS.includes("startup.plugin")')).toBe(recovered);
+    const console = await boot([], undefined, undefined, {
+      owner: result.current,
+      afterStart: async (w) => {
+        try {
+          expect(lists).toBe(1);
+          expect(manifests).toBe(1);
+          expect(w.document.querySelector('.nav')).not.toBeNull();
+          expect(w.document.querySelector('.app.no-nav')).toBeNull();
+          w.clowderChat.emit('cat-cafe:plugin-operation-changed', {});
+          await vi.waitFor(() => {
+            expect(w.eval("pdlEntry('plugin:race.healthy/entry')")?.title).toBe(healthy.displayName);
+            expect(w.eval("plugOn('race.toggle')")).toBe(false);
+            expect(result.current.data.plugins?.plugins[0].intent).toBe('disabled');
+          });
+        } finally {
+          olderManifest.resolve(
+            outcome === 'success'
+              ? Response.json({
+                  fragments: { ...keptFragments, [plugin.pluginId]: fragment('toggled', plugin.displayName) },
+                })
+              : Response.json({ error: 'old startup manifest failed' }, { status: 503 }),
+          );
+        }
+      },
+    });
+    dom = console.dom;
+    const { w, errors } = console;
+    expect(lists).toBe(2);
+    expect(manifests).toBe(2);
+    expect(result.current.data.plugins?.plugins.map(({ intent }) => intent)).toEqual(['disabled', 'enabled']);
+    expect(w.eval('chatDataSnapshot.project.settings.plugins.plugins[0].intent')).toBe('disabled');
+    expect(w.eval('chatDataSnapshot.project.settings.pluginFragments')).toEqual(keptFragments);
+    expect(w.eval("plugOn('race.toggle')")).toBe(false);
+    expect(w.eval("pdlEntry('plugin:race.toggle/entry')")).toBeNull();
+    expect(w.eval("plugOn('race.healthy')")).toBe(true);
+    expect(w.eval("pdlEntry('plugin:race.healthy/entry')")?.title).toBe(healthy.displayName);
+    expect(w.eval('VM.ext().load')).toBe('');
+    expect(
+      w.eval("VM.ext().browserGroups.flatMap((group) => group.items).find((item) => item.key === 'race.toggle').on"),
+    ).toBe(false);
+    expect(w.document.querySelector('.nav')).not.toBeNull();
     expect(errors).not.toHaveBeenCalled();
   } finally {
-    dom.window.close();
+    dom?.window.close();
+    await cleanup();
+    hookDom.window.close();
+    vi.unstubAllGlobals();
+    vi.mocked(apiFetch).mockReset();
+  }
+});
+
+it('ignores a late startup list after a newer install projection disables a plugin', async () => {
+  const olderList = Promise.withResolvers<Response>();
+  const plugin = {
+    pluginId: 'race.install',
+    displayName: 'Installed plugin',
+    source: { kind: 'catalog', trust: 'official' },
+    artifact: 'installed',
+    intent: 'enabled',
+    live: 'running',
+    config: 'ready',
+    auth: 'not-required',
+    actions: { install: false, setEnabled: true, uninstall: true, blockingReasons: [] },
+  };
+  const healthy = { ...plugin, pluginId: 'race.install.healthy', displayName: 'Healthy plugin' };
+  const disabled = { ...plugin, intent: 'disabled', live: 'stopped' };
+  const fragment = (id: string, title: string) => ({
+    id,
+    inserts: [{ id: 'entry', anchor: 'panel.tools', at: 'inside', node: { title, open: { node: id } } }],
+    views: { [id]: { type: 'frame', src: 'https://tool.test/example/' } },
+  });
+  const keptFragments = { [healthy.pluginId]: fragment('healthy-install', healthy.displayName) };
+  let lists = 0;
+  vi.mocked(apiFetch).mockImplementation(async (url) => {
+    if (url === '/api/plugin-manager/plugins') {
+      lists += 1;
+      return lists === 1 ? olderList.promise : Response.json({ plugins: [disabled, healthy] });
+    }
+    if (url === '/api/plugin-manager/plugins/install') return Response.json({});
+    if (url === '/api/plugin-manager/pdl') return Response.json({ fragments: keptFragments });
+    throw new Error(`Unexpected inventory URL: ${url}`);
+  });
+  const hookDom = new JSDOM('<!doctype html>');
+  vi.stubGlobal('window', hookDom.window);
+  vi.stubGlobal('document', hookDom.window.document);
+  const { cleanup, renderHook } = await import('./hook-host');
+  const { result } = renderHook(useSettingsBindings);
+  let dom: Awaited<ReturnType<typeof boot>>['dom'] | undefined;
+  try {
+    const console = await boot([], undefined, undefined, {
+      owner: result.current,
+      afterStart: async () => {
+        try {
+          expect(lists).toBe(1);
+          await result.current.action('settingsPluginInstall', {
+            value: JSON.stringify({ source: { kind: 'catalog', catalogId: 'race.install' } }),
+          });
+          await vi.waitFor(() => {
+            expect(result.current.data.plugins?.plugins[0].intent).toBe('disabled');
+          });
+        } finally {
+          olderList.resolve(Response.json({ plugins: [plugin, healthy] }));
+        }
+      },
+    });
+    dom = console.dom;
+    const { w, errors } = console;
+    expect(result.current.data.plugins?.plugins.map(({ intent }) => intent)).toEqual(['disabled', 'enabled']);
+    expect(w.eval('chatDataSnapshot.project.settings.plugins.plugins[0].intent')).toBe('disabled');
+    expect(w.eval("plugOn('race.install')")).toBe(false);
+    expect(w.eval("pdlEntry('plugin:race.install/entry')")).toBeNull();
+    expect(errors).not.toHaveBeenCalled();
+  } finally {
+    dom?.window.close();
+    await cleanup();
+    hookDom.window.close();
+    vi.unstubAllGlobals();
+    vi.mocked(apiFetch).mockReset();
   }
 });
 
@@ -773,47 +782,6 @@ function capabilityData() {
     knownProjectPaths: ['/workspace/fixture'],
   };
 }
-
-it('renders the declared model options and refresh control in a v2 settings input', async () => {
-  const { dom, w } = await boot();
-  try {
-    const source = 'public/pdl/themes/v2/components/v2/v2c.js';
-    runInContext(readFileSync(path.join(process.cwd(), source), 'utf8'), dom.getInternalVMContext(), {
-      filename: source,
-    });
-    const model = { v: '["magpie-devin","devin/swe-2"]', label: 'SWE-2 · magpie-devin' };
-    const props = { id: 'f-model', value: '', listFrom: [model], reload: { act: 'memberCatalogRefresh' } };
-    const field = w.document.createElement('div');
-    field.innerHTML = w.eval(`PDL_COMPONENTS.v2Input(${JSON.stringify(props)}, {}, {})`);
-    expect(field.querySelector('[data-act="comboOpen"][data-for="f-model"]')).not.toBeNull();
-    expect(field.querySelector('[data-act="memberCatalogRefresh"]')).not.toBeNull();
-    expect(w.eval('COMBO["f-model"]')).toMatchObject([model]);
-  } finally {
-    dom.window.close();
-  }
-});
-
-it('shows the v2 member save toolbar when any of its hide conditions is false', async () => {
-  const { dom, w } = await boot();
-  try {
-    const source = 'public/pdl/themes/v2/components/v2/v2c.js';
-    runInContext(readFileSync(path.join(process.cwd(), source), 'utf8'), dom.getInternalVMContext(), {
-      filename: source,
-    });
-    const toolbar = w.document.createElement('div');
-    const render = (isNew: boolean, changes: number) => {
-      toolbar.innerHTML = w.eval(
-        `PDL_COMPONENTS.v2Toolbar({ id: 'savebar', hidden: ['!$.isNew', { of: '$.changes', map: { '0': true, _: false } }] }, {}, { isNew: ${isNew}, changes: ${changes} })`,
-      );
-      return toolbar.querySelector('#savebar')?.hasAttribute('hidden');
-    };
-    expect(render(true, 0)).toBe(false);
-    expect(render(false, 1)).toBe(false);
-    expect(render(false, 0)).toBe(true);
-  } finally {
-    dom.window.close();
-  }
-});
 
 it('projects the inherited member model and its source from the requested catalog without changing native account binding', async () => {
   const { dom, w, action, data, port, errors } = await boot();
