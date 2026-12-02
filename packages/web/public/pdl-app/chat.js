@@ -1640,11 +1640,12 @@ window.clowderChat = {
       // the address after # reopens the page it names (settings, member, plugin…); the thread itself is in the path
       const address = (location.hash || '').replace('#', '');
       const topicAddress = /^topic\/[^/?#]+$/;
-      let navigationRevision = 0;
+      let fallbackHash;
       // A work-topic deep link scopes the composer and works on the home or conversation page.
       ENGINE_PARTS.addressHash = function (hash) {
-        navigationRevision++;
-        return (hash === '#home' || hash === '#chat') && topicAddress.test(location.hash.slice(1)) ? location.hash : hash;
+        const next = (hash === '#home' || hash === '#chat') && topicAddress.test(location.hash.slice(1)) ? location.hash : hash;
+        if (fallbackHash && next !== fallbackHash) fallbackHash = undefined;
+        return next;
       };
       const threadPage = chatPort.threadId === 'default' ? 'home' : 'chat';
       if (chatPort.exportMids !== undefined) go('export-' + chatPort.threadId);
@@ -1653,10 +1654,10 @@ window.clowderChat = {
         if (go(address, options) === false) {
           go(threadPage);
           const fallbackUrl = location.href;
-          const fallbackRevision = navigationRevision;
+          fallbackHash = location.hash;
           // A plugin deep link may become available after boot. Keep a conversation the user chose meanwhile.
           openWhenPluginReady(function () {
-            return navigationRevision !== fallbackRevision || location.href !== fallbackUrl || go(address, options) !== false;
+            return !fallbackHash || location.href !== fallbackUrl || go(address, options) !== false;
           });
         }
       } else go(threadPage);

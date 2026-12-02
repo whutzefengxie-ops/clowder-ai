@@ -4162,6 +4162,7 @@ describe('unmodified runtime and project chat bindings', () => {
       expect(w.document.querySelector('[data-view="page.chat"]')).not.toBeNull();
       if (navigation !== 'waiting') w.eval("go('ext')");
       if (navigation === 'returned') w.eval("go('chat')");
+      const selectedHash = w.location.hash;
       inventory.resolve();
       await vi.waitFor(() => expect(indexRequested).toHaveBeenCalledOnce(), { timeout: 10_000 });
       expect(w.document.querySelector('iframe[src="https://plugin.test/late"]')).toBeNull();
@@ -4169,7 +4170,7 @@ describe('unmodified runtime and project chat bindings', () => {
       await vi.waitFor(() => expect(w.eval("PDL_PLUGINS.includes('dev.pdl-late')")).toBe(true));
       await w.__settled();
       if (navigation !== 'waiting') {
-        expect(w.location.hash).toBe(navigation === 'returned' ? '#chat' : '#ext');
+        expect(w.location.hash).toBe(selectedHash);
         expect(w.document.querySelector('iframe[src="https://plugin.test/late"]')).toBeNull();
       } else {
         expect(w.location.hash).toBe('#plug-dev.pdl-late');
