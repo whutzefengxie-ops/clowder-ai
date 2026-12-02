@@ -111,6 +111,9 @@ export class AgentSessionBridgeService implements Service.AgentService {
           sessionId: host.sessionId,
           instructions,
           cwd: options.workingDirectory ?? process.cwd(),
+          ...(provider.usesExecutionPreferences && options.executionPreferences
+            ? { model: options.executionPreferences.model, config: { effort: options.executionPreferences.effort } }
+            : {}),
           ...(this.input.passHostOptions
             ? {
                 hostOptions: options,
@@ -353,7 +356,9 @@ export class AgentSessionBridgeService implements Service.AgentService {
       }
     } catch (error) {
       const failure =
-        signal.aborted && this.cancelled(error, signal) ? new SessionFailure('cancelled') : this.failure(error);
+        signal.aborted && (this.cancelled(error, signal) || error === signal.reason)
+          ? new SessionFailure('cancelled')
+          : this.failure(error);
       terminal = this.message('done', metadata, {
         errorCode: failure.code,
         ...(startMayHaveAccepted ? { providerTeardown: 'unconfirmed' as const } : {}),

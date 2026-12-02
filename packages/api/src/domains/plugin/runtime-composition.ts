@@ -53,6 +53,7 @@ import { PluginRuntimeCarrierRouter } from './carrier/runtime-carrier.js';
 import { ContentEditorPluginRuntime } from './content-editor-runtime/runtime.js';
 import { ContentEditorSemanticWorker } from './content-editor-runtime/semantic-worker.js';
 import { type AgentAdapterRuntimeGrant, createAgentAdapterAccess } from './declared/agent-adapter-access.js';
+import { createAgentAdapterV2Access } from './declared/agent-adapter-v2-access.js';
 import { grantAgentAdapterNativeRuntime } from './declared/agent-adapter-native/agent-adapter-native-grant.js';
 import { recoverAgentClientMetadata } from './declared/agent-client-metadata.js';
 import type { CloudConversationHostRegistry } from './declared/cloud-conversation-host-registry.js';
@@ -301,6 +302,7 @@ export interface DormantPluginRuntimeComposition {
   readonly broker: HostBrokerControlPlane;
   readonly supervisor: PluginRuntimeCarrierRouter;
   readonly agentAdapters: ReturnType<typeof createAgentAdapterAccess>;
+  readonly agentAdaptersV2: ReturnType<typeof createAgentAdapterV2Access>;
   readonly externalAccess: PluginExternalAccessService;
   readonly sharedExtension?: PluginSharedExtensionService;
   /** The child-process carrier itself. Exposed so the Host's one pre-active budget
@@ -771,6 +773,7 @@ export function createDormantPluginRuntimeComposition(
     moduleRuntime,
     options.grantAgentAdapterNativeRuntime ?? grantAgentAdapterNativeRuntime,
   );
+  const agentAdaptersV2 = createAgentAdapterV2Access(inventoryStore, moduleRuntime);
   const supervisor = new PluginRuntimeCarrierRouter(
     inventoryStore,
     {
@@ -792,6 +795,9 @@ export function createDormantPluginRuntimeComposition(
       ...(options.memory ? { memoryProvider: options.memory.provider } : {}),
       registerAgentAdapterSession: registry
         ? (admission) => agentAdapters.registerSession(admission, registry)
+        : undefined,
+      registerAgentAdapterV2: registry
+        ? (admission) => agentAdaptersV2.registerSession(admission, registry)
         : undefined,
       ...(options.cloudConversationHosts === undefined
         ? {}
@@ -869,10 +875,11 @@ export function createDormantPluginRuntimeComposition(
     configuration,
     broker,
     supervisor,
-    agentAdapters,
     externalAccess,
     ...(sharedExtension ? { sharedExtension } : {}),
     settingsInvocation: moduleRuntime.invokeSettings,
+    agentAdapters,
+    agentAdaptersV2,
     ...(privateStorage === undefined ? {} : { privateStorage }),
     externalRuntime: externalSupervisor,
     ...(contentEditors === undefined ? {} : { contentEditors }),

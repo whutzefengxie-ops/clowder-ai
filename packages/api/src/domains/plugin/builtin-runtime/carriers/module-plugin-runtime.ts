@@ -22,6 +22,10 @@ import type { SubscriptionDelivery } from '../../../messaging/subscription-deliv
 import { createAgentAccessDiscoveryHost } from '../../agent-access/discovery-host.js';
 import { createAgentAccessRoleStore, type DeclaredAgentProviderAvailability } from '../../agent-access/role-store.js';
 import { type PluginInvocationOutcome, settlePluginInvocation } from '../../carrier/host-invocation.js';
+import {
+  agentAdapterDeclaration,
+  type AgentAdapterDeclaration as AgentAdapterV2Declaration,
+} from '../../declared/agent-adapter-contract.js';
 import type { SharedMcpFactory } from '../../declared/shared-mcp-factory.js';
 import { type ModuleExecutionLease, ModuleExecutionWorker } from '../../execution-worker/client.js';
 import { manageExecutionActivation } from '../../execution-worker/managed-activation.js';
@@ -65,7 +69,10 @@ import {
   type ResolvedConfigurationField,
   resolveManifestConfiguration,
 } from '../../manifest-configuration-projection.js';
-import { readPackageAgentAdapterDeclaration } from '../../read-package-capabilities.js';
+import {
+  readPackageAgentAdapterDeclaration,
+  readPackageAgentAdapterV2Declaration,
+} from '../../read-package-capabilities.js';
 import type { BundledPluginRuntime } from './bundled-runtime-carrier.js';
 import { snapshotModuleAuthority } from './module-authority-snapshot.js';
 import {
@@ -220,6 +227,7 @@ export interface ModulePluginRuntimeOptions {
 
 interface LoadedModule {
   readonly agentAdapter?: AgentAdapterDeclaration;
+  readonly agentAdapterV2?: AgentAdapterV2Declaration;
   readonly packageRecord: ExecutablePluginPackageRecord;
   readonly packageDigest: string;
   readonly manifest: PluginManifest;
@@ -363,6 +371,9 @@ export class ModulePluginRuntime implements BundledPluginRuntime {
       const adapter = rawAdapter === undefined ? undefined : parseAgentAdapterDeclaration(rawAdapter);
       if (adapter?.success === false)
         throw new ExternalPluginRuntimeError('INVALID_ENTRYPOINT', 'Invalid Agent adapter declaration');
+      const rawAdapterV2 = await readPackageAgentAdapterV2Declaration(located.rootDir);
+      const adapterV2 = rawAdapterV2 === undefined ? undefined : agentAdapterDeclaration.parse(rawAdapterV2);
+      await located.verifyIntegrity();
       const loadedExecution = await loadExecutionDefinition<PluginModuleDefinitionShape>(
         this.#execution,
         pluginInstanceId,
@@ -550,10 +561,19 @@ export class ModulePluginRuntime implements BundledPluginRuntime {
           `Agent adapter package lacks declared operation ${missingAdapterOperation}`,
         );
       assertActivation();
+      const missingOperationV2 = adapterV2?.operations.find(
+        (operation) => !Object.hasOwn(actions, operation) || typeof actions[operation] !== 'function',
+      );
+      if (missingOperationV2)
+        throw new ExternalPluginRuntimeError(
+          'INVALID_ENTRYPOINT',
+          `Agent adapter lacks declared operation ${missingOperationV2}`,
+        );
       this.#loaded.set(pluginInstanceId, {
         packageRecord,
         located,
         ...(adapter === undefined ? {} : { agentAdapter: adapter.data }),
+        ...(adapterV2 === undefined ? {} : { agentAdapterV2: adapterV2 }),
         definition: plugin,
         activation,
         publicActions: actions,
@@ -831,6 +851,11 @@ export class ModulePluginRuntime implements BundledPluginRuntime {
   agentAdapter(pluginInstanceId: string, packageDigest: string): AgentAdapterDeclaration | undefined {
     const loaded = this.#loaded.get(pluginInstanceId);
     if (loaded?.packageDigest === packageDigest && !loaded.execution.exited) return loaded.agentAdapter;
+  }
+
+  agentAdapterV2(pluginInstanceId: string, packageDigest: string): AgentAdapterV2Declaration | undefined {
+    const loaded = this.#loaded.get(pluginInstanceId);
+    if (loaded?.packageDigest === packageDigest && !loaded.execution.exited) return loaded.agentAdapterV2;
   }
 
   agentAdapterPackageRoot(pluginInstanceId: string, packageDigest: string): string | undefined {

@@ -6526,6 +6526,7 @@ async function initializeApi(
     inventory: pluginRuntime.inventoryStore,
     packages: pluginRuntime.packages,
     registry: sessionImplementations,
+    agentAdaptersV2: pluginRuntime.agentAdaptersV2,
     configuration: pluginRuntime.configuration,
     runtime: pluginRuntime.supervisor,
   });
