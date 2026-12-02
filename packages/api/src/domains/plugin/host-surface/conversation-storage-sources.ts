@@ -1,10 +1,7 @@
 ﻿import { lstat, readdir } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
-import { z } from 'zod';
+import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { collectThreadMessageArtifacts } from '../../cats/services/agents/routing/thread-artifacts-aggregator.js';
-import type { TranscriptReader } from '../../cats/services/session/TranscriptReader.js';
-import { materializeFilesTouched, recordFilesTouched } from '../../cats/services/session/transcript-file-touches.js';
 import type { IMessageStore } from '../../cats/services/stores/ports/MessageStore.js';
 import type { ISessionChainStore } from '../../cats/services/stores/ports/SessionChainStore.js';
 import type { IThreadStore } from '../../cats/services/stores/ports/ThreadStore.js';
@@ -12,6 +9,7 @@ import { ProjectContentOwnerStore } from '../../video-studio/content-owner/store
 import { readGitWorktreeList } from '../../workspace/git-worktree-probe.js';
 
 type Category =
+  | 'installation'
   | 'transcript'
   | 'attachment'
   | 'work'
@@ -26,11 +24,12 @@ interface StorageSource {
   path: string;
   category: Category;
   threadId?: string;
+  session?: { threadId: string; catId: string; sessionId: string };
   optional?: boolean;
 }
 
 export interface ConversationStorageSources {
-  threads: { id: string; title: string | null }[];
+  threads: { id: string; title: string | null; projectPath: string }[];
   roots: StorageSource[];
   files: StorageSource[];
   nativeSessions: { id: string; threadId: string }[];
@@ -42,11 +41,13 @@ interface SourcesInput {
   threads: Pick<IThreadStore, 'list' | 'listDeleted'>;
   messages: Pick<IMessageStore, 'getByThread' | 'getByThreadBefore'>;
   sessions: Pick<ISessionChainStore, 'getChainByThread'>;
-  transcriptReader?: Pick<TranscriptReader, 'readDigest' | 'scanEvents' | 'getSessionDir'>;
   transcriptDir: string;
+  transcriptQuarantineDir?: string;
+  retainedTranscriptPath?(owner: string, threadId: string): Promise<string | undefined>;
   uploadDir: string;
   connectorMediaDir: string;
   dataDir: string;
+  installationDir?: string;
   workspaceRoot?: string;
   logDir: string;
   nativeHomes: Partial<Record<NativeProvider, string>>;
@@ -62,20 +63,30 @@ export function createConversationStorageSourceReader(input: SourcesInput) {
     path: join(path, 'projects', 'content-owner-v1'),
     store: new ProjectContentOwnerStore(path),
   }));
-  return async (signal: AbortSignal): Promise<ConversationStorageSources> => {
-    const transcripts = join(input.transcriptDir, 'threads');
-    const roots: StorageSource[] = [
-      { path: transcripts, category: 'transcript', optional: true },
-      { path: input.uploadDir, category: 'attachment', optional: true },
-      { path: input.connectorMediaDir, category: 'attachment', optional: true },
-      ...workData.map(({ path }) => ({ path, category: 'work' as const, optional: true })),
-      { path: join(input.dataDir, 'collaborative-content'), category: 'database', optional: true },
-      { path: join(input.dataDir, 'redis'), category: 'database', optional: true },
-      { path: join(dirname(input.transcriptDir), 'redis'), category: 'database', optional: true },
-      { path: input.logDir, category: 'log', optional: true },
-      { path: join(input.dataDir, 'redis-backups'), category: 'archive', optional: true },
-      { path: join(input.dataDir, 'native-sessions'), category: 'archive', optional: true },
-    ];
+  const transcripts = join(input.transcriptDir, 'threads');
+  const baseRoots: StorageSource[] = [
+    { path: join(input.dataDir, 'collaborative-content'), category: 'database', optional: true },
+    { path: join(input.dataDir, 'redis'), category: 'database', optional: true },
+    { path: join(dirname(input.transcriptDir), 'redis'), category: 'database', optional: true },
+    { path: input.logDir, category: 'log', optional: true },
+    { path: join(input.dataDir, 'redis-backups'), category: 'archive', optional: true },
+    { path: join(input.dataDir, 'native-sessions'), category: 'archive', optional: true },
+  ];
+  if (input.transcriptQuarantineDir)
+    baseRoots.push({ path: input.transcriptQuarantineDir, category: 'transcript', optional: true });
+  if (input.installationDir && isDirectoryBelowRoot(input.installationDir)) {
+    baseRoots.unshift({ path: input.installationDir, category: 'installation', optional: true });
+  }
+  if (input.cliArchiveDir) baseRoots.push({ path: input.cliArchiveDir, category: 'archive', optional: true });
+  const registration: StorageSource[] = [
+    { path: transcripts, category: 'transcript' },
+    { path: input.uploadDir, category: 'attachment' },
+    { path: input.connectorMediaDir, category: 'attachment' },
+    ...workData.map(({ path }) => ({ path, category: 'work' as const })),
+    ...baseRoots,
+  ];
+  const read = async (signal: AbortSignal): Promise<ConversationStorageSources> => {
+    const roots = baseRoots.slice();
     const files: StorageSource[] = [];
     for (const path of [
       ...(input.databasePaths ?? []),
@@ -86,10 +97,8 @@ export function createConversationStorageSourceReader(input: SourcesInput) {
       for (const suffix of ['', '-wal', '-shm'])
         files.push({ path: path + suffix, category: 'database', optional: true });
     }
-    if (input.cliArchiveDir) roots.push({ path: input.cliArchiveDir, category: 'archive', optional: true });
     const nativeSessions: ConversationStorageSources['nativeSessions'] = [];
     const omissions: ConversationStorageSources['omissions'] = [];
-    const transcriptReader = input.transcriptReader;
     const nativeRoots = new Set<string>();
     const gitRoots = new Map<string, Promise<string | null>>();
     const addNativeHome = (provider: NativeProvider, path: string) => {
@@ -150,31 +159,26 @@ export function createConversationStorageSourceReader(input: SourcesInput) {
       if (directoryName(threadId))
         roots.push({ path: join(transcripts, threadId), category: 'transcript', threadId, optional: true });
 
-      const [sessions, artifacts] = await Promise.all([
+      const [sessions, artifacts, archived] = await Promise.all([
         input.sessions.getChainByThread(threadId, { signal }),
         collectThreadMessageArtifacts(input.messages, threadId, input.ownerUserId, () => signal.throwIfAborted()),
+        input.retainedTranscriptPath?.(input.ownerUserId, threadId),
       ]);
+      if (archived) roots.push({ path: archived, category: 'transcript', threadId, optional: true });
       for (const session of sessions) {
         if (session.userId !== input.ownerUserId) continue;
         if (session.cliSessionId) nativeSessions.push({ id: session.cliSessionId, threadId });
         const native = session.hostExecutionBoundary;
         if (native?.accountStateRoot && isNativeProvider(native.clientId))
           addNativeHome(native.clientId, native.accountStateRoot);
-        if (transcriptReader) {
-          const touches = await readSessionFileTouches(transcriptReader, session, threadId, signal).catch(() => {
-            signal.throwIfAborted();
-            omissions.push({
-              path: transcriptReader.getSessionDir(threadId, session.catId, session.id),
-              reason: 'transcript-unavailable',
-              count: 1,
-            });
-            return [];
+        if ([threadId, session.catId, session.id].every(directoryName)) {
+          roots.push({
+            path: join(archived ?? join(transcripts, threadId), session.catId, 'sessions', session.id),
+            category: 'transcript',
+            threadId,
+            session: { threadId, catId: session.catId, sessionId: session.id },
+            optional: true,
           });
-          for (const file of touches) {
-            if (!file.ops.includes('create') && !file.ops.includes('edit')) continue;
-            const path = fileUnderWorkspace(session.workingDirectory ?? thread.projectPath, file.path);
-            if (path) files.push({ path, category: 'work', threadId });
-          }
         }
       }
 
@@ -194,11 +198,6 @@ export function createConversationStorageSourceReader(input: SourcesInput) {
         const path = localAttachment(artifact.url, input);
         if (path) files.push({ path, category: 'attachment', threadId });
       }
-      for (const entry of thread.threadMemory?.recentArtifacts ?? []) {
-        if (entry.type !== 'file') continue;
-        const path = fileUnderWorkspace(thread.projectPath, entry.ref);
-        if (path) files.push({ path, category: 'work', threadId });
-      }
     }
 
     const tempEntries = await readdir(input.tempDir, { withFileTypes: true }).catch(() => {
@@ -209,8 +208,15 @@ export function createConversationStorageSourceReader(input: SourcesInput) {
       if (entry.name.startsWith('dsh-workspace-changes-') || entry.name.startsWith('dsh-spill-'))
         roots.push({ path: join(input.tempDir, entry.name), category: 'temp' });
     }
-    return { threads: threads.map(({ id, title }) => ({ id, title })), roots, files, nativeSessions, omissions };
+    return {
+      threads: threads.map(({ id, title, projectPath }) => ({ id, title, projectPath })),
+      roots,
+      files,
+      nativeSessions,
+      omissions,
+    };
   };
+  return Object.assign(read, { registration });
 }
 
 const nativeLocations = {
@@ -246,41 +252,6 @@ function isNativeProvider(client: string): client is NativeProvider {
 
 function isDirectoryBelowRoot(path: string): boolean {
   return isAbsolute(path) && resolve(path) !== parse(resolve(path)).root && !path.startsWith('\\\\');
-}
-
-const digestFiles = z.array(z.object({ path: z.string(), ops: z.array(z.string()) }));
-
-async function readSessionFileTouches(
-  reader: NonNullable<SourcesInput['transcriptReader']>,
-  session: { id: string; catId: string; status: string },
-  threadId: string,
-  signal: AbortSignal,
-) {
-  if (session.status === 'sealed') {
-    const digest = await reader.readDigest(session.id, threadId, session.catId);
-    const touches = digestFiles.safeParse(digest?.filesTouched);
-    if (touches.success) return touches.data;
-  }
-  const paths = new Map<string, Set<string>>();
-  await reader.scanEvents(
-    session.id,
-    threadId,
-    session.catId,
-    ({ event }) => {
-      const name = event.toolName ?? event.name;
-      if (typeof name === 'string') recordFilesTouched(paths, event, name);
-    },
-    signal,
-    true,
-  );
-  return materializeFilesTouched(paths);
-}
-
-function fileUnderWorkspace(root: string, file: string) {
-  if (!isDirectoryBelowRoot(root)) return undefined;
-  const path = resolve(root, file);
-  const rel = relative(root, path);
-  return rel && !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep) ? path : undefined;
 }
 
 function directoryName(name: string): boolean {

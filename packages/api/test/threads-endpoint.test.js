@@ -1554,11 +1554,23 @@ describe('F095 Phase D: Soft delete + trash bin', () => {
     const res = await app.inject({
       method: 'POST',
       url: `/api/threads/${thread.id}/restore`,
+      headers: { 'x-cat-cafe-user': 'alice' },
     });
     assert.equal(res.statusCode, 200);
 
     const restored = threadStore.get(thread.id);
     assert.ok(!restored.deletedAt, 'deletedAt should be cleared after restore');
+  });
+
+  it('POST /api/threads/:id/restore requires the account that owns a legacy trash item', async () => {
+    const thread = threadStore.create('alice', 'Legacy trash');
+    threadStore.softDelete(thread.id);
+    const url = `/api/threads/${thread.id}/restore`;
+    const unauthenticated = await app.inject({ method: 'POST', url });
+    assert.equal(unauthenticated.statusCode, 401);
+    const foreign = await app.inject({ method: 'POST', url, headers: { 'x-cat-cafe-user': 'bob' } });
+    assert.equal(foreign.statusCode, 403);
+    assert.ok(threadStore.get(thread.id).deletedAt);
   });
 
   it('POST /api/threads/:id/restore rejects concierge threads (R17 failure-mode audit)', async () => {
@@ -1572,6 +1584,7 @@ describe('F095 Phase D: Soft delete + trash bin', () => {
     const res = await app.inject({
       method: 'POST',
       url: `/api/threads/${concierge.id}/restore`,
+      headers: { 'x-cat-cafe-user': 'alice' },
     });
     assert.equal(res.statusCode, 400);
 
@@ -1585,6 +1598,7 @@ describe('F095 Phase D: Soft delete + trash bin', () => {
     const res = await app.inject({
       method: 'POST',
       url: `/api/threads/${thread.id}/restore`,
+      headers: { 'x-cat-cafe-user': 'alice' },
     });
     assert.equal(res.statusCode, 400);
   });
@@ -1593,6 +1607,7 @@ describe('F095 Phase D: Soft delete + trash bin', () => {
     const res = await app.inject({
       method: 'POST',
       url: '/api/threads/nonexistent-id/restore',
+      headers: { 'x-cat-cafe-user': 'alice' },
     });
     assert.equal(res.statusCode, 404);
   });

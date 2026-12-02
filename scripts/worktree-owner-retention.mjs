@@ -3,6 +3,7 @@ import { existsSync, lstatSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import { mergedNoticeKey } from './lib/worktree-merged-notices.mjs';
+import { previewWorktreePolicy } from './lib/worktree-policy-preview.mjs';
 import { parsePrSource, readPrTruth, worktreePrBinding } from './lib/worktree-pr.mjs';
 import {
   actOnRegisteredQuarantine,
@@ -21,6 +22,7 @@ import {
   safeRealpath,
 } from './lib/worktree-reaper-probes.mjs';
 import { windowsWorktreeBusy } from './lib/worktree-windows-occupancy.mjs';
+import { quarantineMergedNotice } from './worktree-notice-quarantine.mjs';
 import { planReapEntry } from './worktree-reaper.mjs';
 
 function currentRows(repo, userId, action, pendingOnly = false) {
@@ -105,6 +107,39 @@ export async function ownerWorktreeRetention({
   cwdProbe,
   readPr = readPrTruth,
 }) {
+  if (['preview', 'isolate-eligible', 'isolate-one'].includes(action.action)) {
+    const preview =
+      action.action === 'isolate-one'
+        ? null
+        : await previewWorktreePolicy({
+            repos,
+            userId,
+            retain: action.retain,
+            readOwnerState,
+            now,
+            cwdProbe,
+            ...(readPr === readPrTruth ? {} : { readPr }),
+          });
+    if (action.action === 'preview') {
+      return { retain: preview.retain, projects: preview.projects, manual: preview.manual };
+    }
+    const targets = action.action === 'isolate-one' ? [action.candidate] : preview.selected;
+    const completed = [];
+    for (const { repo, notice } of targets) {
+      if (!repos.includes(repo) || notice.userId !== userId) return { reason: 'item-unavailable' };
+      const result = await quarantineMergedNotice({
+        repo,
+        notice,
+        now,
+        cwdProbe,
+        readPr,
+        readOwnerState: () => readOwnerState(notice.threadId, userId, repo, notice.path),
+      });
+      if (result.kind === 'merged-quarantined') completed.push(result);
+      else if (action.action === 'isolate-one') return { reason: result.reason ?? 'item-unavailable' };
+    }
+    return { completed };
+  }
   const rows = repos.flatMap((repo) => currentRows(repo, userId, action));
   const owned = async ({ repo, record }) => {
     const state = await readOwnerState(record.notice.threadId, userId, repo);
@@ -161,9 +196,9 @@ export async function ownerWorktreeRetention({
 }
 
 if (parentPort && workerData?.mode === 'owner-retention') {
-  const readOwnerState = async (threadId, userId, repo) => {
+  const readOwnerState = async (threadId, userId, repo, path) => {
     const reply = once(parentPort, 'message');
-    parentPort.postMessage({ type: 'owner-state', threadId, userId, repo });
+    parentPort.postMessage({ type: 'owner-state', threadId, userId, repo, path });
     return (await reply)[0];
   };
   const result = await ownerWorktreeRetention({ ...workerData.options, readOwnerState });

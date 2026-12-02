@@ -1,0 +1,260 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import Fastify from 'fastify';
+import { createManagedTranscriptTrash } from '../src/domains/cats/services/stores/managed-transcript-trash.ts';
+import { ThreadStore } from '../src/domains/cats/services/stores/ports/ThreadStore.ts';
+import { createThreadStorageLifecycle } from '../src/domains/cats/services/stores/thread-storage-lifecycle.ts';
+import { threadsRoutes } from '../src/routes/threads.ts';
+
+test('archived threads stay reachable through the Host sidebar if the plugin is unavailable', async (t) => {
+  const app = Fastify();
+  t.after(() => app.close());
+  const threads = new ThreadStore();
+  const archived = await threads.create('a', 'archived');
+  const normal = await threads.create('a', 'normal');
+  await threads.atomicMergeThreadMetadata(archived.id, {
+    storageArchive: { at: Date.now(), operationId: randomUUID() },
+  });
+  let enabled = true;
+  app.decorateRequest('sessionUserId', 'a');
+  await app.register(threadsRoutes, {
+    threadStore: threads,
+    presenceSource: {
+      async getPresence() {
+        return new Map();
+      },
+    },
+    archiveAvailable: async (userId) => userId === 'a' && enabled,
+  });
+  const list = async () => {
+    const response = await app.inject('/api/threads?view=sidebar');
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json().threads.map(({ id }) => id);
+  };
+  assert.ok((await list()).includes(normal.id));
+  assert.ok(!(await list()).includes(archived.id));
+  enabled = false;
+  assert.ok((await list()).includes(archived.id));
+});
+
+test('archive plans are owner-scoped, preserve legacy trash, and replay their receipt', async () => {
+  const threads = new ThreadStore();
+  const thread = await threads.create('a', 'fixture project');
+  const entries = new Map();
+  const service = createThreadStorageLifecycle(threads, {
+    async get(namespace, key) {
+      return entries.get(namespace + key);
+    },
+    async compareAndSet(namespace, key, revision, value) {
+      const current = entries.get(namespace + key);
+      if ((current?.revision ?? null) !== revision) return { applied: false };
+      entries.set(namespace + key, { revision: (revision ?? 0) + 1, value });
+      return { applied: true };
+    },
+  });
+  const owner = { owner: 'a', instanceId: 'test', assertCurrent: async () => {} };
+  const planAction = { action: 'plan', threadId: thread.id, intent: 'archive' };
+  assert.deepEqual(await service(planAction, { ...owner, owner: 'b' }), { reason: 'thread-unavailable' });
+  const plan = await service(planAction, owner);
+  const apply = { action: 'apply', planId: plan.planId, operationId: randomUUID(), selectedIds: [] };
+  assert.deepEqual(await service(apply, { ...owner, instanceId: 'other' }), { reason: 'plan-unavailable' });
+  const result = await service(apply, owner);
+  assert.equal(result.state, 'applied');
+  assert.deepEqual(await service(apply, owner), result);
+  assert.equal((await threads.get(thread.id)).threadMetadata.storageArchive.at, result.archivedAt);
+  assert.equal((await service({ action: 'list-archived' }, owner)).archived.length, 1);
+  assert.equal(await threads.softDelete(thread.id), true);
+  assert.equal((await service({ action: 'list-archived' }, owner)).archived.length, 0);
+  assert.equal(await threads.restore(thread.id), true);
+  assert.equal((await service({ action: 'list-archived' }, owner)).archived.length, 1);
+  const unarchive = await service({ ...planAction, intent: 'unarchive' }, owner);
+  assert.equal((await service({ ...apply, planId: unarchive.planId }, owner)).reason, 'operation-conflict');
+  assert.equal(
+    (await service({ ...apply, planId: unarchive.planId, operationId: randomUUID() }, owner)).archivedAt,
+    null,
+  );
+  assert.equal((await service({ action: 'list-archived' }, owner)).archived.length, 0);
+});
+
+test('archive filters apply to all owned rows before paging', async () => {
+  const archive = { storageArchive: { at: 1, operationId: randomUUID() } };
+  const rows = [
+    ...Array.from({ length: 50 }, (_, i) => ({
+      id: 'recent-' + i,
+      createdBy: 'a',
+      title: 'Search target',
+      projectPath: 'fixture/recent',
+      threadMetadata: archive,
+    })),
+    { id: 'older', createdBy: 'a', title: 'Search target', projectPath: 'fixture/older', threadMetadata: archive },
+    { id: 'foreign', createdBy: 'b', title: 'Search target', projectPath: 'fixture/older', threadMetadata: archive },
+    { id: 'active', createdBy: 'a', title: 'Search target', projectPath: 'fixture/older' },
+  ];
+  const service = createThreadStorageLifecycle(
+    { list: async () => rows },
+    {
+      async get() {
+        assert.fail('archive read touched the operation journal');
+      },
+    },
+  );
+  const owner = { owner: 'a', instanceId: 'test', assertCurrent: async () => {} };
+  const list = (fields = {}) => service({ action: 'list-archived', ...fields }, owner);
+  const first = await list();
+  assert.equal(first.archived.length, 50);
+  assert.equal(first.nextOffset, 50);
+  assert.deepEqual(
+    (await list({ offset: 50 })).archived.map(({ threadId }) => threadId),
+    ['older'],
+  );
+  const filtered = await list({ query: '  TARGET ', project: 'OLDER' });
+  assert.deepEqual(
+    filtered.archived.map(({ threadId }) => threadId),
+    ['older'],
+  );
+  assert.equal(filtered.nextOffset, null);
+});
+
+test('moves the owned transcript with the thread, preserves a restore conflict, and resumes through the legacy route', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'storage-lifecycle-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const threads = new ThreadStore();
+  const thread = await threads.create('a', 'managed transcript');
+  const original = join(root, 'threads', thread.id);
+  await mkdir(original, { recursive: true });
+  await writeFile(join(original, 'events.ndjson'), 'original');
+  const entries = new Map();
+  let running = false;
+  const transcripts = createManagedTranscriptTrash(root, 'a');
+  const service = createThreadStorageLifecycle(
+    threads,
+    {
+      async get(namespace, key) {
+        return entries.get(namespace + key);
+      },
+      async compareAndSet(namespace, key, revision, value) {
+        const current = entries.get(namespace + key);
+        if ((current?.revision ?? null) !== revision) return { applied: false };
+        const next = (revision ?? 0) + 1;
+        entries.set(namespace + key, { revision: next, value });
+        return { applied: true, revision: next };
+      },
+    },
+    {
+      transcripts,
+      async guard() {
+        return running ? undefined : () => {};
+      },
+    },
+  );
+  const scope = { owner: 'a', instanceId: 'fixture', assertCurrent: async () => {} };
+  const plan = await service({ action: 'plan', threadId: thread.id, intent: 'trash' }, scope);
+  assert.equal(plan.transcript, true);
+  const apply = { action: 'apply', planId: plan.planId, operationId: randomUUID(), selectedIds: [] };
+  running = true;
+  assert.deepEqual(await service(apply, scope), { reason: 'thread-working' });
+  running = false;
+  const moved = await service(apply, scope);
+  assert.equal(moved.state, 'applied');
+  assert.deepEqual(await service(apply, scope), moved);
+  const quarantine = join(transcripts.quarantineRoot, apply.operationId, 'events.ndjson');
+  assert.equal(await readFile(quarantine, 'utf8'), 'original');
+  await assert.rejects(readFile(join(original, 'events.ndjson')), { code: 'ENOENT' });
+  assert.equal((await service({ action: 'list-trash' }, scope)).trash[0].threadId, thread.id);
+  assert.deepEqual(await service.restoreLinked(thread.id, 'a', 'b'), { reason: 'thread-unavailable' });
+
+  await mkdir(original);
+  await writeFile(join(original, 'new.txt'), 'new');
+  assert.deepEqual(await service.restoreLinked(thread.id, 'a', 'a'), { reason: 'restore-path-occupied' });
+  assert.equal(await readFile(join(original, 'new.txt'), 'utf8'), 'new');
+  assert.equal(await readFile(quarantine, 'utf8'), 'original');
+  await rm(join(original, 'new.txt'));
+  await rm(original, { recursive: true });
+  assert.deepEqual(await service.restoreLinked(thread.id, 'a', 'a'), {});
+  assert.equal(await readFile(join(original, 'events.ndjson'), 'utf8'), 'original');
+  assert.equal((await service({ action: 'list-trash' }, scope)).trash.length, 0);
+
+  assert.equal(await threads.softDelete(thread.id), true);
+  assert.equal(await service.restoreLinked(thread.id, 'a', 'a'), null);
+  assert.equal(await threads.restore(thread.id), true);
+
+  let revoked = false;
+  const dropping = {
+    ...scope,
+    lease: randomUUID(),
+    assertCurrent: async () => {
+      if (revoked && !existsSync(original)) throw new Error('fixture-revoked-after-rename');
+    },
+  };
+  const beforeRestart = await service({ action: 'plan', threadId: thread.id, intent: 'trash' }, dropping);
+  const interrupted = { ...apply, planId: beforeRestart.planId, operationId: beforeRestart.planId };
+  revoked = true;
+  await assert.rejects(service(interrupted, dropping), /fixture-revoked-after-rename/);
+  assert.equal((await threads.get(thread.id)).deletedAt ?? null, null);
+  assert.equal(await service.retainedTranscriptPath('b', thread.id), undefined);
+  assert.equal(
+    await service.retainedTranscriptPath('a', thread.id),
+    join(transcripts.quarantineRoot, interrupted.operationId),
+  );
+  const replacement = { ...scope, instanceId: 'fresh-install', lease: randomUUID() };
+  const resumed = await service({ action: 'plan', threadId: thread.id, intent: 'trash' }, replacement);
+  assert.notEqual(resumed.planId, interrupted.planId);
+  assert.equal(resumed.operationId, interrupted.operationId);
+  const retry = { ...interrupted, planId: resumed.planId };
+  const replies = await Promise.all([service(retry, replacement), service(retry, replacement)]);
+  assert.equal(replies.filter((reply) => reply.state === 'applied').length, 1);
+  assert.equal(replies.filter((reply) => reply.reason === 'operation-running').length, 1);
+  assert.deepEqual(await service.restoreLinked(thread.id, 'a', 'a'), {});
+  assert.equal(await readFile(join(original, 'events.ndjson'), 'utf8'), 'original');
+
+  revoked = false;
+  const pending = await service({ action: 'plan', threadId: thread.id, intent: 'trash' }, dropping);
+  revoked = true;
+  await assert.rejects(
+    service({ ...apply, planId: pending.planId, operationId: pending.planId }, dropping),
+    /fixture-revoked-after-rename/,
+  );
+  assert.deepEqual(await service.restoreLinked(thread.id, 'a', 'a'), {});
+  assert.equal(await readFile(join(original, 'events.ndjson'), 'utf8'), 'original');
+
+  const app = Fastify();
+  t.after(() => app.close());
+  await app.register(threadsRoutes, {
+    threadStore: threads,
+    threadStorageLifecycle: service,
+    threadStorageLifecycleOwner: 'a',
+  });
+  const host = (payload, owner = 'a') =>
+    app.inject({
+      method: 'POST',
+      url: '/api/threads/storage-lifecycle',
+      headers: { 'x-cat-cafe-user': owner },
+      payload,
+    });
+  const sidebarIntent = { action: 'plan', threadId: thread.id, intent: 'trash' };
+  assert.equal((await host(sidebarIntent, 'b')).statusCode, 403);
+  const preview = await host(sidebarIntent);
+  assert.equal(preview.statusCode, 200, preview.body);
+  assert.equal(preview.json().transcript, true);
+  assert.ok(existsSync(original));
+  const planId = preview.json().planId;
+  const sidebarApply = { action: 'apply', planId, operationId: planId, selectedIds: [] };
+  assert.deepEqual(await service(sidebarApply, scope), { reason: 'plan-unavailable' });
+  const sidebarReceipt = await host(sidebarApply);
+  assert.equal(sidebarReceipt.statusCode, 200, sidebarReceipt.body);
+  assert.equal(sidebarReceipt.json().state, 'applied');
+  assert.equal((await host(sidebarApply)).body, sidebarReceipt.body);
+  assert.ok(!existsSync(original));
+  const sidebarRestore = await app.inject({
+    method: 'POST',
+    url: `/api/threads/${thread.id}/restore`,
+    headers: { 'x-cat-cafe-user': 'a' },
+  });
+  assert.equal(sidebarRestore.statusCode, 200, sidebarRestore.body);
+  assert.equal(await readFile(join(original, 'events.ndjson'), 'utf8'), 'original');
+});

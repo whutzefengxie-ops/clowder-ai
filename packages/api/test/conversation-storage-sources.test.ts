@@ -8,7 +8,7 @@ import { TranscriptReader } from '../src/domains/cats/services/session/Transcrip
 import type { Thread } from '../src/domains/cats/services/stores/ports/ThreadStore.js';
 import { createConversationStorageSourceReader } from '../src/domains/plugin/host-surface/conversation-storage-sources.js';
 
-test('storage inventory includes registered native history, databases, and files from a live transcript', async () => {
+test('storage inventory includes registered native history, databases, and owner session roots', async () => {
   const root = await mkdtemp(join(tmpdir(), 'conversation-storage-'));
   try {
     const transcriptDir = join(root, 'transcripts');
@@ -49,7 +49,6 @@ test('storage inventory includes registered native history, databases, and files
           } as SessionRecord,
         ],
       },
-      transcriptReader,
       transcriptDir,
       uploadDir: join(root, 'uploads'),
       connectorMediaDir: join(root, 'connector-media'),
@@ -84,7 +83,13 @@ test('storage inventory includes registered native history, databases, and files
         .map((file) => file.path),
       ['evidence.sqlite', 'evidence.sqlite-wal', 'evidence.sqlite-shm'].map((name) => join(root, name)),
     );
-    assert.ok(sources.files.some((file) => file.path === join(root, 'live-result.md') && file.threadId === threadId));
+    assert.deepEqual(sources.roots.find(({ path }) => path === sessionDir)?.session, {
+      threadId,
+      catId: event.catId,
+      sessionId: event.sessionId,
+    });
+    assert.ok(!roots.includes(join(transcriptDir, 'threads')));
+    assert.ok(!sources.files.some((file) => file.path === join(root, 'live-result.md')));
   } finally {
     await rm(root, { recursive: true, force: true });
   }

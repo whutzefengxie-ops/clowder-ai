@@ -192,9 +192,8 @@ export interface DormantPluginRuntimeCompositionOptions {
   readonly members?: PluginMembersServices;
   readonly worktreeRetention?: import('../../infrastructure/worktrees/plugin-worktree-retention.js').WorktreeRetentionFactory;
   readonly runtimeInfo?: () => import('./host-surface/plugin-neutral-host.js').PluginRuntimeInfo;
-  readonly conversationStorage?: (
-    signal: AbortSignal,
-  ) => Promise<import('./host-surface/conversation-storage-sources.js').ConversationStorageSources>;
+  readonly conversationStorage?: import('./host-surface/plugin-neutral-host.js').ConversationStorageReader;
+  readonly threadStorageLifecycle?: import('../cats/services/stores/thread-storage-lifecycle.js').ThreadStorageLifecycle;
   readonly memberSessions?: (
     scope: import('./member-sessions/types.js').MemberSessionScope,
     signal?: AbortSignal,
@@ -698,6 +697,7 @@ export function createDormantPluginRuntimeComposition(
               conversationStorageOwnerUserId: options.threadOwnerUserId,
             }
           : {}),
+        ...(options.threadStorageLifecycle ? { threadStorageLifecycle: options.threadStorageLifecycle } : {}),
         ...(options.memberSessions && options.threadOwnerUserId
           ? {
               memberSessions: (assertCurrent: () => Promise<void>) =>
