@@ -34,13 +34,19 @@ interface PreparedBinding {
   service?: AgentService;
   provider?: AgentSessionProvider;
 }
+interface SessionBridgeLifetime {
+  bridge: AgentSessionBridgeService;
+  lifetime: AbortController;
+  releasing?: Promise<void>;
+}
 export class RegisteredSessionAgentService implements AgentService {
   readonly cancellationMode = 'drain' as const;
   /** The concrete carrier owns this capability; the registered view must not invent coverage. */
   get windowsProviderHosts(): AgentService['windowsProviderHosts'] {
     return this.hostService()?.windowsProviderHosts;
   }
-  private cached?: { provider: AgentSessionProvider; bridge: AgentSessionBridgeService; lifetime: AbortController };
+  private cached?: SessionBridgeLifetime & { provider: AgentSessionProvider };
+  private readonly activeTurnBridges = new Set<SessionBridgeLifetime>();
   constructor(private readonly input: RegisteredInput) {}
   get implementationKey(): string {
     return sessionImplementationKey(this.input.ref);
@@ -187,8 +193,16 @@ export class RegisteredSessionAgentService implements AgentService {
   async releaseAll(reason: string): Promise<void> {
     const cached = this.cached;
     this.cached = undefined;
-    cached?.lifetime.abort();
-    await cached?.bridge.releaseAll(reason);
+    const instances = cached ? [cached, ...this.activeTurnBridges] : [...this.activeTurnBridges];
+    await Promise.all(
+      instances.map((instance) => {
+        instance.lifetime.abort();
+        return this.releaseBridge(instance, reason);
+      }),
+    );
+  }
+  private releaseBridge(instance: SessionBridgeLifetime, reason: string): Promise<void> {
+    return (instance.releasing ??= instance.bridge.releaseAll(reason));
   }
   private async *run(
     prompt: string | ProviderContinuityPreflight,
@@ -233,21 +247,40 @@ export class RegisteredSessionAgentService implements AgentService {
         };
       return;
     }
-    if (options?.pluginNativeLaunch && this.input.nativePreparation?.supportsToolExecutionPolicy) {
-      // A plugin-scoped member turn leases a fresh, per-invocation profile. It
-      // must not inherit the ordinary member's cached Host or native session.
+    // A plugin-scoped member turn leases its own profile without resuming the ordinary session.
+    const scopedMemberTurn = Boolean(
+      options?.pluginNativeLaunch && this.input.nativePreparation?.supportsToolExecutionPolicy,
+    );
+    if (options && (scopedMemberTurn || source?.sessionLifetime === 'turn')) {
+      if (this.cached && !scopedMemberTurn) await this.releaseAll('implementation_replaced');
       const bridge = new AgentSessionBridgeService({
         ...this.input,
         provider: provider as AgentSessionProvider,
         passHostOptions: true,
-        resolveHostSession: () => ({ sessionId: options.invocationId ?? options.hostSessionId ?? '' }),
+        requireExactResume: !scopedMemberTurn,
+        resolveHostSession: () => ({
+          sessionId: options.invocationId ?? options.hostSessionId ?? '',
+          resumeNativeSessionId: scopedMemberTurn ? undefined : options.sessionId,
+        }),
       });
+      const instance = scopedMemberTurn ? undefined : { bridge, lifetime: new AbortController() };
+      if (instance) this.activeTurnBridges.add(instance);
+      const turnOptions = instance
+        ? {
+            ...options,
+            signal: AbortSignal.any([instance.lifetime.signal, ...(options.signal ? [options.signal] : [])]),
+          }
+        : options;
       try {
         yield* typeof prompt === 'string'
-          ? bridge.invoke(prompt, options)
-          : bridge.invokeWithContinuityPreflight(prompt, options);
+          ? bridge.invoke(prompt, turnOptions)
+          : bridge.invokeWithContinuityPreflight(prompt, turnOptions);
       } finally {
-        await bridge.releaseAll('scoped_member_turn_ended');
+        if (instance)
+          await this.releaseBridge(instance, 'provider_turn_ended').finally(() =>
+            this.activeTurnBridges.delete(instance),
+          );
+        else await bridge.releaseAll('scoped_member_turn_ended');
       }
       return;
     }
@@ -268,8 +301,10 @@ export class RegisteredSessionAgentService implements AgentService {
         }),
       };
       this.cached = cached;
-      previous?.lifetime.abort();
-      await previous?.bridge.releaseAll('implementation_replaced');
+      if (previous) {
+        previous.lifetime.abort();
+        await this.releaseBridge(previous, 'implementation_replaced');
+      }
     }
     if (cached.lifetime.signal.aborted) {
       yield {

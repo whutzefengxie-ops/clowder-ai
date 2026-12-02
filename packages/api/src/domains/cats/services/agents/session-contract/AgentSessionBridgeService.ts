@@ -21,6 +21,7 @@ interface BridgeInput {
     ctx: { sessionId: string },
   ): void | Promise<void>;
   passHostOptions?: boolean;
+  requireExactResume?: boolean;
   resolveInstructions?(options: InvokeOptions): Promise<string>;
   metadata?: { provider: string; model: string };
   log?: { info(...a: unknown[]): void; warn(...a: unknown[]): void };
@@ -94,6 +95,7 @@ export class AgentSessionBridgeService implements Service.AgentService {
     host: BridgeHostSession,
     options: InvokeOptions,
     signal: AbortSignal,
+    requireExactResume: boolean,
   ): Promise<Contract.OpenSessionResult> {
     const instructions = this.input.resolveInstructions
       ? await this.input.resolveInstructions(options)
@@ -140,10 +142,7 @@ export class AgentSessionBridgeService implements Service.AgentService {
             ? {
                 resume: {
                   nativeSessionId: previousSessionId,
-                  onUnavailable:
-                    provider.revalidateInstructions && options.requireExactResume
-                      ? ('fail' as const)
-                      : ('start_new' as const),
+                  onUnavailable: requireExactResume ? ('fail' as const) : ('start_new' as const),
                 },
               }
             : {}),
@@ -275,11 +274,13 @@ export class AgentSessionBridgeService implements Service.AgentService {
     if (!options) throw new SessionFailure('host_session_unavailable');
     if (!options.invocationId) throw new SessionFailure('invocation_id_missing');
     const host = this.input.resolveHostSession(options);
-    const session = await this.open(host, options, signal);
+    const requireExactResume =
+      this.input.requireExactResume === true ||
+      Boolean(this.input.provider.revalidateInstructions && options.requireExactResume);
+    const session = await this.open(host, options, signal, requireExactResume);
     if (!session.ok) throw new SessionFailure(session.code, session.reason);
     if (
-      this.input.provider.revalidateInstructions &&
-      options.requireExactResume &&
+      requireExactResume &&
       host.resumeNativeSessionId &&
       (session.binding.state !== 'bound' || session.binding.nativeSessionId !== host.resumeNativeSessionId)
     )
