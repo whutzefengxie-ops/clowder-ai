@@ -639,9 +639,24 @@ class ServiceManager {
   }
 
   async _checkRedisListener(port, dataDir, previousPort = false) {
-    const id = port === this.redisPort && startupIds.get(this.procs.redis);
+    const child = port === this.redisPort && this.procs.redis;
+    const id = child && startupIds.get(child);
     const bundled = path.join(this.root, '.cat-cafe', 'redis', 'windows', 'redis-server.exe');
-    const disposition = await this._probeRedisListener(port, dataDir, this._protectedRedisDirectory, id, bundled);
+    const deadline = Date.now() + MAX_WAIT_MS;
+    let disposition;
+    let waitingForLoad = false;
+    do {
+      this.startupAbort?.signal.throwIfAborted();
+      disposition = await this._probeRedisListener(port, dataDir, this._protectedRedisDirectory, id, bundled);
+      if (disposition !== 'loading' || !id || this.procs.redis !== child || child.exitCode !== null || child.signalCode)
+        break;
+      // The new child's port can accept connections before Redis finishes replaying its AOF.
+      // Only a subsequent directory and startup-token match can authorize this listener.
+      if (!waitingForLoad) this.onStatus('Redis 正在加载持久化数据…');
+      waitingForLoad = true;
+      await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+    } while (Date.now() < deadline);
+    this.startupAbort?.signal.throwIfAborted();
     if (disposition === 'owned') return;
     if (disposition === 'external' || disposition === 'other') {
       if (previousPort) return;
@@ -651,9 +666,11 @@ class ServiceManager {
     const reason =
       disposition === 'same'
         ? '已有 Redis 正在使用本实例数据目录，无法确认由当前桌面管理。请切换到已有窗口，或正常关闭原实例后再重启。'
-        : disposition === 'protected'
-          ? 'Redis 需要授权，无法确认其数据目录。请先核实占用端口的实例，再正常关闭或更改其端口。'
-          : '无法确认占用方的数据目录和实例归属。请先核实原服务，再重新启动。';
+        : disposition === 'loading' && waitingForLoad && Date.now() >= deadline
+          ? 'Redis 在启动等待时间内未完成持久化数据加载。请查看 Redis 日志并重试。'
+          : disposition === 'protected'
+            ? 'Redis 需要授权，无法确认其数据目录。请先核实占用端口的实例，再正常关闭或更改其端口。'
+            : '无法确认占用方的数据目录和实例归属。请先核实原服务，再重新启动。';
     this.onStartupService?.('Redis', 'failed', reason);
     throw Object.assign(new Error(`Redis · 端口 ${port}：${reason}`), { failedService: 'redis' });
   }
@@ -763,6 +780,7 @@ class ServiceManager {
       throw fail('start_failed');
     }
     await this._checkRedisListener(this.redisPort, redisDataDir);
+    this.onStatus(`Redis ready on port ${this.redisPort}`);
   }
 
   /** Memory store is reachable only through an explicit decision, never through a failure branch. */
@@ -1078,10 +1096,7 @@ class ServiceManager {
       this.startupAbort?.signal.throwIfAborted();
       const open = await this._isPortOpen(port);
       this.startupAbort?.signal.throwIfAborted();
-      if (open) {
-        this.onStatus(`${label} ready on port ${port}`);
-        return true;
-      }
+      if (open) return true;
       if (Date.now() < earlyCheckDeadline) {
         const proc = this.procs[procName];
         if (proc && proc.exitCode !== null) {

@@ -45,9 +45,48 @@ test('a listener that becomes ready after a failed spawn still needs ownership v
   await assert.rejects(manager._startRedis(path.join(root, 'ours')), (e) => e.conflictingPorts?.[0] === 'redisPort');
 });
 
+for (const identity of ['owned', 'different startup token']) {
+  test('an AOF-loading Redis must prove its directory and startup token before use: ' + identity, async (t) => {
+    const dataRoot = fs.mkdtempSync(path.join(root, 'loading-'));
+    const redisDir = path.join(dataRoot, 'data', 'redis');
+    fs.mkdirSync(redisDir, { recursive: true });
+    let started = false;
+    let startupId;
+    const commands = [];
+    const listener = net.createServer((socket) => {
+      socket.on('data', (data) => {
+        const cmd = data.toString().trim();
+        commands.push(cmd);
+        if (commands.length === 1) return socket.write('-LOADING Redis is loading the dataset in memory\r\n');
+        if (cmd === 'PING') return socket.write('+PONG\r\n');
+        const field = cmd.slice('CONFIG GET '.length);
+        const value = field === 'dir' ? redisDir : identity === 'owned' ? startupId : 'other-desktop';
+        socket.write('*2\r\n$' + field.length + '\r\n' + field + '\r\n$' + Buffer.byteLength(value) + '\r\n' + value + '\r\n');
+      });
+    });
+    listener.listen(0, '127.0.0.1');
+    await once(listener, 'listening');
+    t.after(() => new Promise((done) => listener.close(done)));
+    const manager = new ServiceManager(root, { apiPort: 1, frontendPort: 2, redisPort: listener.address().port });
+    manager._isPortOpen = async () => started;
+    manager._commandExists = async () => true;
+    manager._startProcess = (_name, _cmd, args) => {
+      startupId = args[args.indexOf('--syslog-ident') + 1];
+      manager.procs.redis = { exitCode: null, signalCode: null, pid: process.pid };
+      started = true;
+    };
+    const run = manager._startRedis(dataRoot);
+    if (identity === 'owned') await run;
+    else await assert.rejects(run, /已有 Redis 正在使用本实例数据目录/);
+    assert.deepEqual(commands, ['PING', 'PING', 'CONFIG GET dir', 'CONFIG GET syslog-ident']);
+    assert.equal(manager.memoryMode, false);
+  });
+}
+
 for (const [kind, dir, expected] of [
   ['PONG external', other, 'move'],
   ['PONG same directory', own, 'block'],
+  ['existing loading listener', undefined, 'block'],
   ['protected unverifiable', undefined, 'block'],
   ['protected external startup directory', other, 'move'],
   ['protected same directory', own, 'block'],
@@ -58,7 +97,8 @@ for (const [kind, dir, expected] of [
       socket.on('data', (chunk) => {
         const cmd = chunk.toString().trim();
         commands.push(cmd);
-        if (cmd === 'PING')
+        if (cmd === 'PING' && kind === 'existing loading listener') socket.write('-LOADING Redis is loading the dataset in memory\r\n');
+        else if (cmd === 'PING')
           socket.write(kind.startsWith('PONG') ? '+PONG\r\n' : '-NOAUTH Authentication required.\r\n');
         else if (cmd === 'CONFIG GET dir') {
           socket.write('*2\r\n$3\r\ndir\r\n$' + Buffer.byteLength(dir || '') + '\r\n' + (dir || '') + '\r\n');
@@ -79,5 +119,6 @@ for (const [kind, dir, expected] of [
     assert.equal(manager.memoryMode, false);
     assert.deepEqual(manager.procs, {});
     assert.ok(commands.every((command) => command === 'PING' || command === 'CONFIG GET dir'));
+    if (kind === 'existing loading listener') assert.deepEqual(commands, ['PING']);
   });
 }

@@ -103,6 +103,7 @@ async function probeRedisListener(
       reply = Buffer.concat([reply, chunk]);
       const text = reply.toString('utf8');
       if (!text.includes('\r\n')) return;
+      if (/^-LOADING\b/.test(text)) return finish({ kind: 'loading' });
       if (!field && /^\+PONG\r\n/.test(text)) {
         field = 'dir';
         reply = Buffer.alloc(0);
