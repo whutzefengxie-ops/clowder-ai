@@ -15,12 +15,14 @@ import { InMemoryContextEpochStore } from '../src/domains/cats/services/stores/p
 import { SessionChainStore } from '../src/domains/cats/services/stores/ports/SessionChainStore.js';
 import { ThreadStore } from '../src/domains/cats/services/stores/ports/ThreadStore.js';
 import type { AgentMessage, AgentServiceOptions } from '../src/domains/cats/services/types.js';
+import { openCodeV2CanaryRoleRef } from '../src/domains/plugin/declared/agent-adapter-native/opencode-run-json-role.js';
 
 for (const [id, config] of Object.entries(toAllCatConfigs(loadCatConfig('../../cat-template.json'))))
   if (!catRegistry.has(id)) catRegistry.register(id, config);
 const openCodeRef = 'plugin:official.agent-opencode/opencode';
 const bindings = {
   cli: { clientId: 'opencode', carrier: 'cli' },
+  defaultPlugin: { clientId: 'opencode', carrier: 'cli', agentProvider: undefined, configurationSource: 'native_tool' },
   opencode: { clientId: 'opencode', carrier: 'acp', agentProvider: openCodeRef },
   nested: { clientId: 'opencode', carrier: 'acp', agentProvider: undefined },
   cleared: { clientId: 'opencode', carrier: 'acp', agentProvider: null },
@@ -121,6 +123,9 @@ async function run(
     contextEpochOwner: new ContextEpochOwner(new InMemoryContextEpochStore()),
   } as unknown as InvocationDeps;
   const service = {
+    ...(binding === 'defaultPlugin'
+      ? { implementationSnapshot: () => ({ key: openCodeV2CanaryRoleRef, generation: 'isolated-fixture' }) }
+      : {}),
     l0CompilerFn: async ({ outPath }: { outPath?: string }) => {
       if (outPath) writeFileSync(outPath, 'Current test identity');
       return 'Current test identity';
@@ -223,6 +228,27 @@ for (const workspace of ['different', 'unknown'] as const) {
     );
   });
 }
+
+test('the effective default Run JSON adapter uses the old ID only in the owning workspace', async () => {
+  const accepted = await run(false, 'same', { binding: 'defaultPlugin' });
+  assert.deepEqual(
+    accepted.inputs.map((input) => [input.sessionId, input.requireExactResume]),
+    [['ses_original', true]],
+  );
+  assert.equal(accepted.originalId, 'ses_original');
+  const wrongWorkspace = await run(false, 'different', { binding: 'defaultPlugin' });
+  assert.equal(wrongWorkspace.inputs.length, 0);
+  assert.equal(wrongWorkspace.deletes, 0);
+  assert.equal(wrongWorkspace.originalId, 'ses_original');
+  const missingId = await run(false, 'same', { binding: 'defaultPlugin', failure: 'missing' });
+  assert.deepEqual(
+    missingId.inputs.map((input) => input.sessionId),
+    ['ses_original'],
+  );
+  assert.equal(missingId.deletes, 0);
+  assert.equal(missingId.originalId, 'ses_original');
+  assert.equal(missingId.fresh, null);
+});
 
 test('the saved OpenCode ACP binding sends an ordinary old ID with exact resume in the original workspace', async () => {
   const result = await run(false, 'same', { binding: 'opencode' });

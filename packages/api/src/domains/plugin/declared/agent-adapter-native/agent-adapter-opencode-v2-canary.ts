@@ -3,7 +3,7 @@ import { createReadStream, existsSync } from 'node:fs';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { type CatConfig, catRegistry } from '@cat-cafe/shared';
+import { catRegistry } from '@cat-cafe/shared';
 import type { AgentAdapterNativeRuntime } from '@clowder-ai/agent-contract';
 import { isCatAvailable } from '../../../../config/cat-config-loader.js';
 import { resolveCliCommand } from '../../../../utils/cli-resolve.js';
@@ -20,9 +20,18 @@ import { agentAdapterOpenResultSchema } from '../agent-adapter-session-wire.js';
 import type { ResolveAgentAdapterV2Transport } from '../agent-adapter-v2-access.js';
 import type { AgentAdapterV2HostContext } from '../agent-adapter-v2-session-provider.js';
 import { launchWindowsAgentAdapterProcess } from './agent-adapter-claude-v2-process.js';
+import {
+  type OpenCodeRunJsonRole,
+  openCodeDataAuthority,
+  openCodeV2CanaryRole,
+  openCodeV2CanaryRoleRef,
+  supportsOpenCodeRunJsonRole,
+  usesDefaultOpenCodeRunJson,
+} from './opencode-run-json-role.js';
 
-const pluginId = 'local.agent-opencode-run-json-candidate';
-const contributionId = 'opencode-run-json';
+export { openCodeV2CanaryRoleRef } from './opencode-run-json-role.js';
+
+const { pluginId, contributionId } = openCodeV2CanaryRole;
 const packageName = '@clowder-ai/agent-opencode-run-json-candidate';
 const version = '0.1.0-alpha.1';
 const contractVersion = '0.4.0-candidate.2';
@@ -30,33 +39,11 @@ const packageDigest = 'sha512-TL49D8APoD4fGpUW21dXrP37S9THNCbCikYNLnNm0nlrj6CU/j
 const cliDigest = 'fe1f4ea81aae4936aa0c0a8f83c921fe8284aedc50ab23e64c987e2c65b00f1a';
 const operations = ['describe', 'detect', 'openSession', 'startTurn', 'cancel', 'release'];
 const nativeId = /^ses_[a-zA-Z0-9]+$/;
-const incompatibleEnv = [
-  'OPENCODE_DB',
-  'OPENCODE_CONFIG',
-  'OPENCODE_CONFIG_DIR',
-  'OPENCODE_CONFIG_CONTENT',
-  'OPENCODE_PERMISSION',
-];
 const resumeUnavailable = {
   ok: false,
   code: 'resume_unavailable',
   reason: 'Exact OpenCode session is unavailable',
 } as const;
-export const openCodeV2CanaryRoleRef = `plugin:${pluginId}/${contributionId}` as const;
-
-type Role = Pick<
-  CatConfig,
-  | 'clientId'
-  | 'carrier'
-  | 'agentProvider'
-  | 'configurationSource'
-  | 'accountBindingMode'
-  | 'accountRef'
-  | 'mcpSupport'
-  | 'env'
-  | 'cliConfigArgs'
-  | 'cli'
->;
 type OpenCodeLaunch = NonNullable<AgentAdapterV2HostContext['nativeLaunch']> & { openCodeInstructionsConfig?: string };
 type OpenProcess = NonNullable<AgentAdapterNativeRuntime['openProcess']>;
 
@@ -80,7 +67,7 @@ async function resolvePinnedExecutable(signal: AbortSignal) {
 
 interface Dependencies {
   readEnvironment(): NodeJS.ProcessEnv;
-  readRole(catId: string): Role | undefined;
+  readRole(catId: string): OpenCodeRunJsonRole | undefined;
   inspectResume: typeof readOpenCodeImport;
   resolveExecutable: typeof resolvePinnedExecutable;
   probe: typeof probeOpenCodeAutoApproveSupport;
@@ -97,18 +84,12 @@ const defaults: Dependencies = {
 function assertRole(catId: string, deps: Dependencies) {
   const role = deps.readRole(catId);
   if (
-    role?.agentProvider !== openCodeV2CanaryRoleRef ||
-    role.clientId !== 'opencode' ||
-    role.carrier !== 'cli' ||
-    role.configurationSource !== 'native_tool' ||
-    role.mcpSupport !== false ||
-    role.accountRef ||
-    role.accountBindingMode === 'override' ||
-    role.cliConfigArgs?.length ||
-    Object.keys(role.env ?? {}).length ||
-    (role.cli && role.cli.command !== 'opencode')
+    !role ||
+    !(role.agentProvider === openCodeV2CanaryRoleRef
+      ? supportsOpenCodeRunJsonRole(role)
+      : usesDefaultOpenCodeRunJson(role, deps.readEnvironment()))
   )
-    rejected('saved role is not an active OpenCode canary');
+    rejected('role is not an active OpenCode canary');
 }
 
 async function readScope(
@@ -140,15 +121,23 @@ async function readScope(
     rejected('frozen execution coordinates unavailable');
 
   assertRole(launch.catId, deps);
-  const env = deps.readEnvironment();
-  if (!env.XDG_DATA_HOME || !isAbsolute(env.XDG_DATA_HOME) || incompatibleEnv.some((key) => env[key]))
-    rejected('native data authority is ambiguous');
-  const [cwd, project, dataHome, config] = await Promise.all([
+  const authority = openCodeDataAuthority(deps.readEnvironment());
+  if (!authority) rejected('native data authority is ambiguous');
+  const [cwd, project, root, config] = await Promise.all([
     realpath(launch.workingDirectory),
     realpath(launch.projectRoot),
-    realpath(env.XDG_DATA_HOME),
+    realpath(authority.root),
     realpath(launch.openCodeInstructionsConfig),
   ]).catch(() => rejected('physical execution paths unavailable'));
+  let dataHome = root;
+  for (const part of authority.parts) {
+    dataHome = join(dataHome, part);
+    const info = await lstat(dataHome).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') rejected('native data directory is unavailable');
+    });
+    if (info && (!info.isDirectory() || relative(dataHome, await realpath(dataHome))))
+      rejected('native state path is unsafe');
+  }
   const catPart = launch.catId.replace(/[^a-zA-Z0-9._-]+/g, '-');
   const invocationPart = context.invocationId.replace(/[^a-zA-Z0-9._-]+/g, '-');
   const expectedConfig = join(project, '.cat-cafe', `oc-config-${catPart}-${invocationPart}`, 'opencode.json');

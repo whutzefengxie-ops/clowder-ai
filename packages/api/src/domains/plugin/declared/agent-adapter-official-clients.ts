@@ -2,6 +2,11 @@ import type { CatConfig } from '@cat-cafe/shared';
 import type { SessionImplementationRef } from '../../cats/services/agents/session-contract/implementation-registry.js';
 import { resolveMemberSessionRef } from '../../cats/services/agents/session-contract/plugin-agent-provider.js';
 import type { PluginPackageProvenance } from '../host-inventory/types.js';
+import {
+  type OpenCodeRunJsonRole,
+  openCodeV2CanaryRole,
+  usesDefaultOpenCodeRunJson,
+} from './agent-adapter-native/opencode-run-json-role.js';
 
 export const officialDshClient = {
   pluginId: 'official.agent-dsh',
@@ -24,14 +29,16 @@ export const scopedCodexExecDigest =
 export const claudeAdapterRef = 'plugin:official.agent-claude-code/claude-code';
 export const kimiAdapter = { pluginId: 'official.agent-kimi', contributionId: 'kimi' } as const;
 export const kimiAdapterRef = `plugin:${kimiAdapter.pluginId}/${kimiAdapter.contributionId}` as const;
-/** The native Kimi carrier now belongs to its adapter. The saved member is unchanged. */
+/** Resolve execution ownership without mutating the saved member or consulting plugin readiness. */
 export function resolveRuntimeMemberSessionRef(
-  member: Pick<CatConfig, 'clientId' | 'carrier' | 'agentProvider'>,
+  member: Pick<CatConfig, 'clientId' | 'carrier' | 'agentProvider'> & Partial<OpenCodeRunJsonRole>,
   legacy?: SessionImplementationRef,
   nested?: unknown,
 ): SessionImplementationRef | undefined {
   const saved = resolveMemberSessionRef(member.agentProvider, legacy, nested);
-  return saved ?? (member.clientId === 'kimi' && member.carrier !== 'acp' ? kimiAdapter : undefined);
+  if (saved !== undefined) return saved;
+  if (member.clientId === 'kimi' && member.carrier !== 'acp') return kimiAdapter;
+  if (nested === undefined && usesDefaultOpenCodeRunJson(member)) return openCodeV2CanaryRole;
 }
 
 // Exact Owner-installed archives approved for local use before catalog release.

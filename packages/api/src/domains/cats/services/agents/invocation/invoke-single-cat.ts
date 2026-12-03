@@ -9,6 +9,7 @@ import type {
   ContextSourceIngress,
 } from '../../../../memory/cue/ContextSourceAdmission.js';
 import { ContextSourceWorkBudget } from '../../../../memory/cue/ContextSourceWorkBudget.js';
+import { agyAdapterRef } from '../../../../plugin/declared/agent-adapter-official-clients.js';
 import { sessionCacheRuntimeKey } from '../../session/cache/session-cache-runtime.js';
 import { observeSessionCache } from '../../session/cache/session-cache-warmth.js';
 import { captureInvocationL0Input, type OpeningCapsuleReader } from '../providers/l0-input-capture.js';
@@ -21,7 +22,6 @@ import {
   changedHostExecutionBoundary,
   resolveCodexImportedHistory,
 } from './host-execution-boundary.js';
-import { agyAdapterRef } from '../../../../plugin/declared/agent-adapter-official-clients.js';
 import { findSleepInterruption } from './host-sleep/HostSleepEvidence.js';
 import { InvocationServiceScope } from './invocation-service-scope.js';
 import {
@@ -146,6 +146,7 @@ import {
   type AsrPersonMemoryPresentationEnvelope,
   type AsrPersonMemoryPresentationReceipt,
 } from '../../../../memory/people/AsrPersonMemoryOpportunityPromptService.js';
+import { openCodeV2CanaryRoleRef } from '../../../../plugin/declared/agent-adapter-native/opencode-run-json-role.js';
 import {
   classifyRoutingDispatchFailure,
   type RoutingDispatchFailureClass,
@@ -1773,6 +1774,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
       : params.toolExecutionPolicy;
   const scopedMemberLaunch = captureScopedMemberLaunch(params, frozenExecutionBinding.workspace.workingDirectory);
   const isScopedMember = scopedMemberLaunch !== undefined;
+  const usesOpenCodeRunJson = !isScopedMember && frozenExecutionBinding.implementation?.key === openCodeV2CanaryRoleRef;
   await scopedMemberLaunch?.assertCurrent();
   const isAgyNative = usesAgyNativeCarrier(service);
   assertToolExecutionPolicySupported(service, effectiveToolExecutionPolicy);
@@ -2539,7 +2541,10 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
           child.userStopRequestedAt !== undefined ||
           callerSignal?.reason === 'user_cancel' ||
           callerSignal?.reason === 'cancel_all';
-        const persist = async <T>(step: string, write: (child: TurnExecutionRecord) => Promise<T>): Promise<T | null> => {
+        const persist = async <T>(
+          step: string,
+          write: (child: TurnExecutionRecord) => Promise<T>,
+        ): Promise<T | null> => {
           const child = await readOriginalChild();
           if (!child) return null;
           try {
@@ -3093,7 +3098,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
             // only repeated restore failures indicate a toxic session.
             const MAX_CONSECUTIVE_FAILURES = 3;
             const isOverflow = (activeRec.consecutiveRestoreFailures ?? 0) >= MAX_CONSECUTIVE_FAILURES;
-            if (isOverflow && deps.sessionSealer) {
+            if (isOverflow && deps.sessionSealer && !usesOpenCodeRunJson) {
               let sealOk = false;
               try {
                 const result = await preflightRace(
@@ -3123,6 +3128,8 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
           }
         }
       } catch {
+        if (usesOpenCodeRunJson && sessionId)
+          throw new Error('Cannot verify the existing OpenCode session; no replacement session was created.');
         // R9 P1: Fail-closed — if chain store read fails, discard sessionId.
         // Rationale: requestSeal accepted = hard seal boundary. When we can't
         // verify chain state, it's safer to start fresh than risk --resume
@@ -3290,15 +3297,14 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
 
     const catConfig = frozenExecutionBinding.catConfig;
     const provider = catConfig?.clientId;
-    const usesSavedOpenCodePlugin =
-      !isScopedMember &&
-      catConfig?.clientId === 'opencode' &&
-      ((catConfig.carrier === 'acp' &&
+    const usesRegisteredOpenCode =
+      usesOpenCodeRunJson ||
+      (!isScopedMember &&
+        catConfig?.clientId === 'opencode' &&
+        catConfig.carrier === 'acp' &&
         (catConfig.agentProvider === undefined
           ? frozenExecutionBinding.registeredAcpLaunch?.config.agentProvider
-          : catConfig.agentProvider) === 'plugin:official.agent-opencode/opencode') ||
-        (catConfig.carrier === 'cli' &&
-          catConfig.agentProvider === 'plugin:local.agent-opencode-run-json-candidate/opencode-run-json'));
+          : catConfig.agentProvider) === 'plugin:official.agent-opencode/opencode');
     let firstReplyNamingInstruction = '';
     const { workingDirectory, threadProjectPath } = frozenExecutionBinding.workspace;
     const hostExecutionBoundary = frozenExecutionBinding.hostExecutionBoundary;
@@ -3367,7 +3373,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
           }
         : {};
     const hasSessionWorkspaceBinding = 'workspaceFingerprint' in sessionWorkspaceBinding;
-    if (provider === 'opencode' && sessionId && (workingDirectory || usesSavedOpenCodePlugin)) {
+    if (provider === 'opencode' && sessionId && (workingDirectory || usesRegisteredOpenCode)) {
       const requestedSessionId = sessionId;
       const storedWorkspaceFingerprint = getStoredSessionWorkspaceFingerprint(activeSessionRecordForResume);
       const currentWorkspaceFingerprint = workingDirectory
@@ -3381,7 +3387,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
         const reason =
           storedWorkspaceFingerprint && currentWorkspaceFingerprint ? 'workspace_mismatch' : 'workspace_unknown';
         const imported = activeSessionRecordForResume?.externalImport?.cliSessionId === requestedSessionId;
-        if (imported || usesSavedOpenCodePlugin) {
+        if (imported || usesRegisteredOpenCode) {
           throw new Error(
             `Cannot resume the ${imported ? 'imported' : 'saved'} OpenCode session in a different or unknown workspace. Restore its original project and binding before retrying; no replacement session was created.`,
           );
@@ -4451,9 +4457,8 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
       previousNativeBinding?.carrier === 'agy_acp' &&
       previousNativeBinding.cliSessionId === sessionId &&
       previousNativeBinding.agentName === `cat-cafe-${catId}`;
-    const exactResumeId = requiresImportedHistory || usesSavedOpenCodePlugin || usesRegisteredAgyRecovery
-      ? sessionId
-      : undefined;
+    const exactResumeId =
+      requiresImportedHistory || usesRegisteredOpenCode || usesRegisteredAgyRecovery ? sessionId : undefined;
     const codexImportedHistory = resolveCodexImportedHistory(
       activeSessionRecordForResume,
       hostExecutionBoundary,

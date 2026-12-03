@@ -45,31 +45,35 @@ const model = 'qa/fixture';
 const nativeId = 'ses_realFixture1';
 const signal = new AbortController().signal;
 
-async function fixture() {
+async function fixture({ ambient = false, existing = true } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'opencv2-')));
   const cwd = join(root, 'project');
-  const xdg = join(root, 'data');
+  const profile = join(root, 'profile');
+  const xdg = ambient ? join(profile, '.local', 'share') : join(root, 'data');
   const database = join(xdg, 'opencode', 'opencode.db');
   const config = join(root, '.cat-cafe', 'oc-config-fixture-cat-fixture-turn', 'opencode.json');
   await Promise.all([
     mkdir(cwd),
-    mkdir(join(xdg, 'opencode'), { recursive: true }),
+    ...(ambient ? [mkdir(profile, { recursive: true })] : []),
+    ...(existing ? [mkdir(join(xdg, 'opencode'), { recursive: true })] : []),
     mkdir(dirname(config), { recursive: true }),
   ]);
   const instructions = join(dirname(config), 'system-prompt-l0.md');
   await writeFile(instructions, 'Frozen QA role instructions.');
   await writeFile(config, JSON.stringify({ instructions: [instructions, join(root, 'OPENCODE.md')] }));
-  const sqlite = new DatabaseSync(database);
-  sqlite.exec('CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_updated INTEGER, parent_id TEXT)');
-  sqlite.prepare('INSERT INTO session_v2 VALUES (?, ?, ?, NULL)').run(nativeId, cwd, 42);
-  sqlite.close();
+  if (existing) {
+    const sqlite = new DatabaseSync(database);
+    sqlite.exec('CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_updated INTEGER, parent_id TEXT)');
+    sqlite.prepare('INSERT INTO session_v2 VALUES (?, ?, ?, NULL)').run(nativeId, cwd, 42);
+    sqlite.close();
+  }
   const calls = [];
   const probes = [];
   const launches = [];
   const prepared = [];
-  let currentRole = role;
+  let currentRole = ambient ? { ...role, agentProvider: undefined, defaultModel: model } : role;
   let probe = { standalone: true, approvalFlag: '--auto', cacheable: true };
-  const env = { XDG_DATA_HOME: xdg };
+  const env = ambient ? { HOME: cwd, USERPROFILE: profile } : { XDG_DATA_HOME: xdg };
   const resolve = createOpenCodeV2CanaryTransport({
     readEnvironment: () => env,
     readRole: () => currentRole,
@@ -328,5 +332,26 @@ test(
     assert.deepEqual(f.calls, []);
     assert.deepEqual(f.probes, []);
     assert.deepEqual(f.launches, []);
+  },
+);
+
+test(
+  'the implicit Windows role uses USERPROFILE when XDG is absent on the first turn and on exact resume',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const first = await fixture({ ambient: true, existing: false });
+    const newBinding = await first.transport('openSession', first.member, signal, first.openContext());
+    assert.deepEqual(newBinding, { ok: true, binding: { state: 'pending_first_input' } });
+    const freshArguments = ['run', '--standalone', '-m', model, '--format', 'json', '--', first.turnParams.prompt];
+    await first.spawnTurn(freshArguments);
+    assert.equal(first.launches[0].env.XDG_DATA_HOME, join(first.env.USERPROFILE, '.local', 'share'));
+    assert.deepEqual(first.launches[0].args, freshArguments.toSpliced(-2, 0, '--auto'));
+
+    const old = await fixture({ ambient: true });
+    const oldBinding = await old.transport('openSession', old.resumeParams(), signal, old.openContext(nativeId));
+    assert.deepEqual(oldBinding, { ok: true, binding: { state: 'bound', nativeSessionId: nativeId } });
+    await old.spawnTurn(old.args);
+    assert.equal(old.launches[0].env.XDG_DATA_HOME, join(old.env.USERPROFILE, '.local', 'share'));
+    assert.ok(old.launches[0].args.includes(nativeId));
   },
 );
