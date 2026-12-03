@@ -1369,6 +1369,7 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
       executionId,
       candidate,
       providerFinalizing,
+      finalizingStopReadFailed,
       request,
     }) => {
       if (candidate.controlSource === 'process_owner' && opts.cliExecutionOwnerService && candidate.invocationId) {
@@ -1382,6 +1383,7 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
           request,
         });
       }
+      if (finalizingStopReadFailed && !providerFinalizing) return { cancelled: false, controlPlaneUnavailable: true };
       if (candidate.controlSource === 'tracker' && invocationTracker.has(threadId, catId)) {
         // Before a provider owns the turn, Stop retires the exact preparation.
         // A Windows finalizer still owns its response and durable Stop receipt.
@@ -1400,8 +1402,8 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
         const childId = candidate.invocationId ?? projectedChildId;
         let abandonedSettled = false;
         let child: TurnExecutionRecord | undefined;
-        let stopIntentPersistenceUnconfirmed = false;
-        if (turns && childId) {
+        let stopIntentPersistenceUnconfirmed = finalizingStopReadFailed === true;
+        if (turns && childId && !stopIntentPersistenceUnconfirmed) {
           try {
             abandonedSettled = await cancelAbandonedWindowsTurns({
               threadId,
@@ -1427,7 +1429,7 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
               if (
                 turn?.parentInvocationId === executionId &&
                 turn.threadId === threadId &&
-                turn.userId === userId &&
+                turn.userId === (providerFinalizing ? (candidate.ownerUserId ?? userId) : userId) &&
                 turn.catId === catId
               ) {
                 // The original child can win its terminal write while the Stop is in flight.
@@ -1457,15 +1459,15 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
           return { cancelled: abandonedSettled, reconciled: abandonedSettled };
         const receipt = stopIntentPersistenceUnconfirmed ? { stopIntentPersistence: 'unconfirmed' as const } : {};
         if (providerFinalizing && !abandonedSettled) {
-          if (!child) return { cancelled: false, controlPlaneUnavailable: true };
-          // The original finalizer still owns its response, session, and Queue reservation.
-          requestWindowsProviderFinalizationStop({
-            executionId,
-            invocationId: child.invocationId,
-            threadId,
-            userId,
-            catId,
-          });
+          const invocationId = child?.invocationId ?? (stopIntentPersistenceUnconfirmed ? childId : undefined);
+          if (!invocationId) return { cancelled: false, controlPlaneUnavailable: true };
+          // The finalizer keeps the original response and reservation until the Job exit is proven.
+          const requested = requestWindowsProviderFinalizationStop(
+            { executionId, invocationId, threadId, userId: candidate.ownerUserId ?? userId, catId },
+            stopIntentPersistenceUnconfirmed,
+          );
+          if (!requested && stopIntentPersistenceUnconfirmed)
+            return { cancelled: false, controlPlaneUnavailable: true };
           return { cancelled: false, cancellationRequested: true, ...receipt };
         }
         const result = cancelTrackedInvocation({ threadId, userId, catId, request });

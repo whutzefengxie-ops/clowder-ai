@@ -190,6 +190,11 @@ for (const kind of [
   'foreground-store-retry',
   'foreground-replacement-store-retry',
   'foreground-stop',
+  'foreground-stop-ledger-read',
+  'foreground-stop-ledger-read-exact',
+  'foreground-stop-ledger-write',
+  'foreground-stop-during-proof-write-ledger-write',
+  'foreground-stop-during-terminal-write-ledger-write',
   'foreground-stop-during-proof-write',
   'foreground-stop-during-proof-write-member-retry',
   'foreground-stop-during-proof-write-member-pending',
@@ -203,8 +208,13 @@ for (const kind of [
   const stopDuringProofWrite = kind.startsWith('foreground-stop-during-proof-write');
   const transientMemberFailure = kind.endsWith('-member-retry');
   const persistentMemberFailure = kind.endsWith('-member-pending');
-  const stopDuringTerminalWrite = kind === 'foreground-stop-during-terminal-write';
-  const foregroundStop = kind === 'foreground-stop' || stopDuringProofWrite || stopDuringTerminalWrite;
+  const stopDuringTerminalWrite = kind.startsWith('foreground-stop-during-terminal-write');
+  const foregroundStop = kind.startsWith('foreground-stop');
+  const stopLedgerFault = kind.startsWith('foreground-stop-ledger-read')
+    ? 'get'
+    : kind.endsWith('-ledger-write')
+      ? 'recordUserStopRequested'
+      : undefined;
   const native = kind.startsWith('native') || (kind === 'foreground-stop' && process.platform === 'win32');
   const betweenChecks = kind.endsWith('-between');
   const foregroundProof = kind.startsWith('foreground') && !foregroundStop;
@@ -569,16 +579,46 @@ for (const kind of [
           releaseProof.resolve();
           await (stopDuringTerminalWrite ? successWriting.promise : proofWriting.promise);
         }
+        let injectedStopError = false;
+        const originalStopOperation = stopLedgerFault && turns[stopLedgerFault].bind(turns);
+        if (stopLedgerFault) {
+          turns[stopLedgerFault] = (id, ...args) => {
+            if (id === childId && !injectedStopError) {
+              injectedStopError = true;
+              throw new Error('one Stop ledger failure');
+            }
+            return originalStopOperation(id, ...args);
+          };
+        }
         const stop = await h.app.inject({
           method: 'POST',
           url: `/api/threads/${threadId}/executions/live/inv-1/cancel`,
           headers: { 'x-cat-cafe-user': userId },
-          payload: { catId, expectedInvocationId: childId },
+          payload: stopLedgerFault && !kind.endsWith('-exact') ? { catId } : { catId, expectedInvocationId: childId },
         });
+        if (stopLedgerFault) turns[stopLedgerFault] = originalStopOperation;
+        if (stopDuringTerminalWrite && stopLedgerFault) {
+          assert.equal(injectedStopError, true);
+          assert.equal(stop.statusCode, 503, stop.body);
+          assert.equal(turns.get(childId).userStopRequestedAt, undefined);
+          assert.equal(h.tracker.getController(threadId, catId).signal.aborted, false);
+          allowSuccessWrite.resolve();
+          await waitFor(() => turns.get(childId)?.status === 'succeeded');
+          assert.ok(turns.get(childId).providerTeardownAt);
+          // This router fixture delegates only pending Job replies to the Queue.
+          assert.notEqual(h.store.getById(responseId)?.lifecycle?.status, 'canceled');
+          return;
+        }
         assert.equal(stop.statusCode, 202, stop.body);
         assert.equal(stop.json().cancellationRequested, true);
         assert.equal(stop.json().cancelled, false);
-        assert.ok(turns.get(childId).userStopRequestedAt);
+        if (stopLedgerFault) {
+          assert.equal(injectedStopError, true);
+          assert.equal(stop.json().stopIntentPersistence, 'unconfirmed');
+          assert.equal(turns.get(childId).userStopRequestedAt, undefined);
+        } else {
+          assert.ok(turns.get(childId).userStopRequestedAt);
+        }
         assert.equal(h.tracker.getController(threadId, catId).signal.aborted, false);
         assert.equal(h.store.getById(responseId).lifecycle.status, 'processing');
         assert.equal(h.processor.hasProcessingSlotReservation(threadId, catId, 'inv-1'), true);
