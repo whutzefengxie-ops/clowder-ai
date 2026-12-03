@@ -19,7 +19,7 @@ writeFileSync(join(stubBinDir, 'kimi-cli'), '#!/bin/sh\nexit 1\n', { mode: 0o755
 process.env.PATH = `${stubBinDir}${delimiter}${process.env.PATH}`;
 
 const { KimiAgentService, resolveKimiEffortLevel } = await import(
-  '../dist/domains/cats/services/agents/providers/KimiAgentService.js'
+  './fixtures/legacy/KimiAgentService.mjs'
 );
 const { invalidateCliCommand } = await import('../dist/utils/cli-resolve.js');
 const { captureMemberExecutionPreferences } = await import(

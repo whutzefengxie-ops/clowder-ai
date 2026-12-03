@@ -1,10 +1,13 @@
 import type { ActiveExecutionProjection, BacklogItem } from '@cat-cafe/shared';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { useWorkspace } from '@/hooks/useWorkspace';
 import { activeExecutionKey, useActiveExecutionStore } from '@/stores/activeExecutionStore';
 import { useChatStore } from '@/stores/chatStore';
+import { useSidebarProjectionStore } from '@/stores/sidebarProjectionStore';
 import { apiFetch } from '@/utils/api-client';
+import { markApiGetGeneration } from '@/utils/api-get-generation';
+import { API_HTTP_RECOVERED, observeApiSessionOwner } from '@/utils/api-session-identity';
 import { type ProjectBindings, ProjectDataBinding } from '../ProjectDataBinding';
 import { useMemoryBindings } from '../useMemoryBindings';
 import { useSidebarBindings } from '../useSidebarBindings';
@@ -12,43 +15,168 @@ import { useWorkbenchBindings } from '../useWorkbenchBindings';
 import { fixtureData, fixtureUi } from './chat-fixture';
 import { act, cleanup, renderHook, waitFor } from './hook-host';
 
-vi.mock('@/utils/api-client', () => ({ apiFetch: vi.fn(), API_URL: 'https://api.test' }));
-afterEach(cleanup);
+vi.mock('@/utils/api-client', () => ({ apiFetch: vi.fn(), ensureApiSession: vi.fn(), API_URL: 'https://api.test' }));
+afterEach(async () => {
+  await cleanup();
+  observeApiSessionOwner(null);
+  useSidebarProjectionStore.getState().resetForOwner();
+});
 
-it('pulls the sidebar full list and preferences when needed, not when its host mounts', async () => {
+it('keeps sidebar demand across reconnect and reads once for each demand or identity change', async () => {
   vi.mocked(apiFetch).mockReset();
+  let owner = 'sidebar-original';
+  let generation = 0;
+  observeApiSessionOwner(owner);
   vi.mocked(apiFetch).mockImplementation(async (path) => {
-    if (path === '/api/threads?view=sidebar&scope=startup') return Response.json({ threads: [] });
+    if (path === '/api/threads?view=sidebar&scope=startup') return sidebarResponse([], ++generation);
     if (path === '/api/labels') return Response.json([]);
-    if (path === '/api/config/thread-attention') return Response.json({ groups: [], open: {} });
+    if (path === '/api/config/thread-attention')
+      return Response.json({ groups: [], open: {}, aliases: { default: owner } });
     throw new Error('Unexpected source read: ' + path);
   });
-  const data = fixtureData();
-  let needed: boolean | number = false,
-    commit!: () => void;
-  renderHook(() => {
-    const [, refresh] = useState(0);
-    commit = () => refresh((n) => n + 1);
-    return useSidebarBindings(data, needed);
-  });
+  const data = fixtureData(),
+    ui = fixtureUi();
+  const workspace = {
+    worktreeId: null,
+    worktrees: [],
+    tree: [],
+    file: null,
+    loading: false,
+    error: null,
+  } as unknown as ReturnType<typeof useWorkspace>;
+  let binding!: ProjectBindings;
+  const hook = renderHook(
+    () => {
+      const [needed, setNeeded] = useState<ReadonlySet<string>>(() => new Set());
+      const [readGeneration, setReadGeneration] = useState(1);
+      useEffect(() => {
+        // Same reconnect generation update as PdlAppHost.
+        const advance = () => setReadGeneration((generation) => generation + 1);
+        window.addEventListener('cat-cafe:socket-reconnected', advance);
+        return () => window.removeEventListener('cat-cafe:socket-reconnected', advance);
+      }, []);
+      return { needed, setNeeded, readGeneration };
+    },
+    ({ needed, readGeneration }) => (
+      <ProjectDataBinding
+        data={data}
+        needed={needed}
+        readGeneration={readGeneration}
+        workspace={workspace}
+        fields={ui.f}
+        target={() => 'codex'}
+        ui={ui}
+        changed={(value) => {
+          binding = value;
+        }}
+      />
+    ),
+  );
+  const paths = () => vi.mocked(apiFetch).mock.calls.map(([path]) => path).sort();
+  const sidebarPaths = ['/api/config/thread-attention', '/api/labels', '/api/threads?view=sidebar&scope=startup'];
+  const reconnect = () => window.dispatchEvent(new Event('cat-cafe:socket-reconnected'));
   await act(async () => {});
   expect(apiFetch).not.toHaveBeenCalled();
-  needed = 1;
-  await act(commit);
-  expect(
-    vi
-      .mocked(apiFetch)
-      .mock.calls.map(([path]) => path)
-      .sort(),
-  ).toEqual(['/api/config/thread-attention', '/api/labels', '/api/threads?view=sidebar&scope=startup']);
+  await act(() => hook.result.current.setNeeded(new Set(['sidebar'])));
+  expect(paths()).toEqual(sidebarPaths);
+  expect(binding.sidebarData.owner?.preferences.aliases?.default).toBe(owner);
   vi.mocked(apiFetch).mockClear();
-  await act(commit);
+  await act(reconnect);
+  expect(hook.result.current.readGeneration).toBe(2);
+  expect(paths()).toEqual(sidebarPaths);
+  vi.mocked(apiFetch).mockClear();
+  owner = 'sidebar-next';
+  await act(() => observeApiSessionOwner(owner));
+  expect(paths()).toEqual(sidebarPaths);
+  expect(binding.sidebarData.owner?.preferences.aliases?.default).toBe(owner);
+  vi.mocked(apiFetch).mockClear();
+  await act(() => hook.result.current.setNeeded(new Set()));
+  await act(reconnect);
   expect(apiFetch).not.toHaveBeenCalled();
-  needed = false;
-  await act(commit);
-  needed = 2;
-  await act(commit);
-  expect(apiFetch).toHaveBeenCalledTimes(3);
+  await act(() => hook.result.current.setNeeded(new Set(['sidebar.attention'])));
+  expect(paths()).toEqual(sidebarPaths);
+});
+
+function sidebarResponse(threads: ReturnType<typeof fixtureData>['threads'], generation: number) {
+  const response = Response.json({ threads });
+  markApiGetGeneration(response, generation);
+  return response;
+}
+
+it('exits first-read loading, retries locally, and retains conversations on a failed warm reconnect', async () => {
+  observeApiSessionOwner('sidebar-test-owner');
+  vi.mocked(apiFetch).mockReset();
+  const data = fixtureData();
+  const preferences = new Promise<Response>(() => {});
+  const retry = Promise.withResolvers<Response>();
+  const list = vi
+    .fn()
+    .mockRejectedValueOnce(new Error('first sidebar read timed out'))
+    .mockReturnValueOnce(retry.promise)
+    .mockRejectedValueOnce(new Error('refresh failed'))
+    .mockResolvedValueOnce(sidebarResponse([], 2));
+  vi.mocked(apiFetch).mockImplementation((path, init, options) => {
+    if (path === '/api/threads?view=sidebar&scope=startup') return list(path, init, options);
+    if (path === '/api/config/thread-attention' || path === '/api/labels') return preferences;
+    throw new Error('Unexpected source read: ' + path);
+  });
+  const hook = renderHook(() => useSidebarBindings(data, true));
+  await waitFor(() => expect(hook.result.current.data.readState).toBe('error'));
+  expect(useSidebarProjectionStore.getState().hasCanonicalSnapshot).toBe(false);
+  await act(() => {
+    void hook.result.current.action('sidebarRetry', {});
+  });
+  expect(hook.result.current.data.readState).toBe('error');
+  expect(useSidebarProjectionStore.getState().refreshing).toBe(true);
+  await act(() => retry.resolve(sidebarResponse(data.threads, 1)));
+  expect(hook.result.current.data.readState).toBe('ready');
+  expect(useChatStore.getState().threads).toEqual(data.threads);
+  await act(() => {
+    window.dispatchEvent(new Event('cat-cafe:socket-reconnected'));
+  });
+  await waitFor(() => expect(hook.result.current.data.readState).toBe('stale'));
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(list.mock.lastCall?.[2]).toMatchObject({ afterCurrentGet: true });
+  expect(useChatStore.getState().threads).toEqual(data.threads);
+  await act(async () => {
+    await hook.result.current.action('sidebarRetry', {});
+  });
+  expect(hook.result.current.data.readState).toBe('empty');
+  expect(useChatStore.getState().threads).toEqual([]);
+});
+
+it.each([
+  { label: 'verified HTTP recovery', recovered: true, nextState: 'ready', attempts: 2 },
+  { label: 'a routine first Socket connection', recovered: false, nextState: 'error', attempts: 1 },
+])('handles $label while the first sidebar read is pending', async ({ recovered, nextState, attempts }) => {
+  observeApiSessionOwner('sidebar-test-owner');
+  vi.mocked(apiFetch).mockReset();
+  const data = fixtureData();
+  const first = Promise.withResolvers<Response>();
+  const list = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValueOnce(sidebarResponse(data.threads, 1));
+  vi.mocked(apiFetch).mockImplementation(async (path) => {
+    if (path === '/api/threads?view=sidebar&scope=startup') return list();
+    if (path === '/api/config/thread-attention') return Response.json({ groups: [], open: {} });
+    if (path === '/api/labels') return Response.json([]);
+    throw new Error('Unexpected source read: ' + path);
+  });
+  const hook = renderHook(() => {
+    const [connected, setConnected] = useState(false);
+    return { sidebar: useSidebarBindings(data, true, connected), setConnected };
+  });
+  await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+  await act(() => {
+    if (recovered) window.dispatchEvent(new Event(API_HTTP_RECOVERED));
+    hook.result.current.setConnected(true);
+    window.dispatchEvent(new Event('online'));
+    window.dispatchEvent(new Event('focus'));
+  });
+  expect(list).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    first.reject(new Error('sidebar response timed out'));
+  });
+  await waitFor(() => expect(hook.result.current.sidebar.data.readState).toBe(nextState));
+  expect(list).toHaveBeenCalledTimes(attempts);
 });
 
 it('keeps unopened owners idle through boot and a conversation switch, then reads just the demanded board source', async () => {

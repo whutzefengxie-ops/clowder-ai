@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { catRegistry } from '@cat-cafe/shared';
-import { KimiAgentService } from '../dist/domains/cats/services/agents/providers/KimiAgentService.js';
+import { KimiAgentService } from './fixtures/legacy/KimiAgentService.mjs';
 import { OpenCodeAgentService } from '../dist/domains/cats/services/agents/providers/OpenCodeAgentService.js';
 import { ensureFakeCliOnPath } from './helpers/fake-cli-path.js';
 import {

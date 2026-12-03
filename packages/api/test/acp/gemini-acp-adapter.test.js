@@ -828,6 +828,32 @@ describe('GeminiAcpAdapter', () => {
     assert.equal(captured[setModelIndex].params.value, 'anthropic/claude-opus-4-6');
   });
 
+  it('does not set an ACP model after cancellation while awaiting the active package', async () => {
+    const { pool: p, captured } = createPoolWithAutoRespond();
+    pool = p;
+    const controller = new AbortController();
+    const selectSessionModel = mock.fn(async () => {
+      controller.abort();
+      return { configId: 'model' };
+    });
+    const adapter = new GeminiAcpAdapter({
+      catId: 'gemini',
+      pool,
+      poolKey: TEST_POOL_KEY,
+      projectRoot: '/tmp',
+      sessionModel: 'anthropic/claude-opus-4-6',
+      selectSessionModel,
+    });
+    for await (const _ of adapter.invoke('hello', { signal: controller.signal })) {
+      /* drain */
+    }
+    assert.equal(selectSessionModel.mock.callCount(), 1);
+    assert.equal(
+      captured.some(({ method }) => method === 'session/set_config_option'),
+      false,
+    );
+  });
+
   it('does not set ACP session model when the agent model option does not allow it', async () => {
     const { child, clientStdin, agentStdout, ee } = createMockChild();
     const captured = [];
@@ -1691,6 +1717,302 @@ describe('GeminiAcpAdapter integration', () => {
     assert.ok(done, `Should yield done, got: ${JSON.stringify(messages.map((m) => m.type))}`);
     assert.equal(done.providerTeardown, undefined, 'the final prompt response is this turn stop proof');
   });
+
+  for (const abortBeforeExit of [false, true]) {
+    it(`#2120: a completed ACP turn ${abortBeforeExit ? 'stays unconfirmed if stopped while waiting' : 'settles after its own late exit'}`, async () => {
+      const { child, clientStdin, agentStdout, ee } = createMockChild();
+      let forced;
+      const forcedShutdown = new Promise((resolve) => {
+        forced = resolve;
+      });
+      child.kill = (signal) => {
+        child.killed = true;
+        if (signal === 'SIGKILL') forced();
+        return true;
+      };
+      clientStdin.on('data', (chunk) => {
+        const msg = JSON.parse(chunk.toString());
+        const reply = (payload) => agentStdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, ...payload })}\n`);
+        if (msg.method === 'initialize') {
+          reply({ result: { ...INIT_RESULT, agentCapabilities: { sessionCapabilities: { close: {} } } } });
+        } else if (msg.method === 'session/new') {
+          reply({ result: { sessionId: 'completed-turn' } });
+        } else if (msg.method === 'session/prompt') {
+          agentStdout.write(
+            `${JSON.stringify({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: 'completed-turn',
+                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Original reply' } },
+              },
+            })}\n`,
+          );
+          reply({ result: { stopReason: 'end_turn' } });
+        } else if (msg.method === 'session/close') {
+          reply({ error: { code: -32000, message: 'session cleanup failed' } });
+        }
+      });
+      pool = createPoolWithSpawn(() => child);
+      const adapter = new GeminiAcpAdapter({
+        catId: 'gemini',
+        pool,
+        poolKey: TEST_POOL_KEY,
+        projectRoot: '/tmp',
+        providerName: 'google',
+        modelName: 'gemini-acp',
+      });
+      const controller = new AbortController();
+      const messages = [];
+      const outcome = (async () => {
+        for await (const msg of adapter.invoke('hello', {
+          signal: controller.signal,
+          callbackEnv: { CAT_CAFE_CREDENTIAL_FILE: 'fixture', CAT_CAFE_MCP_TRANSPORT: 'shared' },
+        }))
+          messages.push(msg);
+        return 'done';
+      })().catch((error) => error);
+      await forcedShutdown;
+      try {
+        const waiting = await Promise.race([outcome, new Promise((resolve) => setTimeout(resolve, 1200, 'waiting'))]);
+        assert.equal(waiting, 'waiting', 'the initial exit timeout must not discard the original reply');
+        assert.equal(
+          messages.some((msg) => msg.type === 'done'),
+          false,
+        );
+        if (abortBeforeExit) {
+          controller.abort();
+          assert.match((await outcome).message, /did not exit after forced shutdown/);
+          assert.equal(
+            messages.some((msg) => msg.providerTeardown === 'unconfirmed'),
+            true,
+          );
+        }
+      } finally {
+        ee.emit('exit', null, 'SIGTERM');
+        agentStdout.end();
+        await outcome;
+      }
+      assert.deepEqual(
+        messages.filter((msg) => msg.type === 'text').map((msg) => msg.content),
+        ['Original reply'],
+      );
+      const done = messages.filter((msg) => msg.type === 'done');
+      assert.equal(done.length, abortBeforeExit ? 0 : 1);
+      if (!abortBeforeExit) assert.equal(done[0].providerTeardown, undefined);
+    });
+  }
+
+  for (const outcome of ['exit', 'cancel', 'deadline']) {
+    it(`#2120: ACP admission after an idle retirement handles ${outcome}`, { timeout: 10_000 }, async (t) => {
+      const [oldCarrier, replacement] = [createMockChild(51116), createMockChild(51117)];
+      const idleRetirement = Promise.withResolvers();
+      const forcedShutdown = Promise.withResolvers();
+      oldCarrier.child.kill = (signal) => {
+        if (signal === 'SIGTERM') idleRetirement.resolve();
+        if (signal === 'SIGKILL') forcedShutdown.resolve();
+        return true;
+      };
+      const prompts = [];
+      for (const { clientStdin, agentStdout } of [oldCarrier, replacement]) {
+        clientStdin.on('data', (chunk) => {
+          const message = JSON.parse(chunk.toString());
+          const write = (payload) => agentStdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...payload })}\n`);
+          const reply = (result) => write({ id: message.id, result });
+          if (message.method === 'initialize') reply(INIT_RESULT);
+          if (message.method === 'session/load') reply({ sessionId: message.params.sessionId });
+          if (message.method === 'session/prompt') {
+            prompts.push(message.params);
+            write({
+              method: 'session/update',
+              params: {
+                sessionId: message.params.sessionId,
+                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'One reply' } },
+              },
+            });
+            reply({ stopReason: 'end_turn' });
+          }
+        });
+      }
+      const children = [oldCarrier.child, replacement.child];
+      const spawn = mock.fn(() => children.shift());
+      pool = new AcpProcessPool(
+        { idleTtlMs: 1 },
+        {},
+        () => new AcpClient({ command: 'fixture', args: [], cwd: tmpdir(), spawnFn: spawn }),
+      );
+      const lease = await pool.acquire(TEST_POOL_KEY);
+      pool.rememberSession(TEST_POOL_KEY, 'existing-session', lease);
+      await lease.release();
+      await idleRetirement.promise;
+
+      const adapter = new GeminiAcpAdapter({
+        catId: 'gemini',
+        pool,
+        poolKey: TEST_POOL_KEY,
+        projectRoot: '/tmp',
+        providerName: 'google',
+        modelName: 'gemini-acp',
+      });
+      const cancelled = new AbortController();
+      const deadline = new AbortController();
+      if (outcome === 'deadline') {
+        const timeout = AbortSignal.timeout;
+        t.mock.method(AbortSignal, 'timeout', (ms) => (ms === 120_000 ? deadline.signal : timeout(ms)));
+      }
+      const messages = [];
+      const run = (async () => {
+        for await (const message of adapter.invoke('one original input', {
+          sessionId: 'existing-session',
+          signal: cancelled.signal,
+          callbackEnv: { CAT_CAFE_CREDENTIAL_FILE: 'fixture', CAT_CAFE_MCP_TRANSPORT: 'shared' },
+        }))
+          messages.push(message);
+        return 'finished';
+      })();
+      try {
+        await forcedShutdown.promise;
+        const beforeExit = await Promise.race([run, new Promise((resolve) => setTimeout(resolve, 1_150, 'waiting'))]);
+        assert.equal(
+          beforeExit,
+          'waiting',
+          'the first force-shutdown timeout cannot end or start the waiting invocation',
+        );
+        assert.equal(spawn.mock.callCount(), 1);
+        assert.equal(prompts.length, 0);
+        if (outcome === 'cancel') cancelled.abort(new Error('cancelled while waiting for ACP retirement'));
+        if (outcome === 'deadline') deadline.abort(new DOMException('admission deadline elapsed', 'TimeoutError'));
+        if (outcome !== 'exit') {
+          await run;
+          assert.deepEqual(
+            messages.filter((m) => m.type === 'error').map((m) => m.errorCode),
+            [outcome === 'cancel' ? 'prompt_failure' : 'init_failure'],
+          );
+        }
+      } finally {
+        oldCarrier.ee.emit('exit', null, 'SIGTERM');
+        oldCarrier.agentStdout.end();
+        await run;
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(messages.filter((message) => message.type === 'done').length, 1);
+      if (outcome === 'exit') {
+        assert.equal(spawn.mock.callCount(), 2);
+        assert.equal(prompts.length, 1);
+        assert.equal(prompts[0].sessionId, 'existing-session');
+        assert.deepEqual(
+          messages.filter((message) => message.type === 'text').map((message) => message.content),
+          ['One reply'],
+        );
+      } else {
+        assert.equal(spawn.mock.callCount(), 1, 'clearing the barrier must not replay a finished invocation');
+        assert.equal(prompts.length, 0);
+      }
+    });
+  }
+
+  it(
+    '2b7c001e: two native sessions keep independent leases during a peer retirement',
+    { timeout: 15_000 },
+    async () => {
+      const carrier = createMockChild(24940);
+      const evicted = createMockChild(43036);
+      const replacement = createMockChild(24941);
+      const forced = Promise.withResolvers();
+      const prompt = Promise.withResolvers();
+      const closedSessions = [];
+      evicted.child.kill = (signal) => {
+        if (signal === 'SIGKILL') forced.resolve();
+        return true;
+      };
+      for (const { clientStdin, agentStdout } of [carrier, evicted, replacement]) {
+        clientStdin.on('data', (chunk) => {
+          const msg = JSON.parse(chunk.toString());
+          const write = (payload) => agentStdout.write(JSON.stringify({ jsonrpc: '2.0', ...payload }) + '\n');
+          const reply = (result) => write({ id: msg.id, result });
+          if (msg.method === 'initialize') {
+            reply({
+              ...INIT_RESULT,
+              agentCapabilities: { ...INIT_RESULT.agentCapabilities, sessionCapabilities: { close: {} } },
+            });
+          }
+          if (msg.method === 'session/load') reply({ sessionId: msg.params.sessionId });
+          if (msg.method === 'session/close') {
+            closedSessions.push(msg.params.sessionId);
+            reply({});
+          }
+          if (msg.method === 'session/prompt') {
+            prompt.resolve(() => {
+              write({
+                method: 'session/update',
+                params: {
+                  sessionId: msg.params.sessionId,
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    content: { type: 'text', text: 'original stored output' },
+                  },
+                },
+              });
+              reply({ stopReason: 'end_turn' });
+            });
+          }
+        });
+      }
+      const children = [carrier.child, evicted.child, replacement.child];
+      pool = new AcpProcessPool(
+        { idleTtlMs: 5 },
+        {},
+        () => new AcpClient({ command: 'fixture', args: [], cwd: tmpdir(), spawnFn: () => children.shift() }),
+      );
+      const first = await pool.acquire(TEST_POOL_KEY);
+      pool.rememberSession(TEST_POOL_KEY, 'other-affinity', first);
+      pool.rememberSession(TEST_POOL_KEY, 'storage-original', first);
+      const idle = await pool.acquire(TEST_POOL_KEY);
+      const adapter = new GeminiAcpAdapter({
+        catId: 'gemini',
+        pool,
+        poolKey: TEST_POOL_KEY,
+        projectRoot: tmpdir(),
+        providerName: 'google',
+        modelName: 'fixture',
+      });
+      const output = [];
+      const run = (async () => {
+        for await (const event of adapter.invoke('original request', {
+          sessionId: 'storage-original',
+          callbackEnv: { CAT_CAFE_CREDENTIAL_FILE: 'fixture', CAT_CAFE_MCP_TRANSPORT: 'shared' },
+        }))
+          output.push(event);
+      })();
+      void run.catch(() => {});
+      const completePrompt = await prompt.promise;
+      try {
+        const other = await pool.acquire(TEST_POOL_KEY, { sessionId: 'other-affinity' });
+        assert.equal(other.client.pid, 24941, 'an old affinity must not take the active original carrier');
+        assert.equal(pool.getMetrics().activeLeaseCount, 3);
+        await idle.release();
+        await forced.promise;
+        await assert.rejects(pool.acquire(TEST_POOL_KEY), (error) => error.childPid === 43036);
+        completePrompt();
+        await run;
+        assert.deepEqual(closedSessions, ['storage-original']);
+        assert.equal(other.client.isAlive, true);
+        assert.equal(pool.getMetrics().activeLeaseCount, 1);
+        assert.equal(idle.client.hasExited, false);
+        assert.deepEqual(
+          output.filter((event) => event.type === 'text').map((event) => event.content),
+          ['original stored output'],
+        );
+        assert.equal(output.filter((event) => event.type === 'done' && !event.providerTeardown).length, 1);
+        await other.release();
+      } finally {
+        evicted.ee.emit('exit', null, 'SIGTERM');
+        evicted.agentStdout.end();
+        if (!closedSessions.length) completePrompt();
+        await run.catch(() => {});
+      }
+    },
+  );
 
   it('P2: pre-aborted signal short-circuits immediately', async () => {
     const result = createPoolWithAutoRespond();

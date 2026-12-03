@@ -13,18 +13,37 @@ let projectionNeeded = null;
 const projectionPasses = [];
 let heldNeeded = new Set();
 let chatDataFrame = null;
+const STREAM_REDRAW_DEADLINE_MS = 100;
 // One frame collects every push before it; the engine works out what changed itself (state and view-model values).
-function chatDataRender() {
-  if (chatDataFrame) return chatDataFrame.work;
-  const frame = {};
+function chatDataRender(streamOnly = false) {
+  if (chatDataFrame) {
+    const frame = chatDataFrame;
+    if (!streamOnly && frame.streamOnly) {
+      frame.streamOnly = false;
+      if (frame.deadline !== undefined) frame.id = requestAnimationFrame(frame.draw);
+    }
+    return frame.work;
+  }
+  const frame = { streamOnly };
   chatDataFrame = frame;
   frame.work = settleHold(
     new Promise(function (resolve) {
       frame.done = resolve;
-      frame.id = requestAnimationFrame(function () {
+      frame.draw = function () {
+        if (chatDataFrame !== frame) return;
         chatDataFrame = null;
+        clearTimeout(frame.deadline);
         render(true);
         resolve();
+      };
+      frame.id = requestAnimationFrame(function () {
+        if (!frame.streamOnly || !window.scheduler?.postTask) {
+          frame.draw();
+          return;
+        }
+        // Let Chromium process input and paint before rebuilding the stream, with a bounded wait.
+        frame.deadline = setTimeout(frame.draw, STREAM_REDRAW_DEADLINE_MS);
+        void window.scheduler.postTask(frame.draw, { priority: 'background' });
       });
     }),
   );
@@ -196,9 +215,27 @@ function receiveChat(next) {
   return { value: value, diff: diff };
 }
 function pushChat(next) {
+  const previousMessages = chatMessageIndex;
   const changed = receiveChatData({ chat: next });
-  if (changed.length) chatDataRender();
+  if (changed.length) chatDataRender(streamTextAppend(previousMessages));
   return chatDataDiff;
+}
+function streamTextAppend(previousMessages) {
+  const { collections, fields } = chatDataDiff;
+  const delta = collections.messages;
+  if (!delta || fields.length || Object.keys(collections).length !== 1 ||
+      delta.added.length || delta.removed.length || delta.orderChanged || delta.changed.length !== 1) return false;
+  const id = delta.changed[0];
+  const before = previousMessages.get(id), after = chatMessageIndex.get(id);
+  if (!before?.isStreaming || !after?.isStreaming || after.content.length <= before.content.length ||
+      !after.content.startsWith(before.content)) return false;
+  const { content: priorText, contentBlocks: priorBlocks, timestamp: priorAt, timelineOrderAt: priorOrder, ...prior } = before;
+  const { content: nextText, contentBlocks: nextBlocks, timestamp: nextAt, timelineOrderAt: nextOrder, ...next } = after;
+  const plainBlocks =
+    priorBlocks?.length === 1 && nextBlocks?.length === 1 &&
+    priorBlocks[0].type === 'text' && priorBlocks[0].text === priorText &&
+    nextBlocks[0].type === 'text' && nextBlocks[0].text === nextText;
+  return (plainBlocks || chatDataEqual(priorBlocks, nextBlocks)) && chatDataEqual(prior, next);
 }
 function receiveChatData(next) {
   // Compare pushed source data; VM reads project from this held snapshot.
@@ -510,11 +547,17 @@ function chatLive(id, turn, threadId) {
   return source[id] === 'done' ? '' : source[id] || '';
 }
 function chatAction(name, d, el) {
+  let previousThread;
   return Promise.resolve()
     .then(function () {
+      if (name === 'thread' && S.route === 'chat') previousThread = S.thread;
       return chatPort.action(name, d || {}, el);
     })
     .then(function (value) {
+      // A switch committed by chatUpdate already drew the new chat synchronously.
+      if (previousThread !== undefined && S.route === 'chat' && previousThread !== S.thread && d?.id === S.thread) {
+        return value;
+      }
       // A host action's effects arrive as data pushes or as changes to CS; the engine works out what changed.
       return chatDataRender().then(function () {
         return value;
@@ -525,10 +568,27 @@ function chatAction(name, d, el) {
       return false;
     });
 }
+let sidebarThreadTiming = null;
+function sidebarThreadRouteChanged(event) {
+  const timing = sidebarThreadTiming;
+  if (!timing) return null;
+  const historyTraversal = event?.type === 'popstate';
+  if (historyTraversal || window.location.pathname !== timing.path) {
+    // An older sidebar choice can still publish before the latest choice reaches the address.
+    if (historyTraversal || timing.addressSeen) sidebarThreadTiming = null;
+    return null;
+  }
+  timing.addressSeen = true;
+  return timing;
+}
+window.addEventListener('catcafe:thread-route-change', sidebarThreadRouteChanged);
+window.addEventListener('popstate', sidebarThreadRouteChanged);
 function chatUpdate(port) {
+  let streamOnly = false;
   if (port) {
     chatPort = port;
     CS = pdlTrack(port.state, 'CS');
+    const previousMessages = chatMessageIndex;
     const sidebar = receiveSidebar(port.sidebarData),
       changed = receiveChatData(port.data),
       sidebarChanged =
@@ -539,6 +599,7 @@ function chatUpdate(port) {
         sidebar.fields.length;
     if (!(sidebarChanged || changed.length)) return;
     if (sidebarChanged) navStale();
+    streamOnly = !sidebarChanged && changed.length === 1 && changed[0] === 'chat' && streamTextAppend(previousMessages);
   }
   const changed = S.thread !== chatPort.threadId;
   S.thread = chatPort.threadId;
@@ -551,10 +612,24 @@ function chatUpdate(port) {
     S.ws.recallFor = null;
     S.ws.recallPages = 0;
     navStale();
-    go(chatPort.threadId === 'default' ? 'home' : 'chat');
+    const target = chatPort.threadId === 'default' ? 'home' : 'chat';
+    const priorFill = ENGINE_PARTS.deferUnitsFill;
+    if (target === 'chat' && S.route === 'chat') ENGINE_PARTS.deferUnitsFill = function (id) { return id === 'stream:chat'; };
+    try { go(target); } finally { ENGINE_PARTS.deferUnitsFill = priorFill; }
+    const timing = sidebarThreadRouteChanged();
+    if (timing && timing.id === S.thread && S.route === target) {
+      requestAnimationFrame(function () {
+        if (sidebarThreadTiming !== timing) return;
+        sidebarThreadTiming = null;
+        if (S.thread !== timing.id || S.route !== target || window.location.pathname !== timing.path) return;
+        const name = 'clowder:thread:sidebar-to-route-frame';
+        performance.clearMeasures(name);
+        performance.measure(name, { start: timing.start, end: performance.now() });
+      });
+    }
     return;
   }
-  chatDataRender();
+  chatDataRender(streamOnly);
 }
 window.clowderChat = {
   get messageJumpPending() {
@@ -588,9 +663,10 @@ window.clowderChat = {
       });
     });
   },
-  start: async function (port, projections) {
+  start: async function (port, projections, readDefaultTheme) {
     projectChat = projections;
     chatPort = port;
+    THEME_PACKS.readDefault = readDefaultTheme;
     CS = pdlTrack(port.state, 'CS');
     if (!CS.draft) CS.draft = { 'chat-input': '' };
     receiveSidebar(port.sidebarData);
@@ -602,6 +678,7 @@ window.clowderChat = {
         const frame = chatDataFrame;
         chatDataFrame = null;
         cancelAnimationFrame(frame.id);
+        clearTimeout(frame.deadline);
         frame.done();
       }
       projectionNeeded = pdlReadSet();
@@ -631,6 +708,7 @@ window.clowderChat = {
         });
       });
     });
+    const workspaceTreeReads = new Set();
     apiProvide({
       get: port.get,
       post: port.post,
@@ -645,6 +723,24 @@ window.clowderChat = {
           });
         }
         if (name === 'tree:open') {
+          if (data.l === 'wcFiles') {
+            const threadId = port.threadId, worktreeId = S.ws.wt;
+            const scope = JSON.stringify([threadId, worktreeId, data.p]);
+            if (workspaceTreeReads.has(scope)) return;
+            workspaceTreeReads.add(scope);
+            return chatAction('fileChildren', { p: data.p })
+              .then(function (result) {
+                // Success is rendered from the snapshot. Close a failed branch so it can be retried.
+                if (result?.loaded || port.threadId !== threadId || S.ws.wt !== worktreeId) return;
+                const open = S.folds[FOLD_TREE + data.l];
+                if (!open?.[data.p]) return;
+                open[data.p] = false;
+                toast(tc('frame.loadError'));
+              })
+              .finally(function () {
+                workspaceTreeReads.delete(scope);
+              });
+          }
           chatAction('fileChildren', { p: data.p }).then(function () {
             (chatEvents['tree:loaded'] || []).forEach(function (fn) {
               fn(data);
@@ -765,11 +861,20 @@ window.clowderChat = {
     VM.chatStream = function () {
       return { items: chatList('chatStreamParts', chatMessageVM).items };
     };
+    function chatTicks(includeExcerpt) {
+      const parts = chatRead('chatTicksParts');
+      return {
+        older: parts.older,
+        ticks: parts.ids.map(function (_, i) {
+          return parts.item(i, includeExcerpt);
+        }),
+      };
+    }
     VM.chatTicks = function () {
-      const list = chatList('chatTicksParts', function (tick) {
-        return tick;
-      });
-      return { older: list.parts.older, ticks: list.items };
+      return chatTicks(true);
+    };
+    VM.chatTickMarkers = function () {
+      return chatTicks(false);
     };
     pdlReads('who', {
       members: function () {
@@ -978,6 +1083,7 @@ window.clowderChat = {
     });
     A.cafeQueueSend = function (d) {
       const entry = chatRead('chatComposer').queue.items[+d.i];
+      if (entry.taskHandoff) return chatAction('cafeQueueSend', { id: entry.key, mode: 'handoff_check' });
       return dialog({
         kind: 'queueSend',
         args: {
@@ -1016,7 +1122,13 @@ window.clowderChat = {
     WHEN['voice.input'] = function () {
       return chatRead('chatComposer').voiceAvailable;
     };
-    A.thread = function (d) {
+    A.thread = function (d, el) {
+      const id = d?.id;
+      if (id && id !== S.thread && el?.isConnected && el.closest('#cafe-nav-scroll')) {
+        sidebarThreadTiming = { id, path: id === 'default' ? '/' : '/thread/' + id, start: performance.now(), addressSeen: false };
+      } else if (sidebarThreadTiming?.id !== id) {
+        sidebarThreadTiming = null;
+      }
       return chatAction('thread', d);
     };
     A.threadOpen = A.thread;
@@ -1608,10 +1720,6 @@ window.clowderChat = {
     bindChatOwners();
     bindPlacement();
     onStart('pdl', pdlNodeSlots);
-    let bootDone;
-    const booted = new Promise(function (resolve) {
-      bootDone = resolve;
-    });
     onStart('boot', async function () {
       settleHold(chatPort.exportReady);
       S.exportMids = chatPort.exportMids;
@@ -1619,6 +1727,11 @@ window.clowderChat = {
       applyAssets();
       // the address after # reopens the page it names (settings, member, plugin…); the thread itself is in the path
       const address = (location.hash || '').replace('#', '');
+      let fallbackHash;
+      ENGINE_PARTS.addressHash = function (hash) {
+        if (fallbackHash && hash !== fallbackHash) fallbackHash = undefined;
+        return hash;
+      };
       const threadPage = chatPort.threadId === 'default' ? 'home' : 'chat';
       if (chatPort.exportMids !== undefined) go('export-' + chatPort.threadId);
       else if (address && !/^(chat|home|export)(-|$)/.test(address)) {
@@ -1626,23 +1739,14 @@ window.clowderChat = {
         if (go(address, options) === false) {
           go(threadPage);
           const fallbackUrl = location.href;
-          const fallbackHash = location.hash;
-          let moved = false;
-          ENGINE_PARTS.addressChanged = function (hash) {
-            if (hash !== fallbackHash) moved = true;
-          };
-          // A round trip may restore the fallback URL. Keep the navigation the user chose meanwhile.
+          fallbackHash = location.hash;
+          // A plugin deep link may become available after boot. Keep a conversation the user chose meanwhile.
           openWhenPluginReady(function () {
-            if (!moved && location.href === fallbackUrl && go(address, options) === false) return false;
-            delete ENGINE_PARTS.addressChanged;
-            return true;
+            return !fallbackHash || location.href !== fallbackUrl || go(address, options) !== false;
           });
         }
       } else go(threadPage);
-      bootDone();
     });
-    // React loads these classic scripts after the native event; the engine runs its own startup phases.
-    document.dispatchEvent(new Event('DOMContentLoaded'));
-    await booted;
+    await pdlStart();
   },
 };

@@ -10,9 +10,11 @@ export interface McpServerDescriptor {
 export type HostSessionId = string;
 
 export type HostInvocationId = string;
+type ExecutionPreferences = Pick<NonNullable<Service.AgentServiceOptions['executionPreferences']>, 'model' | 'effort'>;
 
 export interface AgentSessionCapabilities {
   input: Support;
+  steer?: Support;
   inputReadReceipt: Support;
   inspectInput: Support;
   cancelTurn: Support;
@@ -23,6 +25,14 @@ export interface AgentSessionCapabilities {
 }
 
 export interface AgentSessionProvider {
+  readonly revalidateInstructions?: boolean;
+  readonly usesSessionInstructions?: boolean;
+  readonly usesExecutionPreferences?: boolean;
+  requiresExactSavedResume?(options: Service.AgentServiceOptions): boolean;
+  requiresReopenForExecutionPreferences?(
+    previous: ExecutionPreferences | undefined,
+    next: ExecutionPreferences | undefined,
+  ): boolean;
   openSession(input: OpenSessionInput, signal: AbortSignal): Promise<OpenSessionResult>;
   startTurn(sessionId: HostSessionId, input: TurnInput, signal: AbortSignal): Promise<StartTurnResult>;
   input(sessionId: HostSessionId, expected: TurnRef, message: SupplementInput): Promise<InputResult>;
@@ -47,10 +57,18 @@ export interface OpenSessionInput {
   model?: string;
   config?: Record<string, unknown>;
   cwd: string;
+  /** Selected by Host invocation admission. Never serialize to a plugin. */
+  executionAccount?: Service.AgentServiceOptions['executionAccount'];
+  /** Host-only launch policy and account options. */
+  hostOptions?: Service.AgentServiceOptions;
 }
 
 export type OpenSessionResult =
-  | { ok: true; binding: NativeBinding }
+  | {
+      ok: true;
+      binding: NativeBinding;
+      resumeFallback?: { previousSessionId: string; reason: 'stale' | 'unverifiable' | 'unavailable' };
+    }
   | { ok: false; code: 'resume_unavailable' | 'failed'; reason: string };
 
 export type NativeBinding = { state: 'bound'; nativeSessionId: string } | { state: 'pending_first_input' };
@@ -83,6 +101,9 @@ export type PromptSource =
 
 export type PreSendFacts = Parameters<Service.ProviderContinuityPreflight['settle']>[0];
 
+/** Host proof that the exact turn can no longer launch its native provider. */
+export class HostProviderLaunchRejected extends Error {}
+
 export type StartTurnResult =
   | { ok: true; turn: TurnRef; events: AsyncIterable<AgentSessionEvent> }
   | { ok: false; code: 'busy' | 'session_unavailable' | 'failed'; reason?: string };
@@ -93,6 +114,7 @@ export interface SupplementInput {
   messageIds: readonly string[];
 
   deliveryId: string;
+  force?: true;
 }
 
 export type InputResult =

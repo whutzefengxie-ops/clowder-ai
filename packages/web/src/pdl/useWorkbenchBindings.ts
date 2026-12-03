@@ -172,7 +172,7 @@ export function useWorkbenchBindings(
   const [fileTarget, setFileTarget] = useState<{ worktreeId: string; path: string } | null>(null);
   const [fileAttempt, reloadFile] = useState(0);
   // The file asked for could not be read: the file view says so in place (its data carries load 'error').
-  const [openFailed, setOpenFailed] = useState<'' | 'missing' | 'denied' | 'failed'>('');
+  const [openFailed, setOpenFailed] = useState<{ worktreeId: string; path: string; reason: 'missing' | 'denied' | 'failed' } | null>(null);
   const openRequest = useRef(0);
   const fileEdits = useRef<Record<string, { content: string; original: string; baseSha256: string }>>({});
   const [, publishDrafts] = useState(0);
@@ -200,7 +200,7 @@ export function useWorkbenchBindings(
       ticket = ++openRequest.current,
       { worktreeId, path } = fileTarget;
     setOpened((current) => (current?.worktreeId === worktreeId && current.file.path === path ? current : null));
-    setOpenFailed('');
+    setOpenFailed(null);
     void request<FileData>(`/api/workspace/file?${new URLSearchParams({ worktreeId, path })}`, {
       signal: abort.signal,
     }).then(
@@ -213,7 +213,11 @@ export function useWorkbenchBindings(
       (error: Error & { status?: number }) => {
         if (abort.signal.aborted || ticket !== openRequest.current) return;
         setOpened(null);
-        setOpenFailed(error.status === 404 ? 'missing' : error.status === 403 ? 'denied' : 'failed');
+        setOpenFailed({
+          worktreeId,
+          path,
+          reason: error.status === 404 ? 'missing' : error.status === 403 ? 'denied' : 'failed',
+        });
       },
     );
     return () => abort.abort();
@@ -597,8 +601,7 @@ export function useWorkbenchBindings(
         return true;
       }
       case 'fileChildren':
-        await workspace.fetchSubtree(args.p.replace(/\/$/, ''));
-        return true;
+        return { loaded: await workspace.fetchSubtree(args.p.replace(/\/$/, '')) };
       case 'fileSearch':
         state.current.q = args.q;
         await fileSearch.search(
@@ -717,6 +720,7 @@ export function useWorkbenchBindings(
       workspace: {
         worktreeId: workspace.worktreeId,
         worktrees: workspace.worktrees,
+        projectRootRecovery: workspace.projectRootRecovery,
         tree: workspace.tree,
         loading: workspace.loading,
         error: workspace.error,
@@ -744,6 +748,7 @@ export function useWorkbenchBindings(
       fileSearch.error,
       workspace.worktreeId,
       workspace.worktrees,
+      workspace.projectRootRecovery,
       workspace.tree,
       workspace.loading,
       workspace.error,

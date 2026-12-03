@@ -1,14 +1,1 @@
-{
- "common": {
-  "viewError": "Failed to load. Reopen or refresh to try again.",
-  "viewMode": {
-   "list": "List",
-   "cards": "Cards"
-  }
- },
- "platform": {
-  "clipboardImage": {
-   "invalid": "Only PNG images up to 8 MB can be copied"
-  }
- }
-}
+{"retainedRelease": {"action": "Restore {0}", "title": "Restore a retained version", "versions": "Restore {0} from {1} to {2}.", "retention": "Your installation, settings and data are kept.", "confirm": "Restore version"}, "archiveReplacement": {"title": "Replace installed plugin", "version": "{0}: {1} → {2}. ", "retention": "Plugin settings and data are kept.", "confirm": "Replace plugin"}, "common": {"viewError": "Failed to load. Reopen or refresh to try again.", "viewMode": {"list": "List", "cards": "Cards"}}, "platform": {"clipboardImage": {"invalid": "Only PNG images up to 8 MB can be copied"}}}

@@ -5,12 +5,15 @@ import {
   type ContextAttachment,
   ContextAttachmentsSchema,
   type MessageContent,
+  PluginArchiveReplacementConfirmationSchema,
+  PluginArchiveReplacementOfferSchema,
   RichCardBlock,
   RuntimeInteractionRecord,
   RuntimeInteractionResponse,
 } from '@cat-cafe/shared';
 import { usePathname } from 'next/navigation';
 import {
+  type ComponentRef,
   type MutableRefObject,
   memo,
   useCallback,
@@ -106,6 +109,7 @@ import { initSidebarWidth, useSidebarStore } from '@/stores/sidebarStore';
 import { useToastStore } from '@/stores/toastStore';
 import { API_URL, apiFetch } from '@/utils/api-client';
 import { type ApiSessionIdentity, apiSessionIdentity } from '@/utils/api-session-identity';
+import { createBrowserUuid } from '@/utils/browser-uuid';
 import { notifyHandledMentionRead } from '@/utils/mention-read-receipt';
 import { invalidateSidebarProjection, refreshSidebarThreadSnapshot } from '@/utils/sidebar-thread-snapshot';
 import { invalidateThreadAttentionPreferences } from '@/utils/thread-attention-invalidation';
@@ -118,13 +122,13 @@ import { submitInteractiveGroup } from './interactive-actions';
 import { prepareInterfaceReload } from './interface-reload-guard';
 import {
   createNativeMember,
+  detectNativeMembers,
   pickMemberTemplate,
   prepareNativePartner,
   readMemberCanon,
   readMemberClientSettings,
   readMemberRuntimeModels,
   readMemberSettings,
-  readNativeMembers,
   readVoiceChoices,
   removeMember,
   runMemberProviderSetup,
@@ -151,6 +155,7 @@ import {
   wholeSelection,
 } from './message-selection';
 import { request, write } from './owner-api';
+import { PdlReloadButton, PdlStartupStatus } from './PdlStartupStatus';
 import { type ProjectBindings, ProjectDataBinding } from './ProjectDataBinding';
 import { downloadPayload, richRender, terminal } from './platform';
 import { callPluginOperation, readPluginIndex, readPluginSpaces, readPluginSubtree } from './plugin-spaces';
@@ -193,6 +198,7 @@ import { useConsoleCommandBindings } from './useConsoleCommandBindings';
 import { useBrakeBindings } from './useOpsBindings';
 import { useReplyBindings } from './useReplyBindings';
 import { type ComposerDraft, type DraftFile, useServerComposerDraft } from './useServerComposerDraft';
+import { WorkspaceXlsxPreviews } from './WorkspaceXlsxPreviews';
 
 const confirmRouting: RoutingConfirmation = (request) => window.clowderChat.confirm('routingRedirect', request);
 
@@ -296,19 +302,20 @@ export function PdlAppHost() {
     () => true,
     () => false,
   );
-  const exportAddress = readThreadExportAddress(new URL(browserPath, 'https://pdl.invalid'));
+  const address = new URL(browserPath, 'https://pdl.invalid');
+  const exportAddress = readThreadExportAddress(address);
   const threadId = exportAddress?.threadId ?? getThreadIdFromPathname(browserPath);
   const pendingJump = useRef<PendingThreadJump | null>(null);
   // An address that names a message (/thread/:id?message=…&block=… — links in messages, matter sources) opens that
   // thread at that message, and at that card part when it names one, through the same jump as an in-app link. Each
-  // address is taken once.
+  // path and query are taken once. Changing the PDL view hash keeps the reader at the saved offset.
   const addressJump = useRef('');
-  const addressQuery = new URL(browserPath, 'https://pdl.invalid').searchParams;
-  const addressMid = addressQuery.get('message') ?? addressQuery.get('messageId');
-  const addressBlock = addressQuery.get('block');
-  if (addressMid && addressJump.current !== browserPath) {
-    addressJump.current = browserPath;
-    pendingJump.current = { threadId, mid: addressMid, ...(addressBlock ? { block: addressBlock } : {}) };
+  const jumpAddress = address.pathname + address.search;
+  if (addressJump.current !== jumpAddress) {
+    addressJump.current = jumpAddress;
+    const mid = address.searchParams.get('message') ?? address.searchParams.get('messageId');
+    const block = address.searchParams.get('block');
+    if (mid) pendingJump.current = { threadId, mid, ...(block ? { block } : {}) };
   }
   // Where the reader is: once the conversation stops scrolling, the address names the message at the middle of the
   // view (?message=…), or nothing at the latest. A refresh reopens there through the same address jump, which puts
@@ -335,9 +342,10 @@ export function PdlAppHost() {
       url.searchParams.delete('block');
       if (mid) url.searchParams.set('message', mid);
       else url.searchParams.delete('message');
-      const next = url.pathname + url.search + url.hash;
+      const bookmark = url.pathname + url.search;
+      const next = bookmark + url.hash;
       if (next === browserLocation()) return;
-      addressJump.current = next;
+      addressJump.current = bookmark;
       window.history.replaceState(window.history.state, '', next);
     };
     const settle = (event: Event) => {
@@ -356,9 +364,11 @@ export function PdlAppHost() {
     return () => document.removeEventListener('scrollend', settle, true);
   }, []);
   const [needed, setNeeded] = useState<ReadonlySet<string>>(new Set());
+  const [startup, setStartup] = useState<'loading' | 'ready' | 'failed'>('loading');
   return (
     <ThreadChatRuntimeProvider routeThreadId={threadId} neededSources={needed}>
-      <div id="app" />
+      {startup === 'loading' && <PdlStartupStatus />}
+      <div id="app" hidden={startup === 'failed'} />
       {inBrowser && (
         <ChatBinding
           key={browserPath.includes('#export-') ? browserPath : 'console'}
@@ -366,6 +376,7 @@ export function PdlAppHost() {
           pendingJump={pendingJump}
           needed={needed}
           setNeeded={setNeeded}
+          onStartupSettled={setStartup}
           exportMids={exportAddress?.mids}
         />
       )}
@@ -444,11 +455,13 @@ function ChatBinding({
   exportMids,
   needed,
   setNeeded,
+  onStartupSettled,
 }: {
   threadId: string;
   exportMids?: readonly string[] | null;
   needed: ReadonlySet<string>;
   setNeeded: React.Dispatch<React.SetStateAction<ReadonlySet<string>>>;
+  onStartupSettled: (state: 'ready' | 'failed') => void;
   pendingJump: MutableRefObject<PendingThreadJump | null>;
 }) {
   const { socketConnected, registerIndexEventHandler } = useThreadChatRuntime([threadId]);
@@ -494,6 +507,21 @@ function ChatBinding({
     })),
   );
   const queue = useChatStore((s) => s.getThreadState(threadId).queue);
+  const handoffDeadline = Math.min(
+    ...queue.flatMap((entry) => (entry.taskHandoffWait?.phase === 'waiting' ? [entry.taskHandoffWait.deadlineAt] : [])),
+  );
+  useEffect(() => {
+    if (!Number.isFinite(handoffDeadline)) return;
+    let disposed = false;
+    const timer = setTimeout(
+      () => void reconcileThreadWithServer(threadId, () => disposed, 'PdlTaskHandoffDeadline'),
+      Math.max(0, handoffDeadline - Date.now()),
+    );
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
+  }, [threadId, handoffDeadline]);
   const flaggedDrafts = useChatStore(
     useShallow((s) =>
       Object.fromEntries(
@@ -758,16 +786,24 @@ function ChatBinding({
         threadId,
       });
     }
-    const attachments = [
-      ...new Set([
-        ...(pendingInsert.imageUrls ?? []),
-        ...(pendingInsert.preservedBlocks ?? []).flatMap((block) => (block.type === 'file' ? [block.url] : [])),
-      ]),
-    ];
-    if (attachments.length) {
+    const attachments = new Map<string, DraftFile>();
+    pendingInsert.imageUrls?.forEach((url) => attachments.set(url, { type: 'image', url }));
+    pendingInsert.preservedBlocks?.forEach((block) => {
+      if (block.type === 'file') attachments.set(block.url, block);
+    });
+    if (attachments.size) {
+      const descriptors = [...attachments.values()];
       setPreparingImages(true);
-      downloadImages(attachments, pendingInsert.preservedBlocks)
-        .then((files) => setImages((all) => [...all, ...files].slice(0, 5)))
+      downloadImages([...attachments.keys()], pendingInsert.preservedBlocks)
+        .then((files) => {
+          if (current.current.threadId !== threadId || apiSessionIdentity.getSnapshot() !== session) return;
+          files.forEach((file, index) => draftFile.set(file, descriptors[index]));
+          setImages((all) => {
+            const displayedUrls = new Set(all.flatMap((file) => draftFile.get(file)?.url ?? []));
+            const recalled = files.filter((_, index) => !displayedUrls.has(descriptors[index].url));
+            return [...all, ...recalled].slice(0, 5);
+          });
+        })
         .catch((error: Error) =>
           useToastStore
             .getState()
@@ -775,7 +811,7 @@ function ChatBinding({
         )
         .finally(() => setPreparingImages(false));
     }
-  }, [pendingInsert, threadId, setInput]);
+  }, [pendingInsert, threadId, setInput, session]);
   if (!composingRef.current) leaving.hasCommittedText = !!ui.current.draft!['chat-input'].trim();
   leaving.current = !!(leaving.hasCommittedText || images.length || contexts.length || store.replyToMessage);
   const [questions, setQuestions] = useState<Record<string, QuestionBinding>>({});
@@ -863,6 +899,7 @@ function ChatBinding({
   const runtimeAnswerContext = useRef<string | null>(null);
   const interactiveAttempts = useRef(new Map<string, { signature: string; operationId: string }>());
   const runtimeAttempts = useRef(new Map<string, { signature: string; operationId: string }>());
+  const archiveFilesByInput = useRef(new WeakMap<HTMLInputElement, File>());
   const questionIds = useMemo(
     () => [...new Set(messageCards(surfaceMessages, threadId, 'ask').map((card) => card.interactionId))],
     [surfaceMessages, threadId],
@@ -1125,6 +1162,7 @@ function ChatBinding({
     [speech.state, speech.activeMessageId],
   );
   const [engineMounted, setEngineMounted] = useState(false);
+  const [startupFailureId, setStartupFailureId] = useState<string | null>(null);
   useBrakeBindings(engineMounted);
   useConsoleCommandBindings(engineMounted);
   useEffect(() => {
@@ -1333,13 +1371,8 @@ function ChatBinding({
         admissionRef.current!.updateTitle(args.title);
         admissionRef.current!.updatePinned(args.pinned === 'true');
         return admissionRef.current!.importSession(JSON.parse(args.value));
-      case 'membersRead': {
-        const meta = await readMemberSettings();
-        return {
-          ...meta,
-          dshMembers: current.current.cats.filter((cat) => isDshMember(cat, meta.runtimes)).map((cat) => cat.id),
-        };
-      }
+      case 'membersRead':
+        return readMemberSettings();
       case 'memberVoicesRead':
         return readVoiceChoices();
       case 'memberCanonRead':
@@ -1347,7 +1380,7 @@ function ChatBinding({
       case 'memberCanonSave':
         return saveMemberCanon(args.id, threadId, args.value, (element as unknown as File | null) ?? undefined);
       case 'nativeDetect':
-        return readNativeMembers(args.journeyId, args.refresh === 'true');
+        return detectNativeMembers(args.journeyId, args.refresh === 'true');
       case 'nativePrepare':
         return prepareNativePartner(JSON.parse(args.value));
       case 'nativeCreate':
@@ -1440,11 +1473,37 @@ function ChatBinding({
       case 'appearanceDeleteImage':
         return request(`/api/config/chat-background/images/${encodeURIComponent(args.id)}`, { method: 'DELETE' });
       case 'pluginArchive': {
-        const file = (element as HTMLInputElement).files?.[0];
+        const input = element as HTMLInputElement | undefined;
+        const file = input && (args.replacement ? archiveFilesByInput.current.get(input) : input.files?.[0]);
         if (!file) throw new Error('common.required');
         const form = new FormData();
         form.append('file', file);
-        return request('/api/plugin-manager/plugins/install/upload', { method: 'POST', body: form });
+        if (args.replacement) {
+          const confirmation = PluginArchiveReplacementConfirmationSchema.parse(JSON.parse(args.replacement));
+          form.append('replacement', JSON.stringify(confirmation));
+        }
+        const path = '/api/plugin-manager/plugins/install/upload';
+        const response = await apiFetch(path, { method: 'POST', body: form }, mutationRequestOptions(path));
+        const payload: unknown = await response.json();
+        if (response.ok) {
+          archiveFilesByInput.current.delete(input);
+          return payload;
+        }
+        if (payload && typeof payload === 'object') {
+          if (
+            response.status === 409 &&
+            !args.replacement &&
+            'code' in payload &&
+            payload.code === 'ARCHIVE_REPLACEMENT_CONFIRMATION_REQUIRED' &&
+            'replacement' in payload
+          ) {
+            const replacement = PluginArchiveReplacementOfferSchema.parse(payload.replacement);
+            archiveFilesByInput.current.set(input, file);
+            return { replacement };
+          }
+          if ('error' in payload && typeof payload.error === 'string') throw new Error(payload.error);
+        }
+        throw new Error(`请求失败 (${response.status})`);
       }
       case 'pluginOperation':
         return callPluginOperation(
@@ -1710,15 +1769,46 @@ function ChatBinding({
         await patchThread(args.id || threadId, { [key]: args.v == null ? !t?.[key] : args.v === 'true' });
         return;
       }
-      case 'threadDelete':
+      case 'threadDelete': {
+        const id = args.id || threadId;
+        const lifecycle = '/api/threads/storage-lifecycle';
+        const owner = apiSessionIdentity.getSnapshot();
         try {
-          await request(`/api/threads/${encodeURIComponent(args.id || threadId)}`, { method: 'DELETE' });
+          const plan = await write<{
+            planId: string;
+            operationId?: string;
+            title: string | null;
+            transcript: boolean;
+            worktrees?: unknown[];
+          }>(lifecycle, { action: 'plan', intent: 'trash', threadId: id }).catch((error: unknown) => {
+            if (error instanceof Error && 'status' in error && error.status === 404) return null;
+            throw error;
+          });
+          if (apiSessionIdentity.getSnapshot() !== owner) return;
+          const confirmed = await window.clowderChat.confirm('threadStorageTrash', {
+            title: plan?.title ?? current.current.threads.find((thread) => thread.id === id)?.title,
+            transcript: plan?.transcript ?? false,
+            worktrees: plan?.worktrees?.length ?? 0,
+          });
+          if (!confirmed || apiSessionIdentity.getSnapshot() !== owner) return;
+          if (plan) {
+            await write(lifecycle, {
+              action: 'apply',
+              planId: plan.planId,
+              operationId: plan.operationId ?? plan.planId,
+              selectedIds: [],
+            });
+          } else {
+            await request(`/api/threads/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          }
         } finally {
           invalidateThreadAttentionPreferences();
           await refreshSidebarThreadSnapshot();
         }
-        if ((args.id || threadId) === threadId) pushThreadRouteWithHistory('default', window);
+        if (id === threadId && apiSessionIdentity.getSnapshot() === owner)
+          pushThreadRouteWithHistory('default', window);
         return;
+      }
       case 'reply':
         ui.current.reply = args.mid || null;
         if (message)
@@ -1881,20 +1971,34 @@ function ChatBinding({
       }
       case 'cafeQueue': {
         const entry = current.current.queue.find((q) => q.id === args.id);
-        if (args.v === 'remove')
-          await request(`/api/threads/${encodeURIComponent(threadId)}/queue/${encodeURIComponent(args.id)}`, {
-            method: 'DELETE',
-          });
-        else if (args.v === 'recall' && entry?.messageId) {
+        if (args.v === 'remove') {
+          const scope = new URLSearchParams();
+          if (entry?.taskHandoff) {
+            if (!entry.messageId || entry.targetCats.length !== 1) throw new Error('交接范围已变化，请刷新后重试');
+            scope.set('expectedSourceMessageId', entry.messageId);
+            scope.set('expectedTargetCatId', entry.targetCats[0]);
+          }
+          await request(
+            `/api/threads/${encodeURIComponent(threadId)}/queue/${encodeURIComponent(args.id)}${scope.size ? `?${scope}` : ''}`,
+            {
+              method: 'DELETE',
+            },
+          );
+        } else if (args.v === 'recall' && entry?.messageId) {
           const { input: text, images: kept, contexts: places, reply } = current.current;
           const drafted = text.trim() || kept.length || places.length || reply;
           if (drafted && !(await window.clowderChat.confirm('queueRecallAppend', {}))) return;
-          const recalled = await requestTrueRecall({ threadId, messageId: entry.messageId });
-          if (recalled) {
-            state.setQueue(threadId, recalled.queue);
-            const insert = composerInsertFromRecall(recalled);
-            if (insert) state.setPendingChatInsert(insert);
+          try {
+            const recalled = await requestTrueRecall({ threadId, messageId: entry.messageId });
+            if (recalled) {
+              state.setQueue(threadId, recalled.queue);
+              const insert = composerInsertFromRecall(recalled);
+              if (insert) state.setPendingChatInsert(insert);
+            }
+          } finally {
+            await reconcileThreadWithServer(threadId, () => false, 'PdlQueue');
           }
+          return;
         }
         await reconcileThreadWithServer(threadId, () => false, 'PdlQueue');
         return;
@@ -2315,20 +2419,24 @@ function ChatBinding({
   const actionRef = useRef(action);
   actionRef.current = action;
   const dataPublisher = useRef<() => void>(() => {});
-  const sidebarSnapshot = (): SidebarSnapshot => ({
-    ...(project.current?.sidebarData ?? {
-      owner: null,
-      classification: { phase: 'idle', error: '', newLabels: [], suggestions: [] },
-      attention: [],
-    }),
-    threads: current.current.threads,
-    load: current.current.threadsLoading ? 'loading' : '',
-    threadId: current.current.threadId,
-    executions: current.current.executions,
-    projectPins: [...(current.current.projectPins ?? [])],
-    projectNames: [...(current.current.projectNames ?? [])],
-    timeZone: current.current.me.timeZone,
-  });
+  const sidebarSnapshot = (): SidebarSnapshot => {
+    const source = project.current?.sidebarData;
+    const readState = source?.readState ?? (current.current.threadsLoading ? 'loading' : 'ready');
+    return {
+      ...(source ?? {
+        owner: null,
+        classification: { phase: 'idle', error: '', newLabels: [], suggestions: [] },
+        attention: [],
+      }),
+      threads: current.current.threads,
+      load: readState === 'loading' || readState === 'error' ? readState : '',
+      threadId: current.current.threadId,
+      executions: current.current.executions,
+      projectPins: [...(current.current.projectPins ?? [])],
+      projectNames: [...(current.current.projectNames ?? [])],
+      timeZone: current.current.me.timeZone,
+    };
+  };
   const lastInput = useRef<{ source: ChatData; chat: Record<string, unknown> }>();
   const inputSnapshot = (): ChatPort['data'] => {
     const source = exportSnapshot.current ?? current.current;
@@ -2409,6 +2517,7 @@ function ChatBinding({
       },
     };
   };
+  const xlsxPreviews = useRef<ComponentRef<typeof WorkspaceXlsxPreviews>>(null);
   const port = useRef<ChatPort>(null!);
   if (!port.current)
     port.current = {
@@ -2436,6 +2545,7 @@ function ChatBinding({
       },
       richRender,
       terminal,
+      workspaceXlsxPreviews: (slots) => xlsxPreviews.current?.(slots),
       get: (path, params, options) =>
         path === '/api/plugin-manager/pdl'
           ? readPluginSpaces()
@@ -2443,7 +2553,11 @@ function ChatBinding({
             ? path.endsWith('/index')
               ? readPluginIndex(decodeURIComponent(path.slice('/api/plugin-manager/pdl/'.length, -'/index'.length)))
               : readPluginSubtree(decodeURIComponent(path.slice('/api/plugin-manager/pdl/'.length)))
-            : request(path + (params ? `?${new URLSearchParams(params)}` : ''), undefined, options),
+            : request(
+                path + (params ? `?${new URLSearchParams(params)}` : ''),
+                options?.signal ? { signal: options.signal } : undefined,
+                options,
+              ),
       post: (path, params, body) => {
         const { method = 'POST', ...query } = params;
         return request(
@@ -2548,16 +2662,25 @@ function ChatBinding({
   ]);
   useEffect(() => {
     let active = true;
-    void mountChat(port.current).then(() => {
-      if (active) {
+    void mountChat(port.current)
+      .then(() => {
+        if (!active) return;
         window.clowderChat.update(port.current);
         setEngineMounted(true);
-      }
-    });
+        onStartupSettled('ready');
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        const id = 'PDL-' + createBrowserUuid();
+        const details = error instanceof Error ? (error.stack ?? error.message) : String(error);
+        console.error(`[clowder:renderer-fatal] ${id} ${details}`);
+        setStartupFailureId(id);
+        onStartupSettled('failed');
+      });
     return () => {
       active = false;
     };
-  }, []);
+  }, [onStartupSettled]);
   const projectChanged = useCallback(
     (binding: ProjectBindings) => {
       project.current = binding;
@@ -2595,6 +2718,39 @@ function ChatBinding({
     },
     [publishData],
   );
+  if (startupFailureId) {
+    return (
+      <main
+        style={{
+          position: 'fixed',
+          inset: 0,
+          zIndex: 50,
+          display: 'grid',
+          alignItems: 'center',
+          overflow: 'auto',
+          padding: 24,
+          background: 'Canvas',
+          color: 'CanvasText',
+          colorScheme: 'light dark',
+          fontFamily: 'system-ui, sans-serif',
+        }}
+      >
+        <section
+          role="alert"
+          aria-labelledby="pdl-startup-heading"
+          style={{ width: '100%', maxWidth: 400, margin: '0 auto' }}
+        >
+          <h1 id="pdl-startup-heading" style={{ fontSize: 22, margin: '0 0 12px' }}>
+            会话界面加载失败
+          </h1>
+          <p style={{ fontSize: 15 }}>重新加载后将回到当前页面。</p>
+          <PdlReloadButton />
+          <p style={{ fontFamily: 'monospace', fontSize: 12, overflowWrap: 'anywhere' }}>错误编号 {startupFailureId}</p>
+        </section>
+      </main>
+    );
+  }
+
   return (
     <>
       <ComposerInputBinding
@@ -2618,11 +2774,13 @@ function ChatBinding({
         firstMessage={threadId === 'default' && drafting && !!need('chat.input')}
         firstMessageChanged={firstMessageChanged}
       />
+      {exportMids === undefined && <WorkspaceXlsxPreviews ref={xlsxPreviews} />}
       {exportMids === undefined ? (
         <ProjectDataBinding
           data={data}
           needed={needed}
           readGeneration={readGeneration}
+          socketConnected={socketConnected === true}
           workspace={workspace}
           fields={ui.current.f}
           ui={ui.current}

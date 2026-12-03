@@ -26,7 +26,7 @@ const [
   import('../../dist/domains/cats/services/agents/providers/ClaudeInteractivePtyCarrierService.js'),
   import('../../dist/domains/cats/services/agents/providers/CodexAgentService.js'),
   import('../../dist/domains/cats/services/agents/providers/agy-native/AgyNativeAgentService.js'),
-  import('../../dist/domains/cats/services/agents/providers/KimiAgentService.js'),
+  import('../fixtures/legacy/KimiAgentService.mjs'),
   import('../../dist/domains/cats/services/agents/providers/OpenCodeAgentService.js'),
   import('../../dist/domains/cats/services/agents/providers/catagent/CatAgentService.js'),
   import('../../dist/domains/cats/services/agents/providers/acp/AcpAgentService.js'),

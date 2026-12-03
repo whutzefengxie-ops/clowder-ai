@@ -10,6 +10,7 @@ export function captureMemberExecutionPreferences(catId: string, config: CatConf
   const explicitEffort = config.cli?.effort?.trim();
   const isGoogle = config.clientId === 'google' || config.clientId === 'antigravity';
   return Object.freeze({
+    clientId: config.clientId,
     configurationSource: config.configurationSource,
     model: resolvedModel,
     effort:
@@ -23,6 +24,9 @@ export function captureMemberExecutionPreferences(catId: string, config: CatConf
       ? { effortSource: explicitEffort ? ('member' as const) : ('platform_default' as const) }
       : {}),
     nativeAuthentication: usesNativeToolConfiguration(config),
+    ...(config.agentProvider === 'plugin:official.agent-kimi/kimi' && config.executionApproval === 'ask_user'
+      ? { workspaceWriteApproval: 'ask_user' as const }
+      : {}),
   });
 }
 

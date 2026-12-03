@@ -29,6 +29,10 @@ import {
 } from '@cat-cafe/shared';
 import type { FastifyInstance, FastifyPluginOptions } from 'fastify';
 import { z } from 'zod';
+import type {
+  ImportedSessionPreparation,
+  PrepareNativeHistory,
+} from '../domains/cats/services/agents/invocation/import-execution-boundary.js';
 import { AuditEventTypes, getEventAuditLog } from '../domains/cats/services/orchestration/EventAuditLog.js';
 import type { RuntimeSessionMetadata } from '../domains/cats/services/runtime-session/RuntimeSessionMetadata.js';
 import type { IRuntimeSessionStore } from '../domains/cats/services/runtime-session/RuntimeSessionStore.js';
@@ -49,8 +53,10 @@ import type {
   RestoreActiveSessionResult,
 } from '../domains/cats/services/stores/ports/SessionChainStore.js';
 import type { IThreadStore } from '../domains/cats/services/stores/ports/ThreadStore.js';
+import type { LocalSessionMetadata } from '../domains/cats/services/types.js';
 import { canAccessThread, isSharedDefaultThread } from '../domains/guides/guide-state-access.js';
 import { resolveOwnerGate } from '../utils/owner-gate.js';
+import { pathsEqual } from '../utils/project-path.js';
 import { resolveUserId } from '../utils/request-identity.js';
 import { createSessionListReadDiagnostics } from './session-list-read-diagnostics.js';
 
@@ -79,11 +85,10 @@ interface RestoreRouteResponse {
 }
 
 interface SessionChainRouteOptions extends FastifyPluginOptions, LocalSessionImportOptions {
-  resolveImportExecutionBoundary?: (input: {
-    catId: CatId;
-    threadId: string;
-    userId: string;
-  }) => Promise<NonNullable<SessionRecord['hostExecutionBoundary']>>;
+  resolveImportExecutionBoundary?: (
+    input: { catId: CatId; threadId: string; userId: string },
+    metadata: LocalSessionMetadata,
+  ) => Promise<ImportedSessionPreparation>;
   sessionChainStore: ISessionChainStore;
   threadStore: IThreadStore;
   messageStore?: IMessageStore;
@@ -707,18 +712,19 @@ export async function sessionChainRoutes(app: FastifyInstance, opts: SessionChai
       reply.status(403);
       return { error: 'Access denied' };
     }
+    const busy = () => isSessionSwitchBusy?.(threadId, catId, userId) || opts.invocationTracker?.has(threadId, catId);
+    if (busy())
+      return reply.status(409).send({ code: 'SESSION_ACTIVE_WRITER', error: 'Wait for the running cat to finish' });
 
-    let importMetadata: Awaited<ReturnType<NonNullable<LocalSessionImportOptions['inspectLocalSession']>>> | undefined;
+    let importMetadata: LocalSessionMetadata | undefined;
     let importBoundary: SessionRecord['hostExecutionBoundary'];
+    let prepareNativeHistory: PrepareNativeHistory | undefined;
     if (parseResult.data.externalImport) {
       const member = catRegistry.tryGet(catId)?.config;
       if (!member || !localSessionImportTool(member) || !isLocalSessionId(member.clientId, cliSessionId))
         return reply.status(400).send({ error: 'Invalid session ID' });
       const conflict = await localSessionConflict(opts, cliSessionId, userId, threadId);
       if (conflict) return reply.status(409).send(conflict);
-      if (isSessionSwitchBusy?.(threadId, catId, userId)) {
-        return reply.status(409).send({ code: 'SESSION_ACTIVE_WRITER', error: 'Wait for the running cat to finish' });
-      }
       if (active?.cliSessionId && active.cliSessionId !== cliSessionId) {
         return reply
           .status(409)
@@ -726,14 +732,20 @@ export async function sessionChainRoutes(app: FastifyInstance, opts: SessionChai
       }
       if (!opts.inspectLocalSession) return reply.status(503).send({ error: 'Session inspection is unavailable' });
       try {
-        importMetadata = await opts.inspectLocalSession(catId, cliSessionId);
+        importMetadata = await opts.inspectLocalSession(catId, cliSessionId, { userId, threadId });
         if (importMetadata.sessionId !== cliSessionId || importMetadata.clientId !== member.clientId)
           throw new Error('Native session inspection returned a different identity');
         importMetadata = { ...importMetadata, firstPrompt: humanSessionFirstLine(importMetadata.firstPrompt) };
       } catch (error) {
         return reply.status(409).send(localSessionFailure(error));
       }
-      if (importMetadata.projectPath !== thread.projectPath || importMetadata.sessionId !== cliSessionId) {
+      const project = resolve(importMetadata.projectPath);
+      const sameProject =
+        thread.projectPath &&
+        (process.platform === 'win32'
+          ? pathsEqual(project, resolve(thread.projectPath))
+          : importMetadata.projectPath === thread.projectPath);
+      if (!sameProject || importMetadata.sessionId !== cliSessionId) {
         return reply
           .status(409)
           .send({ code: 'SESSION_PROJECT_MISMATCH', error: 'The project must follow the original session' });
@@ -741,8 +753,12 @@ export async function sessionChainRoutes(app: FastifyInstance, opts: SessionChai
       if (!opts.resolveImportExecutionBoundary)
         return reply.status(503).send({ error: 'Session execution boundary verification is unavailable' });
       try {
-        importBoundary = await opts.resolveImportExecutionBoundary({ catId: catId as CatId, threadId, userId });
-        const project = resolve(importMetadata.projectPath);
+        const resolved = await opts.resolveImportExecutionBoundary(
+          { catId: catId as CatId, threadId, userId },
+          importMetadata,
+        );
+        importBoundary = 'boundary' in resolved ? resolved.boundary : resolved;
+        prepareNativeHistory = 'boundary' in resolved ? resolved.prepareNativeHistory : undefined;
         const expectedRoot = process.platform === 'win32' ? project.toLowerCase() : project;
         if (importBoundary.clientId !== importMetadata.clientId || importBoundary.workspaceRoot !== expectedRoot)
           throw new Error('Imported session execution boundary does not match the inspected client and project');
@@ -750,72 +766,104 @@ export async function sessionChainRoutes(app: FastifyInstance, opts: SessionChai
         return reply.status(409).send(localSessionFailure(error));
       }
     }
-    const persistImport = async (record: SessionRecord) => {
-      if (!importMetadata || !importBoundary) return true;
+    const bindImportBoundary = async (record: SessionRecord) => {
+      if (!importBoundary) return true;
       // Establish the selected boundary while the new logical owner is still
       // unbound. Existing unknown histories retain the store's refusal rule.
-      const bound = await sessionChainStore.bindHostExecutionBoundary(record.id, record.cliSessionId, importBoundary);
-      if (!bound) return false;
-      await sessionChainStore.update(record.id, {
-        externalImport: {
+      return Boolean(await sessionChainStore.bindHostExecutionBoundary(record.id, record.cliSessionId, importBoundary));
+    };
+
+    let session;
+    let mode: 'updated' | 'created';
+
+    if (busy())
+      return reply.status(409).send({ code: 'SESSION_ACTIVE_WRITER', error: 'Wait for the running cat to finish' });
+    const bindGuard = opts.invocationTracker?.guardSessionSeal?.(threadId, catId);
+    if (bindGuard && !bindGuard.acquired)
+      return reply.status(409).send({ code: 'SESSION_ACTIVE_WRITER', error: 'Wait for the running cat to finish' });
+    try {
+      const current = await sessionChainStore.getActive(catId as CatId, threadId, userId);
+      if (current?.id !== active?.id || current?.cliSessionId !== active?.cliSessionId)
+        return reply.status(409).send({ error: 'The active session changed; please retry' });
+      if (active) {
+        // Late-bind through the store's atomic CLI-ID claim path. A generic
+        // update can race another logical node and steal its runtime identity.
+        if (!(await bindImportBoundary(active)))
+          return reply.status(409).send({ error: 'The existing session has no proven execution boundary' });
+        const updated = await sessionChainStore.bindCliSessionId(active.id, cliSessionId);
+        if (!updated) {
+          reply.status(409);
+          return { error: 'CLI session ID is already bound or the active session changed; please retry' };
+        }
+        session = updated;
+        mode = 'updated';
+      } else {
+        // Establish the logical owner node first, then claim the runtime ID
+        // through the same atomic path as a late bind. A direct create could
+        // overwrite another chain's CLI index when this owner has no active node.
+        const claimed = await sessionChainStore.getByCliSessionId(cliSessionId);
+        if (claimed) {
+          reply.status(409);
+          return { error: 'CLI session ID is already bound or the active session changed; please retry' };
+        }
+        const logical = await sessionChainStore.getOrCreateActive({
+          threadId,
+          catId: catId as CatId,
+          userId,
+        });
+        if (!(await bindImportBoundary(logical)))
+          return reply.status(409).send({ error: 'The session changed before its import boundary was verified' });
+        const bound = await sessionChainStore.bindCliSessionId(logical.id, cliSessionId);
+        if (!bound) {
+          reply.status(409);
+          return { error: 'CLI session ID is already bound or the active session changed; please retry' };
+        }
+        session = bound;
+        mode = 'created';
+      }
+
+      if (importMetadata && importBoundary) {
+        const bound = await sessionChainStore.bindHostExecutionBoundary(session.id, cliSessionId, importBoundary);
+        if (!bound)
+          return reply.status(409).send({ error: 'Imported session changed before its execution boundary was bound' });
+        if (prepareNativeHistory) {
+          const importedProject = resolve(importMetadata.projectPath);
+          const assertCurrent = async () => {
+            const currentThread = await threadStore.get(threadId);
+            if (
+              bound.catId !== catId ||
+              bound.threadId !== threadId ||
+              bound.userId !== userId ||
+              resolveOwnerGate(userId) ||
+              !currentThread?.projectPath ||
+              !canAccessThread(currentThread, userId) ||
+              !pathsEqual(resolve(currentThread.projectPath), importedProject) ||
+              !(await sessionChainStore.isActiveOwnerSession(bound.id, cliSessionId))
+            )
+              throw new Error('Imported session ownership changed');
+          };
+          try {
+            await assertCurrent();
+            await prepareNativeHistory(bound, assertCurrent);
+            await assertCurrent();
+          } catch (error) {
+            return reply.status(409).send(localSessionFailure(error));
+          }
+        }
+        const ready = await sessionChainStore.bindHostExecutionBoundary(bound.id, cliSessionId, importBoundary, {
           cliSessionId,
           clientId: importMetadata.clientId,
           firstPrompt: importMetadata.firstPrompt,
           projectPath: importMetadata.projectPath,
           lastActivityAt: importMetadata.lastActivityAt,
           importedAt: Date.now(),
-        },
-        workingDirectory: importMetadata.projectPath,
-      });
-      return true;
-    };
-
-    let session;
-    let mode: 'updated' | 'created';
-
-    if (active) {
-      // Late-bind through the store's atomic CLI-ID claim path. A generic
-      // update can race another logical node and steal its runtime identity.
-      if (!(await persistImport(active)))
-        return reply.status(409).send({ error: 'The existing session has no proven execution boundary' });
-      const updated = await sessionChainStore.bindCliSessionId(active.id, cliSessionId);
-      if (!updated) {
-        reply.status(409);
-        return { error: 'CLI session ID is already bound or the active session changed; please retry' };
+        });
+        if (!ready) return reply.status(409).send({ error: 'Imported session changed before it was ready' });
+        session = ready;
+        await threadStore.setSessionImport(threadId, { sessionId: session.id, catId });
       }
-      session = updated;
-      mode = 'updated';
-    } else {
-      // Establish the logical owner node first, then claim the runtime ID
-      // through the same atomic path as a late bind. A direct create could
-      // overwrite another chain's CLI index when this owner has no active node.
-      const claimed = await sessionChainStore.getByCliSessionId(cliSessionId);
-      if (claimed) {
-        reply.status(409);
-        return { error: 'CLI session ID is already bound or the active session changed; please retry' };
-      }
-      const logical = await sessionChainStore.getOrCreateActive({
-        threadId,
-        catId: catId as CatId,
-        userId,
-      });
-      if (!(await persistImport(logical)))
-        return reply.status(409).send({ error: 'The session changed before its import boundary was verified' });
-      const bound = await sessionChainStore.bindCliSessionId(logical.id, cliSessionId);
-      if (!bound) {
-        reply.status(409);
-        return { error: 'CLI session ID is already bound or the active session changed; please retry' };
-      }
-      session = bound;
-      mode = 'created';
-    }
-
-    if (importMetadata && importBoundary) {
-      const bound = await sessionChainStore.bindHostExecutionBoundary(session.id, cliSessionId, importBoundary);
-      if (!bound)
-        return reply.status(409).send({ error: 'Imported session changed before its execution boundary was bound' });
-      session = bound;
-      await threadStore.setSessionImport(threadId, { sessionId: session.id, catId });
+    } finally {
+      bindGuard?.release();
     }
 
     // Audit trail (best-effort, fire-and-forget)

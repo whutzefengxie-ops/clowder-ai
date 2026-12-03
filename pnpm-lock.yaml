@@ -39,6 +39,47 @@ importers:
         specifier: ^2.8.1
         version: 2.8.2
 
+  packages/agent-access-plugin:
+    dependencies:
+      '@cat-cafe/shared':
+        specifier: workspace:*
+        version: link:../shared
+      '@clowder-ai/agent-contract':
+        specifier: workspace:*
+        version: link:../agent-contract
+      smol-toml:
+        specifier: ^1.6.0
+        version: 1.6.0
+      yaml:
+        specifier: ^2.8.1
+        version: 2.8.2
+      zod:
+        specifier: ^3.22.0
+        version: 3.25.76
+    devDependencies:
+      '@types/node':
+        specifier: ^20.11.0
+        version: 20.19.31
+      esbuild:
+        specifier: 0.27.2
+        version: 0.27.2
+      typescript:
+        specifier: ^5.3.3
+        version: 5.9.3
+
+  packages/agent-contract:
+    dependencies:
+      '@cat-cafe/shared':
+        specifier: workspace:*
+        version: link:../shared
+      zod:
+        specifier: ^3.22.4
+        version: 3.25.76
+    devDependencies:
+      typescript:
+        specifier: ^5.3.3
+        version: 5.9.3
+
   packages/api:
     dependencies:
       '@anthropic-ai/claude-agent-sdk':
@@ -50,6 +91,12 @@ importers:
       '@cat-cafe/shared':
         specifier: workspace:*
         version: link:../shared
+      '@clowder-ai/agent-access':
+        specifier: workspace:*
+        version: link:../agent-access-plugin
+      '@clowder-ai/agent-contract':
+        specifier: workspace:*
+        version: link:../agent-contract
       '@clowder-ai/plugin-contract':
         specifier: file:vendor/clowder-ai-plugin-contract-0.4.0-candidate.2-4ace68c7a9f6.tgz
         version: file:packages/api/vendor/clowder-ai-plugin-contract-0.4.0-candidate.2-4ace68c7a9f6.tgz
@@ -77,6 +124,9 @@ importers:
       '@clowder-ai/plugin-contract-beta29':
         specifier: npm:@clowder-ai/plugin-contract@0.1.0-beta.29
         version: '@clowder-ai/plugin-contract@0.1.0-beta.29'
+      '@clowder-ai/plugin-memory-contract':
+        specifier: file:vendor/clowder-ai-plugin-memory-contract-0.1.0-candidate.39.tgz
+        version: file:packages/api/vendor/clowder-ai-plugin-memory-contract-0.1.0-candidate.39.tgz
       '@clowder-ai/plugin-sdk':
         specifier: file:vendor/clowder-ai-plugin-sdk-0.3.0-beta.2-candidate.12.tgz
         version: file:packages/api/vendor/clowder-ai-plugin-sdk-0.3.0-beta.2-candidate.12.tgz
@@ -439,6 +489,9 @@ importers:
       '@cat-cafe/ui':
         specifier: workspace:*
         version: link:../ui
+      '@clowder-ai/agent-contract':
+        specifier: workspace:*
+        version: link:../agent-contract
       '@clowder-ai/plugin-contract':
         specifier: file:../api/vendor/clowder-ai-plugin-contract-0.3.1-candidate.0-f327-3edd45d1c7ba.tgz
         version: file:packages/api/vendor/clowder-ai-plugin-contract-0.3.1-candidate.0-f327-3edd45d1c7ba.tgz
@@ -1301,6 +1354,11 @@ packages:
   '@clowder-ai/plugin-contract@file:packages/api/vendor/clowder-ai-plugin-contract-0.4.0-candidate.2-4ace68c7a9f6.tgz':
     resolution: {integrity: sha512-Xze+ZYkJfaGQs9yeDBUnswDS8o/PSsHbRQevJ3IqTUuGtdlrqKhcaiyi7tPzdbDBrF+13vZpd53i9eIUzS1HpA==, tarball: file:packages/api/vendor/clowder-ai-plugin-contract-0.4.0-candidate.2-4ace68c7a9f6.tgz}
     version: 0.4.0-candidate.2
+    engines: {node: '>=20.0.0'}
+
+  '@clowder-ai/plugin-memory-contract@file:packages/api/vendor/clowder-ai-plugin-memory-contract-0.1.0-candidate.39.tgz':
+    resolution: {integrity: sha512-uTOjosuWNYucshbBDLWddRrJdjWmfOgTKsf3Km8/pK9qPTvV4B4O8iabNyCctE3GPxmc545D5ZCLARJy1nrEBw==, tarball: file:packages/api/vendor/clowder-ai-plugin-memory-contract-0.1.0-candidate.39.tgz}
+    version: 0.1.0-candidate.39
     engines: {node: '>=20.0.0'}
 
   '@clowder-ai/plugin-sdk@0.1.0-beta.23':
@@ -7815,6 +7873,10 @@ snapshots:
     dependencies:
       ajv: 8.17.1
       ajv-formats: 3.0.1(ajv@8.17.1)
+
+  '@clowder-ai/plugin-memory-contract@file:packages/api/vendor/clowder-ai-plugin-memory-contract-0.1.0-candidate.39.tgz':
+    dependencies:
+      zod: 3.25.76
 
   '@clowder-ai/plugin-sdk@0.1.0-beta.23':
     dependencies:

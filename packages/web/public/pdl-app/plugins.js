@@ -122,6 +122,8 @@ function bindPluginSpaces() {
     diff.added.forEach(function (name) {
       if (name.indexOf('pluginDetail:') === 0) settleHold(readDetail(name.slice(13)));
       if (name.indexOf('pluginTools:') === 0) settleHold(chatAction('settingsPluginToolsRead', { id: name.slice(12) }));
+      if (name.indexOf('pluginDocumentation:') === 0)
+        settleHold(chatAction('settingsPluginDocumentationRead', { id: name.slice('pluginDocumentation:'.length) }));
     });
   });
   // A plugin that isn't installed shows only its list row; only an installed plugin has a detail to read.
@@ -542,6 +544,8 @@ function bindPluginSpaces() {
             version: chosen.installedVersion || chosen.availableVersion,
             pkg: chosen.source.packageName || '',
             desc: description(chosen),
+            retainedRollback: placementData().pluginDetails[chosen.pluginId]?.retainedRollback,
+            rollingBack: opOf(chosen) === 'rollback',
             canRestart: !!chosen.actions.repair,
             need: selected.need,
             blocked: S.extBlocked === chosen.pluginId && chosen.config !== 'ready',
@@ -641,6 +645,7 @@ function bindPluginSpaces() {
     const owner = placementData(),
       detail = owner.pluginDetails[plugin.pluginId];
     if (!detail) return null;
+    if (projectionNeeded) projectionNeeded.add('pluginDocumentation:' + plugin.pluginId);
     const active = plugin.intent === 'enabled' && (plugin.live === 'running' || plugin.live === 'degraded');
     const items = detail.contributions || detail.capabilities,
       kinds = {
@@ -826,7 +831,10 @@ function bindPluginSpaces() {
           {},
           { expectedVersion: plugin.availableVersion, expectedRevision: plugin.lifecycleRevision },
         )
-        .then(read),
+        .then(async function () {
+          await read();
+          await readDetail(d.k);
+        }),
     );
   };
   A.install = function (d) {
@@ -850,6 +858,43 @@ function bindPluginSpaces() {
       }),
     );
   };
+  A.pluginRetainedRollback = function (d) {
+    if (ops[d.k] === 'rollback') return;
+    const plugin = placementData().pluginDetails[d.k];
+    if (!plugin?.retainedRollback || plugin.source.kind !== 'catalog') return;
+    const path = '/api/plugin-manager/plugins/install';
+    const request = {
+      source: { kind: 'catalog', catalogId: plugin.source.catalogId },
+      expectedVersion: plugin.retainedRollback.version,
+      expectedDigest: plugin.retainedRollback.packageDigest,
+    };
+    pluginOp(
+      d.k,
+      'rollback',
+      api.post(path, {}, { ...request, rollback: {} }).catch(function (error) {
+        if (error.status !== 409 || error.code !== 'ARCHIVE_REPLACEMENT_CONFIRMATION_REQUIRED' || !error.replacement)
+          throw error;
+        if (S.dialog) return;
+        const offer = error.replacement;
+        dialog({
+          kind: 'pluginRetainedRollback',
+          args: offer,
+          on: function () {
+            pluginOp(
+              d.k,
+              'rollback',
+              api
+                .post(path, {}, { ...request, rollback: { confirmation: offer.confirmation } })
+                .then(read)
+                .then(function () {
+                  return readDetail(d.k);
+                }),
+            );
+          },
+        });
+      }),
+    );
+  };
   A.installFile = function () {
     let input = null;
     CHANGES.capFile = function (e) {
@@ -858,8 +903,19 @@ function bindPluginSpaces() {
     return dialog({
       kind: 'pluginFile',
       on: async function () {
-        await chatPort.action('pluginArchive', {}, input);
-        await read();
+        const selected = input;
+        const result = await chatPort.action('pluginArchive', {}, selected);
+        const offer = result && result.replacement;
+        if (!offer) return read();
+        if (S.dialog) return;
+        dialog({
+          kind: 'pluginArchiveReplace',
+          args: offer,
+          on: async function () {
+            await chatPort.action('pluginArchive', { replacement: JSON.stringify(offer.confirmation) }, selected);
+            await read();
+          },
+        });
       },
     });
   };
@@ -1178,6 +1234,7 @@ function bindPluginRequests() {
   S.plug = {};
   const held = {},
     pending = {};
+  const refreshTimers = new Map();
   let projected = new Set();
   function request(pk, name) {
     const r = (PDL_PLUGIN_REQ[pk] || {})[name];
@@ -1252,16 +1309,44 @@ function bindPluginRequests() {
   function read(key) {
     const s = held[key],
       cur = projectData(key);
+    clearTimeout(refreshTimers.get(key));
     // a source that already has a value keeps drawing it while it is read again; only a first read is loading
     if (!cur || cur.value === undefined) pushProjectData({ [key]: Object.assign({}, cur, { load: 'loading' }) });
-    return call(s.plugin, s.request, s.input).then(
-      function (v) {
-        const before = projectData(key) || {};
-        pushProjectData({ [key]: { load: '', value: merge(before.value, v) } });
-      },
-      function () {
-        pushProjectData({ [key]: { load: 'error' } });
-      },
+    return call(s.plugin, s.request, s.input)
+      .then(
+        function (v) {
+          const before = projectData(key) || {};
+          pushProjectData({ [key]: { load: '', value: merge(before.value, v) } });
+        },
+        function () {
+          pushProjectData({ [key]: { load: 'error' } });
+        },
+      )
+      .finally(function () {
+        scheduleRefresh(key);
+      });
+  }
+  // Only visible, projected GET sources can request periodic refresh.
+  function scheduleRefresh(key) {
+    clearTimeout(refreshTimers.get(key));
+    refreshTimers.delete(key);
+    if (!projected.has(key)) return;
+    const s = held[key],
+      r = PDL_PLUGIN_REQ[s.plugin]?.[s.request];
+    if (
+      !r ||
+      (r.method && r.method !== 'GET') ||
+      !Number.isInteger(r.refreshMs) ||
+      r.refreshMs < 5000 ||
+      r.refreshMs > 60000
+    )
+      return;
+    refreshTimers.set(
+      key,
+      setTimeout(function () {
+        if (document.hidden) scheduleRefresh(key);
+        else void read(key);
+      }, r.refreshMs),
     );
   }
   function reread(pk) {
@@ -1276,6 +1361,8 @@ function bindPluginRequests() {
   api.on('sources:needed', function (diff) {
     diff.removed.forEach(function (k) {
       projected.delete(k);
+      clearTimeout(refreshTimers.get(k));
+      refreshTimers.delete(k);
     });
     diff.added.forEach(function (k) {
       if (k.indexOf('plugin:') !== 0 || !held[k]) return;

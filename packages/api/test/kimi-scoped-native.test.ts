@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import test, { after } from 'node:test';
 import { createCatId } from '@cat-cafe/shared';
 import { parse } from 'yaml';
-import { KimiAgentService } from '../src/domains/cats/services/agents/providers/KimiAgentService.js';
+import { KimiAgentService } from './fixtures/legacy/KimiAgentService.ts';
 import {
   assertKimiMemberAccount,
   captureKimiMemberOptions,

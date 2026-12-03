@@ -20,8 +20,11 @@ import {
   type PluginDeliveryReceipt,
   type PluginMessageDelivery,
 } from '@clowder-ai/plugin-contract';
+import { type RequestStageTracker, trackStage } from '../../../utils/request-stage-progress.js';
 import type { PluginInventoryStore } from '../host-inventory/ports.js';
 import type { PluginInventorySnapshot } from '../host-inventory/types.js';
+import { MEMORY_PLUGIN_ID } from '../host-surface/memory/memory-plugin-host.js';
+import type { OfficialPluginReleaseFence } from '../official-package-installer.js';
 import type { PluginAddressedTargets } from './addressing/plugin-addressed-targets.js';
 import { connectorPermissionsProjection } from './connector-settings.js';
 import {
@@ -63,6 +66,7 @@ export interface PluginManagerMutationResult {
 }
 
 export interface PluginManagerInstallPort {
+  retainedRelease?(pluginId: string): Promise<OfficialPluginReleaseFence | undefined>;
   install(input: {
     readonly request: PluginManagerInstallRequest;
     readonly candidate?: PluginManagerCatalogCandidate;
@@ -98,6 +102,7 @@ export interface PluginManagerServiceOptions {
   /** An installed package's console files (app.js, i18n) beside its manifest's pdl section. */
   readonly consoleFiles?: (
     pluginId: string,
+    stage?: RequestStageTracker,
   ) => Promise<{ pdl?: PluginPdlFragment } & Pick<PluginPdlFragment, 'components' | 'i18n'>>;
   readonly delivery?: { deliver(instanceId: string, input: PluginMessageDelivery): Promise<PluginDeliveryReceipt> };
   readonly catalog: PluginManagerCatalogPort;
@@ -303,18 +308,24 @@ export class PluginManagerService {
     return (await this.project()).response;
   }
 
-  /** Legacy aggregate for clients that request all indexes in one response. */
-  async pdl(): Promise<PluginPdlResponse> {
+  /**
+   * Legacy aggregate API for callers that need all indexes in one response.
+   * The bundled console uses pdlIndex so an individual load cannot block other entries.
+   * `stage` is the optional #2102 cold-read timeline: only fixed stage names/numbers, never payload.
+   */
+  async pdl(stage?: RequestStageTracker): Promise<PluginPdlResponse> {
     const fragments: PluginPdlResponse['fragments'] = {};
-    for (const [pluginId, fragment] of await this.installedFragments()) {
-      fragments[pluginId] = this.pdlIndexFragment(fragment);
+    for (const [pluginId, fragment] of await this.installedFragments(undefined, stage)) {
+      fragments[pluginId] = await trackStage(stage, 'pdl_assemble', () => this.pdlIndexFragment(fragment));
     }
     return { fragments };
   }
 
-  async pdlIndex(pluginId: string): Promise<{ fragment: PluginPdlFragment | null }> {
-    const fragment = (await this.installedFragments(pluginId)).get(pluginId);
-    return { fragment: fragment ? this.pdlIndexFragment(fragment) : null };
+  async pdlIndex(pluginId: string, stage?: RequestStageTracker): Promise<{ fragment: PluginPdlFragment | null }> {
+    const fragment = (await this.installedFragments(pluginId, stage)).get(pluginId);
+    return {
+      fragment: fragment ? await trackStage(stage, 'pdl_assemble', () => this.pdlIndexFragment(fragment)) : null,
+    };
   }
 
   private pdlIndexFragment(fragment: PluginPdlFragment): PluginPdlFragment {
@@ -328,17 +339,34 @@ export class PluginManagerService {
     return pluginPdlSplit(fragment).subtree;
   }
 
-  private async installedFragments(pluginId?: string): Promise<Map<string, PluginPdlFragment>> {
-    const inventory = await this.options.inventory.snapshot(pluginId === undefined ? undefined : { pluginId });
-    const out = new Map<string, PluginPdlFragment>();
-    for (const instance of inventory.instances) {
+  private async installedFragments(
+    pluginId?: string,
+    stage?: RequestStageTracker,
+  ): Promise<Map<string, PluginPdlFragment>> {
+    const inventory = await trackStage(stage, 'inventory_snapshot', () =>
+      this.options.inventory.snapshot(pluginId === undefined ? undefined : { pluginId }),
+    );
+    const eligible = inventory.instances.filter((instance) => {
       if (instance.lifecycleState !== 'installed' || (pluginId !== undefined && instance.pluginId !== pluginId))
-        continue;
+        return false;
       const pkg = inventory.packages.find((item) => item.packageDigest === instance.packageDigest);
-      if (!pkg || pkg.packageState !== 'installed' || !pkg.manifest) continue;
-      const { pdl, ...files } = (await this.options.consoleFiles?.(instance.pluginId)) ?? {};
-      if (!pdl) continue;
-      out.set(instance.pluginId, { ...pdl, ...files });
+      return pkg?.packageState === 'installed' && Boolean(pkg.manifest);
+    });
+    const out = new Map<string, PluginPdlFragment>();
+    // Package staging can spawn tar. Overlap just one pair and consume it in inventory order.
+    for (let index = 0; index < eligible.length; index += 2) {
+      const pending = eligible.slice(index, index + 2).map(({ pluginId: id }) => {
+        const read = (scope?: RequestStageTracker) =>
+          trackStage(scope, 'console_read', () => this.options.consoleFiles?.(id, scope));
+        const result = stage ? stage.branch(read) : read();
+        // A later read can fail before the earlier result is consumed.
+        void result.catch(() => undefined);
+        return { id, result };
+      });
+      for (const { id, result } of pending) {
+        const { pdl, ...files } = (await result) ?? {};
+        if (pdl) out.set(id, { ...pdl, ...files });
+      }
     }
     return out;
   }
@@ -385,12 +413,17 @@ export class PluginManagerService {
         revision: target.addressRevision,
         ...(target.icon ? { icon: target.icon } : {}),
       };
+    const retainedRollback =
+      detail.artifact === 'installed' && detail.source.kind === 'catalog'
+        ? await this.options.installer?.retainedRelease?.(pluginId)
+        : undefined;
     const configurationFields = await this.options.configuration?.fields(pluginId);
     return {
-      plugin:
-        configurationFields === undefined
-          ? detail
-          : { ...detail, configFields: configurationFields.map((field) => structuredClone(field)) },
+      plugin: {
+        ...detail,
+        ...(retainedRollback && { retainedRollback }),
+        ...(configurationFields && { configFields: configurationFields.map((field) => structuredClone(field)) }),
+      },
       catalog: result.response.catalog,
     };
   }
@@ -437,8 +470,29 @@ export class PluginManagerService {
     }
     if (!isCatalogInstallRequest(request)) {
       const installed = await this.options.installer.install({ request });
-      await this.reconcileInstalledConfiguration(installed);
-      return installed;
+      try {
+        await this.reconcileInstalledConfiguration(installed);
+        return installed;
+      } finally {
+        // The installer has committed a new package. Open consoles must reread its fragment.
+        this.options.operationChanged?.(installed.pluginId);
+      }
+    }
+
+    if (request.rollback) {
+      if (request.source.catalogId !== MEMORY_PLUGIN_ID) {
+        throw new PluginManagerServiceError('ACTION_NOT_ALLOWED', 'This catalog plugin has no retained rollback path');
+      }
+      const installer = this.options.installer;
+      return this.running(MEMORY_PLUGIN_ID, 'install', () => installer.install({ request }));
+    }
+
+    if (request.rollback) {
+      if (request.source.catalogId !== MEMORY_PLUGIN_ID) {
+        throw new PluginManagerServiceError('ACTION_NOT_ALLOWED', 'This catalog plugin has no retained rollback path');
+      }
+      const installer = this.options.installer;
+      return this.running(MEMORY_PLUGIN_ID, 'install', () => installer.install({ request }));
     }
 
     const catalog = await this.readCatalog();

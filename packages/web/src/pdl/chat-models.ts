@@ -25,6 +25,7 @@ import { filterRecallEvents } from '@/hooks/recall-tool-events';
 import type { CatData } from '@/hooks/useCatData';
 import type { RoutingPreviewState } from '@/hooks/useRoutingPreview';
 import rawTips from '@/lib/capability-tips.seed.json';
+import { dshModelLabel } from '@/lib/dsh-model-label';
 import type { ChatMessage, QueueEntry, Thread, ToolEvent } from '@/stores/chat-types';
 import { type CloudRecoveryBinding, cloudRecoveryView } from './cloud-models';
 import { deliveryView, supplementView } from './delivery-models';
@@ -434,7 +435,8 @@ export function activeExecutionRows(data: ChatData, ui: ChatUiState) {
   return data.executions.map((x) => {
     const cat = data.cats.find((cat) => cat.id === x.catId),
       command = x.kind === 'managed_command';
-    const status = data.live?.[x.threadId]?.[x.catId],
+    const preparing = x.phase === 'preparing';
+    const status = preparing ? undefined : data.live?.[x.threadId]?.[x.catId],
       seconds = Math.floor((Date.now() - x.startedAt) / 1000);
     return {
       key: x.executionId,
@@ -445,6 +447,8 @@ export function activeExecutionRows(data: ChatData, ui: ChatUiState) {
       kind: x.executionKind === 'watcher' ? 'watch' : command ? 'command' : 'reply',
       activity: x.activity,
       what: x.activity,
+      preparing,
+      preparationExecutionId: preparing ? x.executionId : undefined,
       cur: ui.target === x.catId,
       thread: x.threadTitle || x.threadId,
       here: x.threadId === data.threadId,
@@ -561,6 +565,8 @@ export function chatModels(data: ChatData, ui: ChatUiState, input?: ChatProjecti
       avatarPath: cat.avatar,
       color: cat.color,
       model: cat.defaultModel,
+      // A DSH member stores an opaque [provider, model] ACP route; the card must not print that tuple.
+      modelLabel: dshModelLabel(cat.defaultModel),
       role: cat.roleDescription,
       breed: cat.breedDisplayName ?? '',
     }));
@@ -575,6 +581,7 @@ export function chatModels(data: ChatData, ui: ChatUiState, input?: ChatProjecti
           avatarPath: '',
           color: { primary: '', secondary: '' },
           model: '',
+          modelLabel: '',
           role: '',
           breed: '',
         });
@@ -1262,6 +1269,7 @@ export function chatModels(data: ChatData, ui: ChatUiState, input?: ChatProjecti
               who: member.id,
               rows: [{ who: member.id, name: member.name, breed: member.breed, handle: member.handle }],
               model: member.model,
+              modelLabel: member.modelLabel,
               role: member.role,
             }
           : null;
@@ -1337,10 +1345,11 @@ export function chatModels(data: ChatData, ui: ChatUiState, input?: ChatProjecti
     },
     get chatTicksParts() {
       const rows = sourceMessages();
+      let catalog: ReturnType<typeof members> | undefined;
       return {
         older: data.loading ? 'loading' : !data.hasMore ? 'done' : 'idle',
         ids: rows.map((item) => item.id),
-        item: (i: number) => {
+        item: (i: number, includeExcerpt = true) => {
           const item = rows[i];
           return {
             mid: item.id,
@@ -1348,8 +1357,8 @@ export function chatModels(data: ChatData, ui: ChatUiState, input?: ChatProjecti
             source: item.source,
             kind: item.type === 'user' ? 'user' : 'cat',
             time: item.timestamp,
-            name: item.catId ? members().find((m) => m.id === item.catId)?.name : data.me.name,
-            excerpt: text(item).md,
+            name: item.catId ? (catalog ??= members()).find((m) => m.id === item.catId)?.name : data.me.name,
+            ...(includeExcerpt ? { excerpt: text(item).md } : {}),
           };
         },
       };
@@ -1386,6 +1395,15 @@ export function chatModels(data: ChatData, ui: ChatUiState, input?: ChatProjecti
                 index,
                 text: q.content,
                 to: q.targetCats,
+                taskHandoff: q.taskHandoff,
+                taskHandoffWait: q.taskHandoffWait
+                  ? {
+                      ...q.taskHandoffWait,
+                      ownerName:
+                        members().find((m) => m.id === q.taskHandoffWait?.ownerCatId)?.name ??
+                        q.taskHandoffWait.ownerCatId,
+                    }
+                  : undefined,
                 delivery: (() => {
                   const source = data.messages.find((message) => message.id === q.messageId);
                   const lifecycle = source?.lifecycle?.kind === 'input' ? source.lifecycle : null;
@@ -1414,6 +1432,7 @@ export function chatModels(data: ChatData, ui: ChatUiState, input?: ChatProjecti
                     };
                   });
                 })(),
+                processing: q.status === 'processing',
                 queued: q.status === 'queued',
                 recallable: q.status === 'queued' && (!q.from || q.from.kind === 'user'),
                 orderable: q.status === 'queued',

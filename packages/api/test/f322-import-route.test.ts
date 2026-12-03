@@ -18,21 +18,21 @@ import { importExecutionBoundary } from './helpers/import-execution-boundary.js'
 delete process.env.DEFAULT_OWNER_USER_ID;
 
 const id = '019aaaaa-1111-7111-8111-111111111111';
-async function fixture(locked = false) {
+async function fixture(locked = false, projectPath = '/project', nativePath = projectPath) {
   const threads = new ThreadStore();
   const sessions = new SessionChainStore();
   const app = Fastify();
-  const thread = threads.create('u', undefined, '/project');
+  const thread = threads.create('u', undefined, projectPath);
   await app.register(sessionChainRoutes, {
     threadStore: threads,
     sessionChainStore: sessions,
-    resolveImportExecutionBoundary: importExecutionBoundary('/project'),
+    resolveImportExecutionBoundary: importExecutionBoundary(projectPath),
     inspectLocalSession: async () => {
       if (locked) throw Object.assign(new Error('active writer'), { code: 'SESSION_ACTIVE_WRITER' });
       return {
         sessionId: id,
         clientId: 'openai',
-        projectPath: '/project',
+        projectPath: nativePath,
         firstPrompt: 'fix import',
         lastActivityAt: 123,
         turnCount: null,
@@ -84,6 +84,27 @@ test('import persists the native origin and rejects a second thread; replaying t
     await f.app.close();
   }
 });
+
+test(
+  'Windows import keeps the native cwd when the thread uses different case and separators',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const nativePath = 'G:\\Fixture\\Project';
+    const f = await fixture(false, 'g:/fixture/project', nativePath);
+    try {
+      const response = await f.app.inject({
+        method: 'PATCH',
+        url: `/api/threads/${f.thread.id}/sessions/codex/bind`,
+        headers: { 'x-cat-cafe-user': 'u' },
+        payload: { cliSessionId: id, externalImport: true },
+      });
+      assert.equal(response.statusCode, 200);
+      assert.equal(response.json().session.externalImport.projectPath, nativePath);
+    } finally {
+      await f.app.close();
+    }
+  },
+);
 
 test('origin projection never enumerates a chain for ordinary or imported conversations', async () => {
   const f = await fixture();
@@ -163,6 +184,101 @@ test('a failed CLI-ID claim never projects a connected origin card', async () =>
       headers: { 'x-cat-cafe-user': 'u' },
     });
     assert.equal(projection.json().importedSession, null);
+  } finally {
+    await f.app.close();
+  }
+});
+
+test('an imported native snapshot becomes ready only after the already-claimed owner can retry the copy', async () => {
+  const threads = new ThreadStore();
+  const sessions = new SessionChainStore();
+  const app = Fastify();
+  const projectPath = process.platform === 'win32' ? 'G:\\Fixture\\Project' : '/project';
+  const thread = threads.create('u', undefined, projectPath);
+  const catId = 'opus';
+  const preparedIds: string[] = [];
+  let sourceBusy = true;
+  await app.register(sessionChainRoutes, {
+    threadStore: threads,
+    sessionChainStore: sessions,
+    resolveImportExecutionBoundary: async () => ({
+      boundary: await importExecutionBoundary(projectPath, 'anthropic')(),
+      async prepareNativeHistory(session, assertCurrent) {
+        await assertCurrent();
+        assert.equal(sessions.getByCliSessionId(id)?.id, session.id);
+        assert.equal(session.externalImport, undefined);
+        preparedIds.push(session.id);
+        if (sourceBusy) throw Object.assign(new Error('active writer'), { code: 'SESSION_ACTIVE_WRITER' });
+      },
+    }),
+    inspectLocalSession: async () => ({
+      sessionId: id,
+      clientId: 'anthropic',
+      projectPath,
+      firstPrompt: 'only synthetic data',
+      lastActivityAt: 123,
+      turnCount: null,
+    }),
+  });
+  const request = {
+    method: 'PATCH' as const,
+    url: `/api/threads/${thread.id}/sessions/${catId}/bind`,
+    headers: { 'x-cat-cafe-user': 'u' },
+    payload: { cliSessionId: id, externalImport: true },
+  };
+  try {
+    const first = await app.inject(request);
+    assert.equal(first.statusCode, 409);
+    assert.equal(first.json().code, 'SESSION_ACTIVE_WRITER');
+    const claimed = sessions.getByCliSessionId(id);
+    assert.ok(claimed?.hostExecutionBoundary);
+    assert.equal(claimed.externalImport, undefined);
+    assert.equal(threads.get(thread.id)?.sessionImport, undefined);
+    assert.deepEqual(preparedIds, [claimed.id]);
+
+    const manual = await app.inject({ ...request, payload: { cliSessionId: id } });
+    assert.equal(manual.statusCode, 200);
+    assert.deepEqual(preparedIds, [claimed.id]);
+    assert.equal(threads.get(thread.id)?.sessionImport, undefined);
+
+    sourceBusy = false;
+    const retried = await app.inject(request);
+    assert.equal(retried.statusCode, 200, retried.payload);
+    assert.equal(retried.json().session.id, claimed.id);
+    assert.equal(retried.json().session.externalImport.cliSessionId, id);
+    assert.equal(threads.get(thread.id)?.sessionImport?.sessionId, claimed.id);
+    assert.deepEqual(preparedIds, [claimed.id, claimed.id]);
+  } finally {
+    await app.close();
+  }
+});
+
+test('F322 import-ready publication cannot replace a newer native claim', async () => {
+  const f = await fixture();
+  const replacement = '019aaaaa-1111-7111-8111-222222222222';
+  const update = f.sessions.update.bind(f.sessions);
+  f.sessions.update = (recordId, patch) => {
+    if (patch.externalImport) f.sessions.bindCliSessionId(recordId, replacement);
+    return update(recordId, patch);
+  };
+  const commitBoundary = f.sessions.bindHostExecutionBoundary.bind(f.sessions);
+  f.sessions.bindHostExecutionBoundary = (recordId, expected, boundary, imported) => {
+    if (imported) f.sessions.bindCliSessionId(recordId, replacement);
+    return commitBoundary(recordId, expected, boundary, imported);
+  };
+  try {
+    const response = await f.app.inject({
+      method: 'PATCH',
+      url: `/api/threads/${f.thread.id}/sessions/codex/bind`,
+      headers: { 'x-cat-cafe-user': 'u' },
+      payload: { cliSessionId: id, externalImport: true },
+    });
+    assert.equal(response.statusCode, 409);
+    assert.equal(f.sessions.getByCliSessionId(id), null);
+    const current = f.sessions.getByCliSessionId(replacement);
+    assert.ok(current);
+    assert.equal(current.externalImport, undefined);
+    assert.equal(f.threads.get(f.thread.id)?.sessionImport, undefined);
   } finally {
     await f.app.close();
   }

@@ -325,7 +325,21 @@ export function builtinAccountIdForClient(client: ClientId): string | null {
   return sharedBuiltinAccountIdForClient(client);
 }
 
-export function filterAccounts(client: ClientId, profiles: ProfileItem[]): ProfileItem[] {
+export const agyAdapterRef = 'plugin:official.agent-agy/agy';
+
+export function filterAccounts(
+  client: ClientId,
+  profiles: ProfileItem[],
+  agentProvider?: string | null,
+): ProfileItem[] {
+  if (client === 'acp' && agentProvider === agyAdapterRef)
+    return profiles.filter(
+      (profile) =>
+        profile.clientId === 'google' &&
+        profile.authType === 'oauth' &&
+        !profile.syntheticNative &&
+        profile.agy?.storage === 'cli_file',
+    );
   // F161: Generic ACP is a transport, not tied to any provider family.
   // Any account (oauth or api_key, any client family) can supply credentials to the ACP carrier.
   if (client === 'acp') return profiles.filter((profile) => !profile.agy);
@@ -363,6 +377,14 @@ export function autoSlug(name: string, currentId?: string): string {
   if (currentId && /^cat-[a-z0-9]+$/.test(currentId)) return currentId;
   const rand = Math.random().toString(36).substring(2, 10);
   return `cat-${rand}`;
+}
+
+export function isStandaloneClaudeSdkRole(cat?: CatData | null): boolean {
+  return (
+    cat?.clientId === 'anthropic' &&
+    cat.carrier === 'sdk' &&
+    cat.agentProvider === 'plugin:local.agent-claude-code-sdk-candidate/claude-sdk'
+  );
 }
 
 export function initialState(cat?: CatData | null, draft?: HubCatEditorDraft | null): HubCatEditorFormState {
@@ -438,7 +460,7 @@ export function initialState(cat?: CatData | null, draft?: HubCatEditorDraft | n
     acpMaxLiveProcesses: acpConfig?.pool?.maxLiveProcesses !== undefined ? String(acpConfig.pool.maxLiveProcesses) : '',
     acpIdleTtlMinutes:
       acpConfig?.pool?.idleTtlMs !== undefined ? String(Math.round(acpConfig.pool.idleTtlMs / 60_000)) : '',
-    executionApproval: cat?.executionApproval ?? 'auto',
+    executionApproval: isStandaloneClaudeSdkRole(cat) ? cat?.executionApproval : (cat?.executionApproval ?? 'auto'),
     mcpSupport: cat?.mcpSupport ?? defaultMcpSupportForClient(clientId),
     sessionChain: String(cat?.sessionChain ?? true) as SessionChainValue,
     contextWindow: cat?.contextWindow ? String(cat.contextWindow) : '',

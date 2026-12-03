@@ -14,9 +14,11 @@ import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { appendAuditEntry, readAuditLog } from '../config/capabilities/capability-audit.js';
 import { buildInstallPreview } from '../config/capabilities/capability-install.js';
 import {
+  applyDiscoveryProvenance,
   type DiscoveryPaths,
   discoverExternalMcpServersTagged,
   healCatCafeMcpTopology,
+  mergeDiscoveryProvenance,
   readCapabilitiesConfig,
   reconcileMcpRuntimeConfig,
   toCapabilityEntry,
@@ -50,6 +52,8 @@ interface RouteError {
 interface McpEnvPatchRequest {
   env?: Record<string, string>;
   projectPath?: string;
+  /** Source config label (e.g. "claude", "codex") when a same-name server has several origins. */
+  source?: string;
 }
 
 function rejectRedactedInstallPayload(body: McpInstallRequest): RouteError | null {
@@ -140,6 +144,8 @@ export const capabilitiesMcpWriteRoutes: FastifyPluginAsync<{
     google: string;
     antigravity?: string;
   };
+  /** Overridable for isolated acceptance; defaults to the process home. */
+  getHomeDir?: () => string;
 }> = async (app, opts) => {
   const { getProjectRoot, getCliConfigPaths } = opts;
 
@@ -552,15 +558,47 @@ export const capabilitiesMcpWriteRoutes: FastifyPluginAsync<{
       }
 
       const before = structuredClone(cap);
-      const mergedEnv = cap.mcpServer.env ? { ...cap.mcpServer.env } : {};
-      Object.assign(mergedEnv, envPatch);
-      const after: CapabilityEntry = {
-        ...cap,
-        mcpServer: {
-          ...cap.mcpServer,
-          env: mergedEnv,
-        },
-      };
+      const rawSource = (body as { source?: unknown } | undefined)?.source;
+      if (rawSource !== undefined && typeof rawSource !== 'string') {
+        reply.status(400);
+        return { error: 'source must be a string' };
+      }
+      const patchSource = rawSource?.trim() || undefined;
+      const variants = cap.sourceVariants ?? [];
+      const variantIndex = patchSource ? variants.findIndex((variant) => variant.discoveredFrom === patchSource) : -1;
+      if (patchSource && variantIndex === -1 && patchSource !== cap.discoveredFrom) {
+        reply.status(400);
+        return { error: `Unknown source "${patchSource}" for MCP "${id}"` };
+      }
+      const withEnvPatch = <T extends { env?: Record<string, string> }>(server: T): T => ({
+        ...server,
+        env: { ...(server.env ?? {}), ...envPatch },
+      });
+      const after: CapabilityEntry = { ...cap };
+      // One request mutates exactly one target. An explicit source selects that
+      // variant (or the base when it has no variant). Without a source, the
+      // project override is the effective target; otherwise the base source.
+      if (patchSource) {
+        if (variantIndex >= 0) {
+          after.sourceVariants = variants.map((variant, index) =>
+            index === variantIndex ? { ...variant, mcpServer: withEnvPatch(variant.mcpServer) } : variant,
+          );
+        } else if (cap.mcpServer) {
+          after.mcpServer = withEnvPatch(cap.mcpServer);
+        }
+      } else if (cap.mcpServerOverride) {
+        after.mcpServerOverride = withEnvPatch(cap.mcpServerOverride);
+      } else {
+        if (cap.mcpServer) after.mcpServer = withEnvPatch(cap.mcpServer);
+        const targetLabel = cap.discoveredFrom;
+        if (targetLabel && variants.length > 0) {
+          after.sourceVariants = variants.map((variant) =>
+            variant.discoveredFrom === targetLabel
+              ? { ...variant, mcpServer: withEnvPatch(variant.mcpServer) }
+              : variant,
+          );
+        }
+      }
       nextConfig.capabilities[idx] = after;
 
       await writeCapabilitiesConfig(projectRoot, nextConfig);
@@ -597,7 +635,7 @@ export const capabilitiesMcpWriteRoutes: FastifyPluginAsync<{
       projectRoot = validated;
     }
 
-    const home = homedir();
+    const home = opts.getHomeDir?.() ?? homedir();
     const CAT_CAFE_BUILTIN_NAMES = new Set([
       'cat-cafe',
       'cat-cafe-collab',
@@ -632,24 +670,64 @@ export const capabilitiesMcpWriteRoutes: FastifyPluginAsync<{
         discoverExternalMcpServersTagged(userPaths),
       ]);
 
-      const existingIds = new Set(config.capabilities.filter((c) => c.type === 'mcp').map((c) => c.id));
+      const byId = new Map(config.capabilities.filter((c) => c.type === 'mcp').map((c) => [c.id, c] as const));
       const added: string[] = [];
-      for (const { server, discoveredFrom } of [...projectTagged, ...userTagged]) {
-        if (CAT_CAFE_BUILTIN_NAMES.has(server.name)) continue;
-        if (existingIds.has(server.name)) continue;
-        existingIds.add(server.name);
-        const entry = toCapabilityEntry(server);
-        entry.discoveredFrom = discoveredFrom;
-        config.capabilities.push(entry);
-        added.push(server.name);
+      const updated: string[] = [];
+
+      // Merge project + user declarations first, then compare the final result
+      // with the stored config. This keeps the count net: a brand-new entry is
+      // "added" only, and an unchanged refresh is a no-op.
+      const desired = new Map<string, (typeof projectTagged)[number]>();
+      const mergeDesired = (tagged: (typeof projectTagged)[number], projectScope: boolean) => {
+        const name = tagged.server.name;
+        const current = desired.get(name);
+        if (!current) {
+          desired.set(name, {
+            server: tagged.server,
+            discoveredFrom: tagged.discoveredFrom,
+            sources: [...tagged.sources],
+          });
+          return;
+        }
+        const byLabel = new Map(current.sources.map((source) => [source.discoveredFrom, source]));
+        // User first, project last: a project declaration wins the same label.
+        for (const source of tagged.sources) byLabel.set(source.discoveredFrom, source);
+        current.sources = [...byLabel.values()];
+        if (projectScope) {
+          current.server = tagged.server;
+          current.discoveredFrom = tagged.discoveredFrom;
+        }
+      };
+      for (const tagged of userTagged) mergeDesired(tagged, false);
+      for (const tagged of projectTagged) mergeDesired(tagged, true);
+
+      for (const tagged of desired.values()) {
+        const name = tagged.server.name;
+        if (CAT_CAFE_BUILTIN_NAMES.has(name)) continue;
+        const existing = byId.get(name);
+        if (!existing) {
+          const entry = toCapabilityEntry(tagged.server);
+          applyDiscoveryProvenance(entry, tagged);
+          config.capabilities.push(entry);
+          byId.set(name, entry);
+          added.push(name);
+          continue;
+        }
+        const candidate = structuredClone(existing);
+        if (!mergeDiscoveryProvenance(candidate, tagged)) continue;
+        const index = config.capabilities.indexOf(existing);
+        if (index === -1) continue;
+        config.capabilities[index] = candidate;
+        byId.set(name, candidate);
+        updated.push(name);
       }
 
-      if (added.length > 0) {
+      if (added.length > 0 || updated.length > 0) {
         await writeCapabilitiesConfig(projectRoot, config);
         await reconcileMcpRuntimeConfig(config, getCliConfigPaths(projectRoot), projectRoot);
       }
 
-      return { ok: true, added, count: added.length };
+      return { ok: true, added, updated, count: added.length + updated.length };
     });
   });
 

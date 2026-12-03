@@ -90,12 +90,13 @@ test('failed catch-up leaves the HTTP service available and close cancels its re
   assert.equal(attempts, 1);
 });
 
-test('production startup opts into deferred history and registers the background listener', () => {
+test('the Host signals project index activation and never executes a startup scanner', () => {
   const source = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
-  assert.match(
-    source,
-    /memoryServices\.indexBuilder\.rebuild\(\{\s*deferThreadIndexing: true,\s*deferDocumentEmbedding: true,/,
-  );
+  const factory = readFileSync(new URL('../src/domains/memory/factory.ts', import.meta.url), 'utf8');
+  assert.match(source, /onProjectIndexReady\(\(\) =>/);
+  assert.match(source, /projectIndex\(\{ kind: 'start' \}\)/);
+  assert.doesNotMatch(source, /registerProjectIndexStartup|indexBuilder\.rebuild\(|publishedDocuments\.start\(/);
+  assert.doesNotMatch(factory, /new IndexBuilder\(/);
   assert.match(source, /registerThreadIndexCatchUp\(app, memoryServices\.indexBuilder,/);
 });
 
@@ -131,5 +132,31 @@ test('vector catch-up warnings retain native timeout diagnostics instead of an e
     assert.equal(record.err?.code, 23);
   } finally {
     await app.close();
+  }
+});
+
+test('a retained plugin can rebuild documents before it supports the thread writer', async () => {
+  const { HostedProjectIndex } = await import('../dist/domains/memory/HostedProjectIndex.js');
+  const { SqliteEvidenceStore } = await import('../dist/domains/memory/SqliteEvidenceStore.js');
+  const { MemoryProviderCallError } = await import('../dist/domains/plugin/host-surface/memory/memory-plugin-host.js');
+  const store = new SqliteEvidenceStore(':memory:');
+  await store.initialize();
+  try {
+    const index = new HostedProjectIndex(store, {
+      project: async () => ({ docsIndexed: 1, docsSkipped: 0, durationMs: 0 }),
+      sourceRoot: '.',
+      threadListFn: async () => [
+        { id: 'retained-thread', title: 'Retained history', lastActiveAt: 0, participants: [] },
+      ],
+      threadWriter: async () => {
+        throw new MemoryProviderCallError('not_started');
+      },
+    });
+    const before = store.getDb().prepare('SELECT total_changes()').pluck().get();
+    const result = await index.rebuild();
+    assert.equal(result.docsIndexed, 1);
+    assert.equal(store.getDb().prepare('SELECT total_changes()').pluck().get(), before);
+  } finally {
+    store.close();
   }
 });

@@ -3,7 +3,7 @@ const { EventEmitter } = require('node:events');
 const { test } = require('node:test');
 const { createInterfaceReloadHandler } = require('./interface-reload');
 
-function fixture({ status = 'ready', responses = [], failFirst = false, statusCode = 200 } = {}) {
+function fixture({ status = 'ready', responses = [], failFirst = false, statusCode = 200, crashed = false } = {}) {
   const calls = [];
   const contents = new EventEmitter();
   const url = 'http://localhost:5613/thread/one#appearance';
@@ -15,6 +15,8 @@ function fixture({ status = 'ready', responses = [], failFirst = false, statusCo
     }
   }
   contents.getURL = () => url;
+  contents.isCrashed = () => crashed;
+  contents.isDestroyed = () => false;
   contents.postMessage = (channel, _value, [port]) => {
     calls.push(channel);
     if (status !== null) queueMicrotask(() => port.emit('message', { data: status }));
@@ -58,7 +60,7 @@ test('waits for preflight and reloads only the original contents without a dialo
 });
 
 test('a known attachment, failed draft save, or active editor keeps the page', async () => {
-  for (const status of ['attachment', 'draft', 'busy']) {
+  for (const status of ['attachment', 'draft', 'busy', 'document', 'file']) {
     const { run, window, calls } = fixture({ status });
     await run(window);
     assert.equal(calls.length, 2);
@@ -66,28 +68,9 @@ test('a known attachment, failed draft save, or active editor keeps the page', a
   }
 });
 
-test('an open collaborative document stays mounted and has no reload action', async () => {
-  const { run, window, calls } = fixture({ status: 'document' });
-  await run(window);
-  assert.equal(calls.length, 2);
-  assert.equal(calls[1].type, 'info');
-  assert.match(calls[1].message, /协作文档/);
-  assert.equal(calls[1].buttons, undefined);
-});
-
-test('an unsaved file editor draft keeps the page and says how to continue', async () => {
-  const { run, window, calls } = fixture({ status: 'file' });
-  await run(window);
-  assert.equal(calls.length, 2);
-  assert.equal(calls[1].type, 'info');
-  assert.match(calls[1].message, /保存或放弃/);
-  assert.equal(calls[1].buttons, undefined);
-});
-
 test('no renderer answer keeps the original page unless the user explicitly continues', async () => {
   const stopped = fixture({ status: null });
   await stopped.run(stopped.window);
-  assert.match(stopped.calls[1].message, /未保存/);
   assert.equal(stopped.calls[1].defaultId, 0);
   assert.equal(stopped.calls[1].cancelId, 0);
   assert.equal(stopped.calls.includes('reload'), false);

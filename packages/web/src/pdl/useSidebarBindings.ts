@@ -7,7 +7,7 @@ import { useChatStore } from '@/stores/chatStore';
 import type { ThreadLabel } from '@/stores/label-store';
 import type { SidebarSnapshotRow } from '@/stores/sidebarProjectionStore';
 import { useSidebarProjectionStore } from '@/stores/sidebarProjectionStore';
-import { apiSessionIdentity } from '@/utils/api-session-identity';
+import { API_HTTP_RECOVERED, apiSessionIdentity } from '@/utils/api-session-identity';
 import { extractPendingLabelSuggestions, filterSuggestions, type PendingLabelSpec } from '@/utils/batch-apply-labels';
 import {
   invalidateSidebarProjection,
@@ -26,27 +26,38 @@ export interface SidebarOwner {
 export interface SidebarSource {
   owner: SidebarOwner | null;
   hasOlderThreads?: boolean;
+  readState?: 'loading' | 'error' | 'empty' | 'ready' | 'refreshing' | 'stale';
   classification: {
     phase: string;
     error: string;
+    organizerThreadId?: string;
     newLabels: PendingLabelSpec[];
     suggestions: { threadId: string; labels: string[]; accepted: boolean }[];
   };
   attention: (Pick<SidebarSnapshotRow, 'id' | 'unreadCount' | 'hasUserMention' | 'presence'> & { lastWho: string })[];
 }
 
-export function useSidebarBindings(data: ChatData, needed: boolean | number = false) {
+export function useSidebarBindings(data: ChatData, needed: boolean | number = false, socketConnected = false) {
+  const sidebarDemanded = Boolean(needed);
   const projection = useSidebarProjectionStore((s) => s.rows);
   const hasOlderThreads = useSidebarProjectionStore((s) => s.hasOlderThreads);
+  const readState = useSidebarProjectionStore((s) => {
+    if (!s.hasCanonicalSnapshot) return s.readFailed ? 'error' : 'loading';
+    if (s.refreshing) return 'refreshing';
+    if (s.readFailed) return 'stale';
+    return s.rows.length ? 'ready' : 'empty';
+  });
   const sequence = useRef(0);
+  const recoverRead = useRef<(() => void) | undefined>();
+  const previousSocket = useRef(socketConnected);
   const read = useRef<{ owner: SidebarOwner | null; error: unknown }>({ owner: null, error: null });
   const [, changed] = useState(0);
-  const classification = useRef<{
-    phase: string;
-    error: string;
-    newLabels: PendingLabelSpec[];
-    suggestions: { threadId: string; labels: string[]; accepted: boolean }[];
-  }>({ phase: 'idle', error: '', newLabels: [], suggestions: [] });
+  const classification = useRef<SidebarSource['classification']>({
+    phase: 'idle',
+    error: '',
+    newLabels: [],
+    suggestions: [],
+  });
   const source = useRef<SidebarSource>({ owner: null, classification: classification.current, attention: [] });
   const attention = useMemo(
     () =>
@@ -66,6 +77,7 @@ export function useSidebarBindings(data: ChatData, needed: boolean | number = fa
   );
   if (source.current.attention !== attention) source.current = { ...source.current, attention };
   if (source.current.hasOlderThreads !== hasOlderThreads) source.current = { ...source.current, hasOlderThreads };
+  if (source.current.readState !== readState) source.current = { ...source.current, readState };
   const publish = () => {
     source.current = { ...source.current, owner: read.current.owner };
     source.current = { ...source.current, classification: classification.current };
@@ -75,14 +87,13 @@ export function useSidebarBindings(data: ChatData, needed: boolean | number = fa
     read.current = { owner, error: null };
     publish();
   };
-  const load = useCallback(async (fresh = true) => {
+  const load = useCallback(async () => {
     const ticket = ++sequence.current;
     const identity = apiSessionIdentity.getSnapshot();
     try {
       const [preferences, labels] = await Promise.all([
         request<SidebarOwner['preferences']>('/api/config/thread-attention', undefined, { afterCurrentGet: true }),
         request<ThreadLabel[]>('/api/labels', undefined, { afterCurrentGet: true }),
-        fresh ? invalidateSidebarProjection() : refreshSidebarThreadSnapshot(),
       ]);
       if (ticket === sequence.current && identity === apiSessionIdentity.getSnapshot()) accept({ preferences, labels });
     } catch (error) {
@@ -93,36 +104,107 @@ export function useSidebarBindings(data: ChatData, needed: boolean | number = fa
     }
   }, []);
   useEffect(() => {
-    if (!needed) return;
+    if (!sidebarDemanded) return;
+    let active = true;
+    let recoverAfterCurrent = false;
+    let recovering = false;
+    const retry = () => {
+      recovering = true;
+      void refreshSidebarThreadSnapshot().finally(() => {
+        recovering = false;
+      });
+    };
+    const recover = (confirmedHttpRecovery = false) => {
+      if (recovering) return;
+      const { refreshing, readFailed } = useSidebarProjectionStore.getState();
+      if (refreshing && (readFailed || confirmedHttpRecovery)) recoverAfterCurrent = true;
+      else if (readFailed && !refreshing) retry();
+    };
+    const recoverHttp = () => recover(true);
+    recoverRead.current = recover;
+    const releaseRead = useSidebarProjectionStore.subscribe((state, previous) => {
+      if (!recoverAfterCurrent || state.refreshing || !previous.refreshing) return;
+      recoverAfterCurrent = false;
+      if (state.readFailed) {
+        queueMicrotask(() => {
+          const current = useSidebarProjectionStore.getState();
+          if (active && !recovering && current.readFailed && !current.refreshing) retry();
+        });
+      }
+    });
     const refresh = () => {
       void load().catch(() => {});
+      void invalidateSidebarProjection();
+    };
+    const recoverVisible = () => {
+      const { hasCanonicalSnapshot, readFailed } = useSidebarProjectionStore.getState();
+      if (hasCanonicalSnapshot && !readFailed) refresh();
+      else {
+        void load().catch(() => {});
+        recover();
+      }
+    };
+    let foregroundGeneration: number | undefined;
+    const refreshForeground = () => {
+      recover();
+      const { generation } = apiSessionIdentity.getSnapshot();
+      if (foregroundGeneration === generation) return;
+      foregroundGeneration = generation;
+      const { hasCanonicalSnapshot, readFailed } = useSidebarProjectionStore.getState();
+      void Promise.all([load(), hasCanonicalSnapshot && !readFailed ? invalidateSidebarProjection() : undefined])
+        .catch(() => {})
+        .finally(() => {
+          if (foregroundGeneration === generation) foregroundGeneration = undefined;
+        });
     };
     const visible = () => {
-      if (document.visibilityState === 'visible') refresh();
+      if (document.visibilityState === 'visible') refreshForeground();
     };
-    void load(false).catch(() => {});
-    const events = [THREAD_ATTENTION_INVALIDATED, 'focus', 'online', 'cat-cafe:socket-reconnected'];
+    const recoveryEvents = ['online', 'cat-cafe:socket-reconnected'];
     const approved = (event: Event) => {
       const detail = (event as CustomEvent<{ status?: string; createdThreadId?: string }>).detail;
       if (detail?.status === 'approved' && detail.createdThreadId) refresh();
     };
     window.addEventListener('cat-cafe:proposal-updated', approved);
-    events.forEach((event) => window.addEventListener(event, refresh));
+    window.addEventListener('focus', refreshForeground);
+    window.addEventListener(THREAD_ATTENTION_INVALIDATED, refresh);
+    recoveryEvents.forEach((event) => window.addEventListener(event, recoverVisible));
+    window.addEventListener(API_HTTP_RECOVERED, recoverHttp);
     document.addEventListener('visibilitychange', visible);
     const releaseIdentity = apiSessionIdentity.subscribe(() => {
       ++sequence.current;
+      recoverAfterCurrent = false;
       read.current = { owner: null, error: null };
       publish();
-      refresh();
+      if (apiSessionIdentity.getSnapshot().ownerUserId) {
+        void load().catch(() => {});
+        void refreshSidebarThreadSnapshot();
+      }
     });
     return () => {
+      active = false;
       ++sequence.current;
-      events.forEach((event) => window.removeEventListener(event, refresh));
+      window.removeEventListener('focus', refreshForeground);
+      recoverRead.current = undefined;
+      releaseRead();
+      window.removeEventListener(THREAD_ATTENTION_INVALIDATED, refresh);
+      recoveryEvents.forEach((event) => window.removeEventListener(event, recoverVisible));
+      window.removeEventListener(API_HTTP_RECOVERED, recoverHttp);
       window.removeEventListener('cat-cafe:proposal-updated', approved);
       document.removeEventListener('visibilitychange', visible);
       releaseIdentity();
     };
+  }, [sidebarDemanded, load]);
+  useEffect(() => {
+    if (!needed) return;
+    void load().catch(() => {});
+    void refreshSidebarThreadSnapshot();
   }, [needed, load]);
+  useEffect(() => {
+    const connected = socketConnected && !previousSocket.current;
+    previousSocket.current = socketConnected;
+    if (connected) recoverRead.current?.();
+  }, [socketConnected]);
   useEffect(() => {
     const sidebar = useSidebarProjectionStore.getState();
     if (
@@ -136,6 +218,9 @@ export function useSidebarBindings(data: ChatData, needed: boolean | number = fa
   }, [needed, data.threadId]);
   const action = async (name: string, args: Record<string, string>) => {
     switch (name) {
+      case 'sidebarRetry':
+        await refreshSidebarThreadSnapshot();
+        return true;
       case 'sidebarLoadEarlier':
         return readEarlierSidebarThreads();
       case 'clDismiss':
@@ -144,6 +229,7 @@ export function useSidebarBindings(data: ChatData, needed: boolean | number = fa
         return true;
       case 'clSuggest': {
         const state = classification.current;
+        if (state.phase === 'generating') return true;
         Object.assign(state, { phase: 'generating', error: '', newLabels: [], suggestions: [] });
         publish();
         try {
@@ -157,6 +243,8 @@ export function useSidebarBindings(data: ChatData, needed: boolean | number = fa
           const organizer =
             threads.find((t) => t.title === 'Thread 整理助手') ??
             (await write<{ id: string }>('/api/threads', { title: 'Thread 整理助手' }));
+          state.organizerThreadId = organizer.id;
+          publish();
           const format = labels.length
             ? '<!-- SUGGESTIONS_JSON:{"threadId1":["labelId1"]} -->'
             : '<!-- SUGGESTIONS_JSON:{"newLabels":[{"name":"标签名","color":"#hex"}],"assignments":{"threadId1":["标签名"]}} -->';

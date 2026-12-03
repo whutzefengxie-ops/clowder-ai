@@ -158,6 +158,7 @@ export interface RouteStrategyDeps {
   toolUsageCounter?: import('../../tool-usage/ToolUsageCounter.js').ToolUsageCounter;
   /** F188 Phase F AC-F10: Tool event log (append-only sequence, fire-and-forget) */
   toolEventLog?: import('../../tool-usage/ToolEventLog.js').ToolEventLog;
+  persistRecallEvents?: import('../../../../memory/recall-correlation-hook.js').PersistRecallEvents;
   /** F188 Phase F AC-F10 (AS-4): Skill load event log (fire-and-forget on Skill tool_use) */
   skillLoadEventLog?: import('../../tool-usage/SkillLoadEventLog.js').SkillLoadEventLog;
   /** F148 Phase F: Task store for navigation context (optional, fail-open) */
@@ -1046,6 +1047,7 @@ const USER_FACING_SYSTEM_INFO_TYPES = new Set([
   // and the reader both see it, so it must survive refresh like any other user-facing notice.
   'a2a_multi_target_serialized',
   'cloud_bridge_status',
+  'default_workspace',
   'governance_blocked',
   'invocation_preempted',
   // F215 BLOCKING 1 fix: relay signal produces a user-visible text card before this signal,
@@ -1428,6 +1430,7 @@ export interface IncrementalContextOptions {
    * pass this only from InvocationParams.contextPromptFactory, after preflight.
    */
   contextProjection?: ContextModeProjection;
+  replayManuallySealedHistory?: boolean;
 }
 
 /** One mapper for every route surface consuming an epoch-owner decision. */
@@ -2105,7 +2108,9 @@ async function assembleIncrementalContextInternal(
 
   if (contextMode === 'cold' || deltaSize === 'large') {
     const replacementWindow =
-      cursor && isEmptyRuntimeReplacementTransition(options?.contextProjection?.transition)
+      cursor &&
+      (isEmptyRuntimeReplacementTransition(options?.contextProjection?.transition) ||
+        (contextMode === 'cold' && options?.replayManuallySealedHistory))
         ? await buildReplacementWindowMessages({
             deps,
             threadId,

@@ -36,6 +36,7 @@ jobs:
       - run: node .github/scripts/check-public-test-ci-contract.mjs
       - name: Verify real namespace receipt and privilege boundary
         run: |
+          pnpm --filter @clowder-ai/agent-access... build
           python3 -B .github/scripts/public-test-namespace-init.test.py
           sudo --preserve-env "$(command -v node)" --test .github/scripts/run-public-test-distributable.test.mjs
       - run: pnpm check
@@ -499,6 +500,8 @@ jobs:
           packages/api/test/opencode-model-id-request.test.js
         env:
           REQUIRE_OPENCODE_MODEL_ID_TEST: '1'
+      - name: Install desktop runtime dependencies
+        run: npm ci --prefix desktop --omit=dev --ignore-scripts --no-audit --no-fund
       - name: Desktop tests
         run: node --test desktop/*.test.js
 

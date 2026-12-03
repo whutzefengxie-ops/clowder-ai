@@ -285,6 +285,98 @@ test('pending native binding projects session_init, preserves frozen prompt, and
   assert.equal(provider.calls.open.length, 1);
 });
 
+test('an open-bound native session carries its id on the terminal metadata', async () => {
+  const { bridge, provider } = fixture();
+  provider.binding = { state: 'bound', nativeSessionId: 'native-open' };
+  provider.events = [turn('done', { outcome: 'completed' })];
+  const messages = await collect(bridge.invoke('frozen', options()));
+  assert.deepEqual(
+    messages.map((m) => m.type),
+    ['done'],
+  );
+  assert.equal(messages[0].metadata.sessionId, 'native-open');
+});
+
+test('a changed exact resume does not report the previous native ID until a binding is observed', async () => {
+  const { bridge, provider } = fixture();
+  const exact = (sessionId) => options({ sessionId, requireExactResume: true });
+  const [before] = await collect(bridge.invoke('old session', exact('native')));
+  assert.equal(before.metadata.sessionId, 'native');
+
+  provider.events = [
+    turn('error', { code: 'resume_unavailable', message: 'Requested native session is unavailable' }),
+    turn('done', { outcome: 'failed', errorCode: 'resume_unavailable' }),
+  ];
+  const refused = await collect(bridge.invoke('missing session', exact('new-native')));
+  assertFailure(refused, 'resume_unavailable', 'Requested native session is unavailable');
+  assert.deepEqual(
+    refused.map(({ metadata }) => metadata.sessionId),
+    [undefined, undefined],
+  );
+
+  provider.events = [turn('done', { outcome: 'completed' })];
+  const [stillBound] = await collect(bridge.invoke('old session again', exact('native')));
+  assert.equal(stillBound.metadata.sessionId, 'native');
+  const [noRequestedId] = await collect(bridge.invoke('implicit binding', exact(undefined)));
+  assert.equal(noRequestedId.metadata.sessionId, 'native');
+
+  provider.events = [
+    session('native_bound', { nativeSessionId: 'new-native' }),
+    turn('done', { outcome: 'completed' }),
+  ];
+  const confirmed = await collect(bridge.invoke('confirmed session', exact('new-native')));
+  assert.deepEqual(
+    confirmed.map(({ type }) => type),
+    ['session_init', 'done'],
+  );
+  assert.deepEqual(
+    confirmed.map(({ metadata }) => metadata.sessionId),
+    ['new-native', 'new-native'],
+  );
+  assert.equal(provider.calls.open.length, 1);
+});
+
+test('abort before dispatch opens no provider session', async () => {
+  const { bridge, provider } = fixture();
+  const controller = new AbortController();
+  const run = collect(bridge.invoke('stop', options({ signal: controller.signal })));
+  controller.abort();
+  assert.deepEqual(
+    (await run).map(({ type, errorCode }) => [type, errorCode]),
+    [['done', 'cancelled']],
+  );
+  assert.equal(provider.calls.open.length, 0);
+});
+
+for (const [reason, outcome] of [
+  ['ACP client closed', 'cancelled'],
+  ['permission denied', 'session_contract_failed'],
+]) {
+  test('abort during open preserves terminal classification for ' + reason, async (t) => {
+    const { bridge, provider } = fixture();
+    const gate = deferred();
+    const entered = deferred();
+    provider.openGate = gate;
+    provider.openError = new Error(reason);
+    const open = provider.openSession.bind(provider);
+    t.mock.method(provider, 'openSession', (...args) => {
+      const pending = open(...args);
+      entered.resolve();
+      return pending;
+    });
+    const controller = new AbortController();
+    const run = collect(bridge.invoke('stop', options({ signal: controller.signal })));
+    await entered.promise;
+    controller.abort();
+    gate.resolve();
+    assert.deepEqual(
+      (await run).map(({ type, errorCode }) => [type, errorCode]),
+      [['done', outcome]],
+    );
+    assert.equal(provider.calls.open.length, 1);
+  });
+}
+
 test('simultaneous first calls share open; active turn is busy without second start', async () => {
   const { bridge, provider } = fixture();
   provider.openGate = deferred();

@@ -33,7 +33,7 @@
 
 import type { CatId } from '@cat-cafe/shared';
 import type { AgentMessage, TokenUsage } from '../../types.js';
-import { extractClaudeUsage, transformClaudeEvent } from './claude-ndjson-parser.js';
+import { extractClaudeUsage, transformClaudeEvent, withReportedClaudeCost } from './claude-ndjson-parser.js';
 import type { ClaudeTextBoundaryState } from './claude-text-boundaries.js';
 
 export interface TranscriptEntriesToAgentMessagesOptions {
@@ -251,7 +251,7 @@ export function finalizeTranscriptUsage(acc: UsageAccumulator, terminalMeta?: Te
 
   const result = extractClaudeUsage(syntheticResult);
   if (acc.lastTurnInputTokens != null) result.lastTurnInputTokens = acc.lastTurnInputTokens;
-  return result;
+  return withReportedClaudeCost(result);
 }
 
 /**

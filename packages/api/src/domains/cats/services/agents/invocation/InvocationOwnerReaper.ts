@@ -217,16 +217,23 @@ export class InvocationOwnerReaper {
       return;
     }
 
-    // The exact Queue producer owns a completed child through parent and reply settlement.
+    // An in-flight Queue execution owns preparation before the first child and settlement after child completion.
     const parentStatus = probe.record?.status;
-    if (
+    const preparing = probe.verdict === 'absent' && parentStatus === 'running';
+    const settlingFinishedChild =
       probe.verdict === 'terminal' &&
       probe.children.some(
         ({ status }) =>
           (status === 'succeeded' || status === 'failed') && (parentStatus === 'running' || parentStatus === status),
-      ) &&
-      [...candidate.targetCats].some((catId) =>
-        this.options.hasActiveQueueProducer?.(candidate.threadId, candidate.userId, catId, candidate.executionId),
+      );
+    if (
+      (preparing || settlingFinishedChild) &&
+      [...candidate.targetCats].some(
+        (catId) =>
+          this.options.hasActiveQueueProducer?.(candidate.threadId, candidate.userId, catId, candidate.executionId) &&
+          (!preparing ||
+            this.options.invocationTracker.classifyExecutionId(candidate.threadId, catId, candidate.executionId) ===
+              'matching'),
       )
     ) {
       await this.recordActiveCandidate(candidate, probe, now, result);

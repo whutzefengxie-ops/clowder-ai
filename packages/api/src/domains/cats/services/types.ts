@@ -142,6 +142,8 @@ export interface MessageMetadata {
   executionAccount?: import('@cat-cafe/shared').ExecutionAccountSnapshot;
   provider: string;
   model: string;
+  /** Host-observed carrier for the invocation that reported usage. */
+  usageCarrier?: string;
   sessionId?: string;
   /**
    * F198 Bug #3: bg carrier surfaces the daemon's freshly-forked conversation
@@ -1196,6 +1198,20 @@ export interface AgentServiceOptions {
   agyAccount?: { readonly credentialHome: string; readonly storage: 'cli_file' };
   /** F320: immutable selected account launch snapshot; independent of displayName/token refresh. */
   codexAccountLaunch?: CodexAccountLaunchDescriptor;
+  /** Frozen gateway identity for the Host's standalone Codex exec grant. */
+  codexGatewayCredentialVersion?: string;
+  /** A legacy import can resume through V2 only after a copy was published under this Host boundary. */
+  codexImportedHistory?: { nativeSessionId: string; published: boolean };
+  /** Host-side catalog root used to revalidate the selected account before a native launch. */
+  executionAccountProjectRoot?: string;
+  /** Saved, Host-only launch descriptor for an explicitly selected session adapter. */
+  registeredAcpLaunch?: Readonly<{
+    projectRoot: string;
+    config: import('../../../config/cat-config-loader.js').AcpVariantConfig;
+    environment?: Readonly<Record<string, string>>;
+    agyProfile?: import('@cat-cafe/shared').AgyProfileConfig;
+    executionApproval?: 'auto' | 'ask_user';
+  }>;
   /** Rich content blocks (e.g. images) to pass to the CLI agent */
   contentBlocks?: readonly MessageContent[];
   /** Upload directory for resolving image paths */
@@ -1248,6 +1264,8 @@ export interface AgentServiceOptions {
    * those same values cross the provider boundary.
    */
   beforeProviderLaunch?: (request: PreparedProviderRequestV1) => Promise<ProviderRequestGenerationCommitV1>;
+  /** Recheck the Host's bound native ID just before a delayed provider handoff. */
+  assertSessionBindingCurrent?: () => Promise<void>;
   onLiveInputOutcome?: (receipt: LiveProviderInputOutcome) => Promise<void>;
 }
 
@@ -1325,6 +1343,8 @@ export interface AgentService {
    * that link claim a stop it cannot prove.
    */
   readonly windowsProviderHosts?: boolean;
+  /** The pinned Host provider's policy for the selected saved launch. */
+  requiresExactSavedResume?(options: Pick<AgentServiceOptions, 'registeredAcpLaunch'>): boolean;
   /** Host-owned implementation identity; a pinned registered view rejects a replaced generation. */
   implementationSnapshot?(): Readonly<{
     key: string;

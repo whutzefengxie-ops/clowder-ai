@@ -174,7 +174,8 @@ export function createMemberSessionRouter(deps: MemberRouterServices) {
           if (memberClaim && stop?.invocationId === memberClaim.invocationId) {
             pendingProviderStops.set(forwarded, {
               ...stop,
-              settleMemberReceipt: async () => {
+              settleMemberReceipt: async (responseMessageId) => {
+                if (responseMessageId !== memberClaim.responseMessageId) return;
                 await executions.settle(memberClaim);
               },
             });

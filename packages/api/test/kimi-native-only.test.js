@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { nativeOpeningCapsuleRevision } from '../dist/domains/cats/services/agents/invocation/request-generation-capsule-source.js';
-import { KimiAgentService } from '../dist/domains/cats/services/agents/providers/KimiAgentService.js';
+import { KimiAgentService } from './fixtures/legacy/KimiAgentService.mjs';
 import { isKimiNativeL0ChannelAvailable } from '../dist/domains/cats/services/agents/providers/kimi-l0-agent-file.js';
 import { discoverAdditionalRuntimes } from '../dist/routes/native-additional-runtimes.js';
 import { invalidateCliCommand } from '../dist/utils/cli-resolve.js';

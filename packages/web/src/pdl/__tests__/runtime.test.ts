@@ -23,10 +23,12 @@ import { initial as artworkReviewFixture } from '@/components/content-review/__t
 import { artifactRoundRequestSource } from '@/components/content-review/artifact-modification-source';
 import { CLIENT_OPTIONS, carrierOptionsForClient, initialState } from '@/components/hub-cat-editor.model';
 import { model as teamModel } from '@/components/routing-context/__tests__/team-panel-fixtures';
+import { runtimeDefaults } from '@/components/settings/members/member-runtime-draft';
 import { apiFetch } from '@/utils/api-client';
 import { digest as filmDigest, project as filmDocument } from '../../../../shared/src/__tests__/video-project.fixtures';
 import { screening as filmScreening } from '../../../../shared/src/__tests__/video-project-screening.fixtures';
 import { chatModels, composerTrigger } from '../chat-models';
+import { detectNativeMembers, runMemberProviderSetup } from '../member-actions';
 import { request } from '../owner-api';
 import { scriptSources } from '../runtime';
 import { opinionComparison } from '../useFilmBindings';
@@ -60,6 +62,7 @@ const { JSDOM } = createRequire(import.meta.url)('jsdom');
 vi.mock('@/utils/api-client', () => ({ apiFetch: vi.fn(), API_URL: 'https://api.test' }));
 type EngineData = Window['clowderChat'];
 type FixtureApi = {
+  readDefaultTheme?: () => Promise<unknown>;
   get: (path: string, params?: Record<string, string>) => Promise<unknown>;
   post: (path: string, params: Record<string, string>, body: unknown) => Promise<unknown>;
   action: (name: string, args: Record<string, string>, element?: HTMLElement) => unknown;
@@ -354,6 +357,7 @@ async function boot(
     project: { ...fixtureInput(data).project, workbench: fixtureWorkbenchSource(data), ...projectSource },
   };
   const port = {
+    readDefaultTheme: undefined as FixtureApi['readDefaultTheme'],
     needed: vi.fn(),
     threadId: data.threadId,
     exportMids,
@@ -495,12 +499,135 @@ async function boot(
       push();
     }
   };
-  await w.clowderChat.start(port, chatModels);
+  await w.clowderChat.start(port, chatModels, port.readDefaultTheme).catch((error: unknown) => {
+    dom.window.close();
+    throw error;
+  });
   if ('desktopUpdateState' in viewFixture())
     w.eval('S.desktopUpdate = chatDataCopy(chatDataSnapshot.testOwnerViews.desktopUpdateState)');
   if (!richRenderer) await w.__settled();
   return { dom, w, data, ui, action, port, errors, buildModels, push, terminals };
 }
+
+it('opens the workspace with its bundled theme while optional startup reads are pending', async () => {
+  const preferences = Promise.withResolvers<unknown>();
+  const catalog = Promise.withResolvers<unknown>();
+  const background = new Promise(() => {});
+  const requests = vi.fn();
+  const writes = vi.fn();
+  const { dom, w } = await boot(undefined, undefined, undefined, {}, (port) => {
+    port.readDefaultTheme = () => builtinThemes.read('default');
+    const { get, post } = port;
+    port.get = async (path, params) => {
+      requests(path);
+      if (path === '/api/config/console-themes') return preferences.promise;
+      if (path === '/api/console-themes/packages') return catalog.promise;
+      if (path === '/api/config/chat-background/images') return background;
+      return get(path, params);
+    };
+    port.post = async (path, params, body) => {
+      if (path === '/api/config/console-themes') writes(body);
+      return post(path, params, body);
+    };
+  });
+  try {
+    expect(w.document.getElementById('app').childElementCount).toBeGreaterThan(0);
+    expect(requests).toHaveBeenCalledWith('/api/config/chat-background/images');
+    expect(requests).not.toHaveBeenCalledWith('/api/console-themes/packages/default');
+    expect(w.eval('PDL_THEME.id')).toBe('default');
+    const reload = vi.fn();
+    dom.virtualConsole.on('jsdomError', reload);
+    preferences.resolve({ themes: { active: 'pkg:v2', customs: [] } });
+    catalog.resolve({ packages: [{ id: 'v2' }] });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(requests).not.toHaveBeenCalledWith('/api/console-themes/packages/v2');
+    expect(w.eval('PDL_THEME.id')).toBe('default');
+    expect(writes).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+  } finally {
+    dom.window.close();
+  }
+});
+
+it('rejects startup when the required built-in theme cannot be loaded', async () => {
+  await expect(
+    boot(undefined, undefined, undefined, {}, (port) => {
+      port.readDefaultTheme = () => Promise.reject(new Error('built-in theme unavailable'));
+    }),
+  ).rejects.toThrow('built-in theme unavailable');
+});
+
+it('rejects startup when the first workspace draw throws', async () => {
+  await expect(
+    boot(undefined, undefined, undefined, {}, (port) => {
+      port.readDefaultTheme = async () => ({
+        ...((await builtinThemes.read('default')) as Record<string, unknown>),
+        components: { fault: { css: [], js: ["go = function () { throw new Error('first draw failed'); };"] } },
+      });
+    }),
+  ).rejects.toThrow('first draw failed');
+});
+
+it.each(['sys:1', 'pkg:v2'])('renders local sidebar retry and keeps old rows in %s', async (active) => {
+  const { dom, w, action, port } = await boot(undefined, undefined, undefined, {}, (fixture) => {
+    const get = fixture.get;
+    fixture.get = (path, params) =>
+      path === '/api/config/console-themes' ? Promise.resolve({ themes: { active, customs: [] } }) : get(path, params);
+  });
+  const original = port.sidebarData;
+  try {
+    w.clowderChat.pushSidebar({ ...original, threads: [], load: 'error', readState: 'error' });
+    await w.__settled();
+    expect(w.eval("pdlView('nav.threads')")).toContain('会话列表加载失败。');
+    const retry = w.document.querySelector('[data-act="sidebarRetry"]');
+    expect(retry?.textContent).toBe('重试');
+    retry.click();
+    await w.__settled();
+    expect(action).toHaveBeenCalledWith('sidebarRetry', {}, undefined);
+
+    w.clowderChat.pushSidebar({ ...original, load: '', readState: 'refreshing' });
+    expect(w.eval("pdlView('nav.threads')")).toContain('正在更新会话列表…');
+    expect(w.eval("pdlView('nav.threads')")).toContain('对话绑定验收');
+    w.clowderChat.pushSidebar({ ...original, load: '', readState: 'stale' });
+    expect(w.eval("pdlView('nav.threads')")).toContain('会话列表更新失败，显示上次结果。');
+    expect(w.eval("pdlView('nav.threads')")).toContain('对话绑定验收');
+    w.clowderChat.pushSidebar({ ...original, threads: [], load: '', readState: 'empty' });
+    expect(w.eval("pdlView('nav.threads')")).toContain('暂无会话。');
+    expect(w.eval("pdlView('nav.threads')")).not.toContain('sidebarRetry');
+  } finally {
+    dom.window.close();
+  }
+});
+
+it.each([
+  { active: 'sys:1', view: 'works.recent' },
+  { active: 'pkg:v2', view: 'v2.home.works' },
+])('offers All Works without retry for an incomplete recent read in $active', async ({ active, view }) => {
+  const { dom, w } = await boot(
+    undefined,
+    (data) => {
+      data.threadId = 'default';
+    },
+    undefined,
+    {},
+    (fixture) => {
+      const get = fixture.get;
+      fixture.get = (path, params) =>
+        path === '/api/config/console-themes' ? Promise.resolve({ themes: { active, customs: [] } }) : get(path, params);
+    },
+    {},
+    { recentWorks: { projectId: null, load: 'partial', artifacts: [] } },
+  );
+  try {
+    const section = w.document.createElement('div');
+    section.innerHTML = w.eval('pdlView(' + JSON.stringify(view) + ')');
+    expect(section.textContent).toContain('暂未确认近期作品，可到全部作品查看更多记录。');
+    expect(section.querySelector('[data-act="wsTool"][data-k="works-t"]')?.textContent).toContain('全部');
+    expect(section.querySelector('[data-act="cafeRwRetry"]')).toBeNull();
+  } finally {
+    dom.window.close();
+  }
+});
 
 it.each([
   { label: 'missing from the catalog', status: null, missing: true },
@@ -772,6 +899,33 @@ describe('unmodified runtime and project chat bindings', () => {
     }
   });
 
+  it('sends the composer owner both removal actions for recovered references', async () => {
+    const { dom, w, action } = await boot(undefined, (data) => {
+      data.contexts = [
+        { v: 1, id: 'restored-context', kind: 'thread', threadId: 'source', title: 'Recovered context' },
+      ];
+      data.reply = { id: 'reply-1', content: 'Recovered reply', senderCatId: 'codex' };
+    });
+    try {
+      const composer = w.document.querySelector('[data-view="chat.composer"]');
+      const dismissContext = composer.querySelector('[data-entity="ctx"],[data-path="cs.ctx"]');
+      const dismissReply = composer.querySelector('[aria-label="\u53d6\u6d88\u5f15\u7528"]');
+      expect(w.eval('CS.reply')).toBeNull();
+      expect(dismissContext).not.toBeNull();
+      expect(dismissReply).not.toBeNull();
+      action.mockClear();
+      dismissContext.click();
+      dismissReply.click();
+      await w.__settled();
+      expect(action.mock.calls.map(([name, args]) => [name, args])).toEqual([
+        ['removeContext', { id: 0 }],
+        ['reply', expect.objectContaining({ mid: '' })],
+      ]);
+    } finally {
+      dom.window.close();
+    }
+  });
+
   it('keeps ordinary typing and draft updates local to the composer without rendering the stream', async () => {
     let source!: ReturnType<typeof fixtureData>, state!: ReturnType<typeof fixtureUi>;
     const { dom, w, push, errors } = await boot(
@@ -832,6 +986,38 @@ describe('unmodified runtime and project chat bindings', () => {
       dom.window.close();
     }
   });
+  it('defers only streamed text and promotes a pending frame when the reply finishes', async () => {
+    const { dom, w, data, errors } = await boot(undefined, (data) => {
+      data.messages[1] = { ...data.messages[1], content: 'Starting reply', isStreaming: true };
+    });
+    try {
+      const tasks: Array<() => void> = [];
+      const postTask = vi.fn((draw: () => void) => {
+        tasks.push(draw);
+        return Promise.resolve();
+      });
+      Object.defineProperty(w, 'scheduler', { value: { postTask } });
+      const field = w.document.getElementById('chat-input');
+      field.focus();
+      const running = { ...data.messages[1], content: 'Starting reply and a new chunk' };
+      data.messages[1] = running;
+      w.clowderChat.pushChat(fixtureInput(data).chat);
+      await vi.waitFor(() => expect(postTask).toHaveBeenCalledWith(expect.any(Function), { priority: 'background' }));
+      expect(w.document.querySelector('[data-mid="reply-1"]').textContent).not.toContain('new chunk');
+
+      data.messages[1] = { ...running, content: 'Finished reply', isStreaming: false };
+      w.clowderChat.pushChat(fixtureInput(data).chat);
+      await w.__settled();
+      expect(w.document.querySelector('[data-mid="reply-1"]').textContent).toContain('Finished reply');
+      for (const task of tasks) task();
+      expect(postTask).toHaveBeenCalledTimes(1);
+      expect(w.document.activeElement).toBe(field);
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      dom.window.close();
+    }
+  });
+
   it('coalesces chat, sidebar and owner arrivals into one frame, while actions stay synchronous', async ({
     onTestFinished,
   }) => {
@@ -1254,6 +1440,58 @@ describe('unmodified runtime and project chat bindings', () => {
       expect(w.eval('CS.ib.time')).toBe('week');
       expect(w.document.querySelector('[data-popup="inbox"]')).not.toBeNull();
       expect(w.eval('VM.cafeInbox()')).not.toBeNull();
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      await w.__settled();
+      dom.window.close();
+    }
+  });
+  it('does not redraw a thread action that has already committed the target conversation', async () => {
+    const { dom, w, port, data, action, errors } = await boot(undefined, (data) => {
+      data.threads.push({ ...data.threads[0], id: 'other-thread' });
+    });
+    try {
+      await w.__settled();
+      const update = () => {
+        port.threadId = data.threadId;
+        port.data = { ...port.data, chat: fixtureInput(data).chat };
+        port.sidebarData = fixtureSidebar(data);
+        w.clowderChat.update(port);
+      };
+      action.mockImplementation(async (name, args) => {
+        if (name === 'thread' && data.threadId !== args.id) {
+          data.threadId = args.id;
+          update();
+        }
+        return undefined;
+      });
+      w.eval(`
+        window.threadActionRenders = [];
+        var originalThreadActionRender = render;
+        window.render = function (keep) {
+          window.threadActionRenders.push([S.thread, keep]);
+          return originalThreadActionRender(keep);
+        };
+      `);
+      await w.eval("A.thread({id: 'other-thread'})");
+      await w.__settled();
+      expect(w.threadActionRenders).toEqual([['other-thread', false]]);
+
+      const composer = w.document.getElementById('chat-input');
+      composer.focus();
+      data.messages[1] = { ...data.messages[1], content: 'Later update for the selected conversation' };
+      update();
+      await w.__settled();
+      expect(w.threadActionRenders).toEqual([
+        ['other-thread', false],
+        ['other-thread', true],
+      ]);
+      expect(w.document.querySelector('[data-mid="reply-1"]').textContent).toContain('Later update');
+      expect(w.document.activeElement).toBe(composer);
+
+      await w.eval("A.thread({id: 'other-thread'})");
+      expect(w.threadActionRenders.at(-1)).toEqual(['other-thread', true]);
+      expect(w.threadActionRenders).toHaveLength(3);
       expect(errors).not.toHaveBeenCalled();
     } finally {
       await w.__settled();
@@ -1815,6 +2053,29 @@ describe('unmodified runtime and project chat bindings', () => {
         { threadId: 'pdl-test', sourceMessageId: 'user-1', targets: '["codex"]' },
         undefined,
       );
+      port.data.project = {
+        chatOwners: {
+          ...chatPlacementData(),
+          delivery: {
+            '["pdl-test","user-1"]': {
+              codex: {
+                load: '',
+                value: {
+                  status: 'unavailable',
+                  remediation: { kind: 'check_session_plugin', pluginId: 'official.agent-kimi', pluginDisabled: true },
+                },
+              },
+            },
+          },
+        },
+      };
+      w.clowderChat.update(port);
+      await w.__settled();
+      const detail = w.eval('VM.chatPop().delivery.items[0]');
+      expect(detail.help).toContain('official.agent-kimi');
+      expect(detail.settingsPage).toBe('extItem-official.agent-kimi');
+      expect(detail.canRetry || detail.canRepeat).toBe(false);
+      expect(w.document.querySelector('[data-pop="chat.pop"]')?.textContent).toContain(detail.help);
     } finally {
       await w.__settled();
       dom.window.close();
@@ -3048,6 +3309,61 @@ describe('unmodified runtime and project chat bindings', () => {
       dom.window.close();
     }
   });
+  it.each([
+    'visible focus',
+    'hidden recovery',
+  ])('refreshes sidebar relative time on %s and on the foreground tick', async (mode) => {
+    const { w, dom, data, port } = await boot();
+    try {
+      const thread = data.threads[0]!;
+      const activity = thread.lastActiveAt;
+      let now = activity + 16 * 60_000;
+      let visibility = 'visible';
+      w.Date.now = () => now;
+      Object.defineProperty(w.document, 'visibilityState', { get: () => visibility });
+      const rowText = () => w.document.querySelector('[data-tid="pdl-test"]')?.textContent;
+      const tick = () => w.eval('RUN_TICK.forEach(fn => fn())');
+      const changeVisibility = (value: string) => {
+        visibility = value;
+        w.document.dispatchEvent(new w.Event('visibilitychange'));
+      };
+      thread.title = '侧栏相对时间基线';
+      w.clowderChat.pushSidebar(fixtureSidebar(data));
+      await w.__settled();
+      expect(rowText()).toContain('16分');
+
+      port.needed.mockClear();
+      now += 60_000;
+      tick();
+      await w.__settled();
+      expect.soft(rowText()).toContain('17分');
+      expect(port.needed).not.toHaveBeenCalled();
+
+      if (mode === 'hidden recovery') changeVisibility('hidden');
+      now = activity + 168 * 60_000;
+      if (mode === 'hidden recovery') changeVisibility('visible');
+      else w.dispatchEvent(new w.Event('focus'));
+      await w.__settled();
+      expect.soft(rowText()).toContain('3时');
+
+      expect(w.clowderChat.pushSidebar(fixtureSidebar(data))).toEqual({
+        added: [],
+        changed: [],
+        removed: [],
+        orderChanged: false,
+        fields: [],
+      });
+      expect(rowText()).toContain('3时');
+
+      now = activity + 210 * 60_000;
+      tick();
+      await w.__settled();
+      expect(rowText()).toContain('4时');
+      expect(w.eval('sidebarData().threads[0].lastActiveAt')).toBe(activity);
+    } finally {
+      dom.window.close();
+    }
+  });
   it('holds sidebar data across reads and does not render an unchanged push', async () => {
     const { dom, w, port, buildModels, errors } = await boot();
     try {
@@ -4211,6 +4527,110 @@ describe('unmodified runtime and project chat bindings', () => {
       dom.window.close();
     }
   });
+  it('opens the memory workbench from the official plugin sidebar entry', async () => {
+    const plugin = {
+      pluginId: 'official.memory',
+      displayName: 'Memory',
+      artifact: 'installed',
+      intent: 'enabled',
+      actions: {},
+      source: { kind: 'catalog' },
+    };
+    const fragment = {
+      inserts: [
+        {
+          id: 'workbench',
+          anchor: 'nav.cafe',
+          at: 'inside',
+          part: 'kids',
+          after: 'memory',
+          node: { title: 'Memory Plugin', icon: 'puzzle', open: { page: 'memoryPlugin' } },
+        },
+      ],
+    };
+    const owners = ownerData();
+    const { dom, w, errors } = await boot(
+      undefined,
+      undefined,
+      undefined,
+      {},
+      (port) => {
+        const original = port.get;
+        port.get = async (path, params) =>
+          path === '/api/plugin-manager/plugins'
+            ? { plugins: [plugin] }
+            : path === '/api/plugin-manager/pdl/' + plugin.pluginId + '/index'
+              ? { fragment }
+              : original(path, params);
+      },
+      {},
+      owners,
+    );
+    try {
+      w.document.querySelector('[data-entry="memory"]').click();
+      await w.__settled();
+      expect(w.location.hash).toBe('#memory');
+      expect(w.document.querySelector('[data-view="cafe.memory"]')).not.toBeNull();
+      w.document.querySelector('[data-entry="plugin:official.memory/workbench"]').click();
+      await w.__settled();
+      expect(w.location.hash).toBe('#memoryPlugin');
+      expect(w.document.querySelector('[data-view="cafe.memory"]')).not.toBeNull();
+      expect(w.document.querySelector('[data-view="page.ext"]')).toBeNull();
+      expect(w.eval("routeSpace('memoryPlugin')")).toBe('cafe');
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      dom.window.close();
+    }
+  });
+  it.each(['sys:1', 'pkg:v2'])('shows the unpublished Taste empty state in %s', async (theme) => {
+    const owners = ownerData();
+    Object.assign(owners.memory.reads.taste, {
+      data: { entries: [], readStatus: 'ready', publicationStatus: 'not_published' },
+      loading: false,
+      error: false,
+    });
+    const { dom, w } = await boot(
+      undefined,
+      undefined,
+      undefined,
+      {},
+      (port) => {
+        const get = port.get;
+        port.get = async (path, params) => {
+          if (path === '/api/config/console-themes') return { themes: { active: theme, customs: [] } };
+          if (path === '/api/accounts') return { providers: [] };
+          if (path.startsWith('/api/accounts/')) return { selection: { members: [] } };
+          return get(path, params);
+        };
+      },
+      {},
+      owners,
+    );
+    try {
+      w.eval('go("memory")');
+      await w.__settled();
+      expect(w.eval('PACK_LOADED')).toBe(theme === 'pkg:v2' ? 'v2' : null);
+      const page = w.document.querySelector('[data-view="cafe.memory"]') ?? w.document.body;
+      expect(page?.textContent).toContain('还没有已发布的偏好。');
+      expect(page?.querySelector('[data-act="cafeMemRetry"]')).toBeNull();
+    } finally {
+      dom.window.close();
+    }
+  });
+  it('keeps a Taste outage distinct from an event read failure', async () => {
+    const owners = ownerData();
+    owners.memory.reads.taste = { data: null, loading: false, error: true };
+    const { dom, w } = await boot(undefined, undefined, undefined, {}, undefined, {}, owners);
+    try {
+      w.eval('go("memory")');
+      await w.__settled();
+      const page = w.document.querySelector('[data-view="cafe.memory"]');
+      expect(page?.textContent).toContain('暂时读不到。');
+      expect(page?.textContent).not.toContain('暂时读不到事件。');
+    } finally {
+      dom.window.close();
+    }
+  });
   it('keeps a profile opening edit in the declared dialog until its actual writer succeeds and shows its rejection there', async () => {
     let finish!: () => void;
     const project = {
@@ -4692,6 +5112,7 @@ describe('unmodified runtime and project chat bindings', () => {
       expect(page()).not.toBeNull();
       expect(page().querySelector('img')?.getAttribute('src')).toBe(media.src);
       expect(page().querySelector('pre')).toBeNull();
+      await w.eval("A.wsFile({ p:'owner.pptx', w:'wt'})");
       w.clowderChat.pushProject({
         workbench: {
           ...bench,
@@ -6757,6 +7178,7 @@ describe('unmodified runtime and project chat bindings', () => {
     { kind: 'queueRecallAppend', args: {} },
     { kind: 'fileOverwrite', args: { name: 'owner.txt' } },
     { kind: 'memoryWiden', args: { source: 'private', target: 'public' } },
+    { kind: 'threadStorageTrash', args: { title: '会话夹具', transcript: true, worktrees: 1 } },
     {
       kind: 'routingRedirect',
       args: {
@@ -6774,6 +7196,12 @@ describe('unmodified runtime and project chat bindings', () => {
       const cancelled = w.clowderChat.confirm(kind, args);
       expect(w.document.querySelector('.dialog [type="submit"]')).not.toBeNull();
       if (kind === 'fileOverwrite') expect(w.document.querySelector('.dialog')?.textContent).toContain('owner.txt');
+      if (kind === 'threadStorageTrash') {
+        const dialog = w.document.querySelector('.dialog')?.textContent;
+        expect(dialog).toContain('会话夹具');
+        expect(dialog).toContain('宿主执行记录会一并移入');
+        expect(dialog).toContain('关联工位继续在工位管理中单独处置');
+      }
       if (kind === 'routingRedirect') {
         expect(w.document.querySelector('.dialog')?.textContent).toContain('Unavailable member');
         expect(w.document.querySelector('.dialog')?.textContent).toContain('Suggested member');
@@ -6987,7 +7415,13 @@ it.each(['sys:1', 'pkg:v2'])('selects DeepSeek Harness and checks the saved bind
     selectable: true,
     creationRequestKey: 'new-dsh',
     runtime: { id: 'dsh', dshDesktop: true, installed: true, label: 'DSH Desktop' },
-    form: { ...initialState(), clientId: 'acp', carrier: 'acp', acpCommand: command },
+    form: {
+      ...initialState(),
+      clientId: 'acp',
+      carrier: 'acp',
+      acpCommand: command,
+      configurationSource: 'native_tool',
+    },
   };
   meta.runtimes = [
     {
@@ -7103,9 +7537,11 @@ it.each(['sys:1', 'pkg:v2'])('selects DeepSeek Harness and checks the saved bind
       button.textContent?.includes('探测可用 Client'),
     );
     expect(detect).toBeDefined();
+    const beforeDetect = calls.mock.calls.length;
     detect?.click();
     await w.__settled();
     expect(calls.mock.calls.some(([name]) => name === 'nativeDetect')).toBe(true);
+    expect(calls.mock.calls.slice(beforeDetect).some(([name]) => name === 'memberRuntimeModels')).toBe(false);
     const create = w.document.querySelector('[data-act="nativeCreate"]') as HTMLButtonElement;
     expect(create).not.toBeNull();
     expect(create.disabled).toBe(false);
@@ -7113,6 +7549,289 @@ it.each(['sys:1', 'pkg:v2'])('selects DeepSeek Harness and checks the saved bind
     await w.__settled();
     const creation = calls.mock.calls.find(([name]) => name === 'nativeCreate')?.[1];
     expect(JSON.parse(creation?.value ?? '{}').creationForm).toMatchObject({ clientId: 'acp', acpCommand: command });
+  } finally {
+    dom.window.close();
+  }
+});
+
+it.each([
+  'native',
+  'official adapter',
+  'official adapter unavailable',
+])('uses the same DSH source for model choices, save and reopen (%s)', async (source) => {
+  const adapter = 'plugin:official.agent-dsh/dsh';
+  const agentProvider = source === 'native' ? undefined : adapter;
+  const adapterReady = source !== 'official adapter unavailable';
+  const inspectionTargets: string[] = [];
+  const { readMemberRuntimeModels, saveMember } = await import('../member-actions');
+  const meta = { ...advancedMemberMetadata(), dshMembers: ['codex'] };
+  const command = 'C:/DSH/resources/runtime/cli/bin/dsh.cmd';
+  const startupArgs = source === 'native' ? ['--profile', 'acp'] : ['--profile', 'acp', '--patch', 'member.patch.yml'];
+  const env = { DSH_HOME: 'C:/isolated/member', OTHER: 'kept' };
+  const cli = { effort: 'high' as const, serviceTier: 'standard' as const };
+  const fleetDefault = { provider: 'deepseek-official', model: 'deepseek-flash' };
+  const alternate = { provider: 'other-provider', model: 'alternate' };
+  const route = JSON.stringify([alternate.provider, alternate.model]);
+  const stored = JSON.stringify(['magpie-devin', 'devin/swe-2']);
+  const binding = { clientId: 'acp', carrier: 'acp', configurationSource: 'native_tool', accountRef: '' };
+  const native = {
+    id: 'dsh',
+    dshDesktop: true,
+    installed: true,
+    models: [],
+    form: {
+      ...binding,
+      acpCommand: command,
+      acpStartupArgs: '--profile acp',
+      acpTransport: 'stdio',
+      defaultModel: '',
+    },
+  };
+  meta.runtimes = [native];
+  if (adapterReady) {
+    meta.runtimes.unshift({
+      ...native,
+      id: adapter,
+      acp: { agentProvider: adapter, command },
+      form: { ...native.form, acpAgentProvider: adapter },
+    });
+  }
+  const prepared = vi.fn();
+  const patched = vi.fn();
+  const { dom, w, data } = await boot(
+    undefined,
+    (data) => {
+      Object.assign(data.cats[0], {
+        ...binding,
+        agentProvider,
+        defaultModel: stored,
+        env,
+        cli,
+        configurationRevision: 'before',
+        acp: { command, startupArgs, transport: 'stdio' },
+      });
+    },
+    undefined,
+    {},
+    (port) => {
+      const previous = port.action;
+      port.action = (name, args, element) => {
+        if (name === 'membersRead') return meta;
+        if (name === 'memberRuntimeModels') return readMemberRuntimeModels(args.value);
+        if (name === 'memberSave') return saveMember(JSON.parse(args.value), data.cats[0]!, args.expectedRevision);
+        return previous(name, args, element);
+      };
+    },
+  );
+  vi.stubGlobal('window', w);
+  vi.mocked(apiFetch).mockImplementation(async (path, init) => {
+    if (path === '/api/accounts') return Response.json({ providers: [], projectPath: 'isolated' });
+    if (path === '/api/cats') return Response.json({ cats: data.cats });
+    if (path === '/api/agent-access/v1/detect') {
+      expect(init?.method).toBe('POST');
+      expect(JSON.parse(String(init?.body))).toEqual({ refresh: false });
+      return Response.json({
+        readiness: { state: 'ready' },
+        candidates: [
+          { id: 'dsh', dshDesktop: true, installed: true, acp: { command } },
+          ...(adapterReady
+            ? [{ id: adapter, dshDesktop: true, installed: true, acp: { command, agentProvider: adapter } }]
+            : []),
+        ],
+      });
+    }
+    if (path === '/api/cats/dsh-setup/inspect') {
+      inspectionTargets.push(JSON.parse(String(init?.body)).runtimeId);
+      return Response.json({
+        ...fleetDefault,
+        revision: 'desktop',
+        providers: [
+          { id: fleetDefault.provider, credential: 'configured', models: [{ id: fleetDefault.model, label: 'Flash' }] },
+          { id: alternate.provider, credential: 'configured', models: [{ id: alternate.model, label: 'Alternate' }] },
+        ],
+      });
+    }
+    if (path === '/api/cats/dsh-setup/prepare') {
+      const body = JSON.parse(String(init?.body));
+      prepared(body);
+      return Response.json({ provider: body.provider, model: body.model, command, startupArgs, env });
+    }
+    expect([path, init?.method]).toEqual(['/api/cats/codex', 'PATCH']);
+    const patch = JSON.parse(String(init?.body));
+    patched(patch);
+    const cat = Object.assign(data.cats[0]!, patch, { configurationRevision: 'after' });
+    return Response.json({ cat });
+  });
+
+  try {
+    const model = () => w.document.querySelector('input#f-model') as HTMLInputElement;
+    w.eval("go('member-codex')");
+    await w.__settled();
+    expect(model().value).toBe('devin/swe-2 · magpie-devin');
+    model().value = route;
+    model().dispatchEvent(new w.Event('input', { bubbles: true }));
+    if (source === 'official adapter unavailable') {
+      expect(w.eval('VM.member().form.clientName')).toBe(adapter);
+      expect(inspectionTargets).toEqual([]);
+      model().dispatchEvent(new w.Event('change', { bubbles: true }));
+      w.document
+        .getElementById('savebar')
+        .closest('form')
+        .dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+      await w.__settled();
+      expect(w.eval('VM.member().form.save.error')).toBeTruthy();
+      expect(inspectionTargets).toEqual([]);
+      expect(prepared).not.toHaveBeenCalled();
+      expect(patched).not.toHaveBeenCalled();
+      expect(data.cats[0]).toMatchObject({
+        agentProvider: adapter,
+        defaultModel: stored,
+        env,
+        cli,
+        acp: { command, startupArgs },
+      });
+      return;
+    }
+    expect(model().value).toBe('Alternate · other-provider');
+    model().dispatchEvent(new w.Event('change', { bubbles: true }));
+    expect.soft(w.eval('VM.member().form.d.model'), 'committing typed input keeps the route').toBe(route);
+    model().value = '';
+    model().dispatchEvent(new w.Event('input', { bubbles: true }));
+    expect.soft(w.eval('VM.member().form.d.model'), 'typing can clear the previous choice').toBe('');
+    (w.document.querySelector('[data-act="comboOpen"][data-for="f-model"]') as HTMLElement).click();
+    const item = (Array.from(w.document.querySelectorAll('[data-act="comboPick"]')) as HTMLElement[]).find(
+      (item) => item.dataset.v === route,
+    );
+    expect(item).toBeDefined();
+    item!.click();
+    await w.__settled();
+    expect.soft(w.eval('VM.member().form.d.model')).toBe(route);
+    expect.soft(model().value).toBe('Alternate · other-provider');
+
+    w.document
+      .getElementById('savebar')
+      .closest('form')
+      .dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(patched).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(w.eval('VM.member().form.save')).toMatchObject({ state: 'idle', error: '', n: 0 }));
+    await w.__settled();
+    expect(prepared).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ ...alternate, memberId: 'codex', runtimeId: agentProvider ?? 'dsh' }),
+    );
+    expect(inspectionTargets).not.toHaveLength(0);
+    expect(new Set(inspectionTargets)).toEqual(new Set([agentProvider ?? 'dsh']));
+    expect(patched).toHaveBeenCalledExactlyOnceWith({ defaultModel: route, expectedRevision: 'before' });
+    expect(data.cats[0]).toMatchObject({ defaultModel: route, agentProvider, env, cli, acp: { command, startupArgs } });
+
+    w.eval("go('members')");
+    await w.__settled();
+    w.eval("go('member-codex')");
+    await w.__settled();
+    expect(w.eval('VM.member().form.d.model')).toBe(route);
+    expect(w.eval('VM.member().form.save.n')).toBe(0);
+    expect(model().value).toBe('Alternate · other-provider');
+  } finally {
+    vi.mocked(apiFetch).mockReset();
+    vi.unstubAllGlobals();
+    dom.window.close();
+  }
+}, 30_000);
+
+it.each([
+  'native',
+  'plugin',
+  'missing plugin',
+  'plugin at another path',
+  'another plugin',
+])('keeps the saved DSH source in the member editor (%s)', async (scenario) => {
+  const ref = 'plugin:official.agent-dsh/dsh';
+  const command = 'C:/DSH/resources/runtime/cli/bin/dsh.cmd';
+  const args = ['--profile', 'acp'];
+  const model = JSON.stringify(['owner-provider', 'chosen-model']);
+  const native = {
+    id: 'dsh',
+    label: 'Native Desktop',
+    dshDesktop: true,
+    installed: true,
+    models: [],
+    acp: { command },
+    form: {
+      ...initialState(),
+      clientId: 'acp',
+      carrier: 'acp',
+      configurationSource: 'native_tool',
+      acpCommand: command,
+      acpStartupArgs: args.join(' '),
+      acpTransport: 'stdio',
+    },
+  };
+  const pluginCommand = scenario === 'plugin at another path' ? 'D:/Other/resources/runtime/cli/bin/dsh.cmd' : command;
+  const plugin = {
+    ...native,
+    id: ref,
+    label: 'Official Desktop adapter',
+    acp: { command: pluginCommand, agentProvider: ref },
+    form: { ...native.form, acpCommand: pluginCommand, acpAgentProvider: ref },
+  };
+  const { isDshMember } = await import('@/lib/member-model-display');
+  const binding = scenario === 'native' ? undefined : scenario === 'another plugin' ? 'plugin:other/tool' : ref;
+  const saved = {
+    clientId: 'acp' as const,
+    agentProvider: binding,
+    acp: { command, startupArgs: args, transport: 'stdio' as const },
+  };
+  const meta = {
+    ...advancedMemberMetadata(),
+    dshMembers: isDshMember(saved) ? ['codex'] : [],
+    runtimes: scenario === 'missing plugin' ? [native] : [plugin, native],
+  };
+  const catalogs: { runtimeId?: string; ref?: string }[] = [];
+  const { dom, w } = await boot(
+    undefined,
+    (data) => {
+      Object.assign(data.cats[0], {
+        carrier: 'acp',
+        configurationSource: 'native_tool',
+        accountRef: '',
+        ...saved,
+        defaultModel: model,
+      });
+    },
+    undefined,
+    {},
+    (port) => {
+      const original = port.action;
+      port.action = (name, params, element) => {
+        if (name === 'membersRead') return meta;
+        if (name === 'memberRuntimeModels') {
+          catalogs.push(JSON.parse(params.value));
+          return { status: 'configured', models: [{ value: model, label: 'Chosen model' }] };
+        }
+        return original(name, params, element);
+      };
+    },
+  );
+  try {
+    w.eval("go('member-codex')");
+    await w.__settled();
+    const unavailable = scenario === 'missing plugin' || scenario === 'plugin at another path';
+    expect(w.eval('VM.member().form.runtimeChoice')).toBe(binding ?? '');
+    if (unavailable) {
+      expect.soft(w.eval('VM.member().form.clientName')).toBe(ref);
+      expect.soft(catalogs).toEqual([]);
+    } else if (scenario === 'another plugin') {
+      expect(w.eval('VM.member().form.dsh')).toBe(false);
+      expect(catalogs.map((row) => row.ref)).toEqual([binding]);
+    } else {
+      expect(catalogs.map((row) => row.runtimeId)).toContain(binding ?? 'dsh');
+      expect(catalogs.every((row) => row.runtimeId === (binding ?? 'dsh'))).toBe(true);
+    }
+    w.eval("go('members')");
+    await w.__settled();
+    w.eval("go('member-codex')");
+    await w.__settled();
+    expect(w.eval('VM.member().form.d.model')).toBe(model);
+    expect(w.eval('VM.member().form.save.n')).toBe(0);
   } finally {
     dom.window.close();
   }
@@ -7171,7 +7890,7 @@ it.each(['desktop error', 'CLI only'])('keeps DSH member setup usable with %s', 
   }
 });
 
-it('binds DSH inspection, exact revision preparation and optional test, then invalidates the receipt after a manual launch edit', async () => {
+it.each(['sys:1', 'pkg:v2'])('keeps manual DSH setup usable after a failed read in %s', async (theme) => {
   const meta = advancedMemberMetadata();
   meta.runtimes = [
     {
@@ -7185,6 +7904,8 @@ it('binds DSH inspection, exact revision preparation and optional test, then inv
   ];
   const calls: { op: string; value: Record<string, unknown> }[] = [];
   const catalogReads: unknown[] = [];
+  const requests: { path: string; timeout: number | null | undefined }[] = [];
+  const fetchMock = vi.mocked(apiFetch);
   const { dom, w } = await boot(
     undefined,
     (data) => {
@@ -7199,7 +7920,13 @@ it('binds DSH inspection, exact revision preparation and optional test, then inv
     undefined,
     {},
     (port) => {
-      const previous = port.action;
+      const { action, get } = port;
+      port.get = async (path, params) => {
+        if (path === '/api/config/console-themes') return { themes: { active: theme, customs: [] } };
+        if (path === '/api/accounts') return { providers: [] };
+        if (path.startsWith('/api/accounts/')) return { selection: { members: [] } };
+        return get(path, params);
+      };
       port.action = (name, args, element) => {
         if (name === 'membersRead') return meta;
         if (name === 'memberRuntimeModels') {
@@ -7213,73 +7940,93 @@ it('binds DSH inspection, exact revision preparation and optional test, then inv
         }
         if (name === 'memberProviderSetup') {
           calls.push({ op: args.op, value: JSON.parse(args.value) });
-          if (calls.length === 1)
-            return Promise.reject(Object.assign(new Error('dsh_setup_profile_required'), { profiles: ['work'] }));
-          if (args.op === 'inspect')
-            return {
-              revision: 'owner-revision',
-              profiles: ['acp', 'work'],
-              active: { provider: 'route', model: 'model' },
-              source: { providers: [{ id: 'route', models: [{ id: 'model', label: 'Owner model' }] }] },
-            };
-          if (args.op === 'prepare')
-            return {
-              id: 'owner-receipt',
-              launch: {
-                acpCommand: 'dsh',
-                acpStartupArgs: '--profile "work profile" acp',
-                defaultModel: '',
-                cliEffort: '',
-              },
-            };
-          return { ok: true };
+          fetchMock.mockImplementationOnce(async (path, _init, options) => {
+            requests.push({ path: String(path), timeout: options?.mutationTimeoutMs });
+            if (calls.length === 1)
+              return Response.json({ error: 'dsh_setup_profile_required', profiles: ['work'] }, { status: 409 });
+            if (args.op === 'inspect')
+              return Response.json({
+                revision: 'owner-revision',
+                profiles: ['acp', 'work'],
+                active: { provider: 'route', model: 'model' },
+                source: { providers: [{ id: 'route', models: [{ id: 'model', label: 'Owner model' }] }] },
+              });
+            if (args.op === 'prepare')
+              return Response.json({
+                id: 'owner-receipt',
+                command: 'dsh',
+                startupArgs: ['--profile', 'work profile', 'acp'],
+              });
+            return Response.json({ ok: true });
+          });
+          return runMemberProviderSetup(args.op, args.value);
         }
-        return previous(name, args, element);
+        return action(name, args, element);
       };
     },
   );
   try {
+    expect(w.eval('PACK_LOADED')).toBe(theme === 'pkg:v2' ? 'v2' : null);
+    const clickSetup = async (op: string) => {
+      const button = w.document.querySelector(
+        `#ms-model [data-act="memberProviderSetup"][data-op="${op}"]`,
+      ) as HTMLButtonElement;
+      expect(button).not.toBeNull();
+      button.click();
+      await w.__settled();
+    };
     w.eval('go("member-codex")');
     await w.__settled();
-    w.document.querySelector('#ms-model [data-k="dsh-provider"]').click();
+    if (theme === 'pkg:v2') {
+      const panel = w.document.querySelector('#ms-model [data-act="memberProviderSetup"]').closest('details');
+      panel.querySelector('summary').click();
+    } else {
+      w.document.querySelector('#ms-model [data-k="dsh-provider"]').click();
+      expect(w.eval("COMBO['f-model'].map(function (c) { return c.v; })")).toEqual(['', 'catalog-model']);
+      const reads = catalogReads.length,
+        model = w.document.getElementById('f-model') as HTMLInputElement;
+      for (const value of ['o', 'ow', 'own'])
+        w.eval(
+          `INPUTS.md({ type: 'input', target: Object.assign(document.getElementById('f-model'), { value: '${value}' }) })`,
+        );
+      await w.__settled();
+      expect(catalogReads.length).toBe(reads);
+      expect(w.document.getElementById('f-model')).not.toBeNull();
+      model.value = '';
+      w.eval("INPUTS.md({ type: 'input', target: document.getElementById('f-model') })");
+      expect(w.eval('VM.member().form.preferences.catalog.models[0]')).toEqual({
+        value: 'catalog-model',
+        label: 'Owner model',
+      });
+      expect(w.eval('VM.member().form.d.effort')).toBe('');
+      expect(w.document.getElementById('f-effort').value).toBe('');
+    }
     expect(w.document.querySelector('#rt-dsh-profile')).not.toBeNull();
-    expect(w.eval("COMBO['f-model'].map(function (c) { return c.v; })")).toEqual(['', 'catalog-model']);
-    const reads = catalogReads.length,
-      model = w.document.getElementById('f-model') as HTMLInputElement;
-    for (const value of ['o', 'ow', 'own'])
-      w.eval(
-        `INPUTS.md({ type: 'input', target: Object.assign(document.getElementById('f-model'), { value: '${value}' }) })`,
-      );
-    await w.__settled();
-    expect(catalogReads.length).toBe(reads);
-    expect(w.document.getElementById('f-model')).not.toBeNull();
-    model.value = '';
-    w.eval("INPUTS.md({ type: 'input', target: document.getElementById('f-model') })");
-    expect(w.eval('VM.member().form.preferences.catalog.models[0]')).toEqual({
-      value: 'catalog-model',
-      label: 'Owner model',
-    });
-    expect(w.eval('VM.member().form.d.effort')).toBe('');
-    expect(w.document.getElementById('f-effort').value).toBe('');
     expect(calls).toEqual([]);
-    await w.eval('A.memberProviderSetup({op:"inspect"})');
+    await clickSetup('inspect');
     expect(w.eval('VM.member().form.model.provider.error')).toBe('dsh_setup_profile_required');
     expect(w.document.querySelector('[data-for="rt-dsh-profile"][role="alert"]')?.textContent).toBe(
-      '无法准备 Desktop 配置。请检查 DSH Desktop 的模型和认证设置后重试，当前配置已保留。',
+      theme === 'pkg:v2' ? 'dsh_setup_profile_required' : w.eval("tc('runtime.dshSetupError.default')"),
     );
     const profile = w.document.getElementById('rt-dsh-profile');
     profile.value = 'work';
     profile.dispatchEvent(new w.Event('change', { bubbles: true }));
-    await w.eval('A.memberProviderSetup({op:"inspect"})');
+    await clickSetup('inspect');
     expect(w.document.querySelector('[data-for="rt-dsh-profile"][role="alert"]')).toBeNull();
-    await w.eval('A.memberProviderSetup({op:"prepare"})');
+    await clickSetup('prepare');
     expect(calls[2]).toEqual({
       op: 'prepare',
       value: { runtimeId: 'dsh', sourceProfile: 'work', revision: 'owner-revision', provider: 'route', model: 'model' },
     });
     expect(w.document.getElementById('f-acpArgs').value).toBe('--profile "work profile" acp');
-    await w.eval('A.memberProviderSetup({op:"test"})');
+    await clickSetup('test');
     expect(calls[3]).toEqual({ op: 'test', value: { id: 'owner-receipt' } });
+    expect(requests).toEqual([
+      { path: '/api/cats/dsh-setup/inspect', timeout: 90_000 },
+      { path: '/api/cats/dsh-setup/inspect', timeout: 90_000 },
+      { path: '/api/cats/dsh-setup/prepare', timeout: 90_000 },
+      { path: '/api/cats/dsh-setup/test', timeout: undefined },
+    ]);
     const launch = w.document.getElementById('f-acpArgs');
     launch.value = '--profile changed acp';
     launch.dispatchEvent(new w.Event('input', { bubbles: true }));
@@ -8013,6 +8760,116 @@ it.each([
   }
 });
 
+it(
+  'reviews a retained catalog release before confirming and can cancel without changing the installed version',
+  { timeout: 30_000 },
+  async () => {
+    const version = '1.1.0';
+    const retained = { version: '1.0.0', packageDigest: 'sha512-' + 'A'.repeat(86) + '==' };
+    const plugin = {
+      pluginId: 'dev.owner.retained',
+      displayName: 'Retained fixture',
+      artifact: 'installed',
+      intent: 'enabled',
+      lifecycleRevision: 7,
+      pluginInstanceId: 'instance-7',
+      installedVersion: version,
+      availableVersion: version,
+      packageDigest: 'sha512-' + 'B'.repeat(85) + 'A==',
+      source: { kind: 'catalog', catalogId: 'dev.owner.retained', trust: 'official' },
+      contributions: [],
+      actions: { install: false, uninstall: true, blockingReasons: [] },
+      configFields: [],
+    };
+    const confirmation = {
+      pluginId: plugin.pluginId,
+      pluginInstanceId: plugin.pluginInstanceId,
+      currentPackageDigest: plugin.packageDigest,
+      candidatePackageDigest: retained.packageDigest,
+      expectedLifecycleRevision: plugin.lifecycleRevision,
+    };
+    const offer = {
+      confirmation,
+      currentVersion: version,
+      candidateVersion: retained.version,
+      displayName: plugin.displayName,
+    };
+    const calls: unknown[] = [];
+    let releaseOffer = () => {};
+    const pendingOffer = new Promise<void>((resolve) => {
+      releaseOffer = resolve;
+    });
+    const { dom, w } = await boot(undefined, undefined, undefined, {}, (port) => {
+      const original = port.get;
+      port.get = async (path, params) =>
+        path === '/api/plugin-manager/plugins'
+          ? { plugins: [plugin] }
+          : path.endsWith('/dev.owner.retained')
+            ? { plugin: { ...plugin, retainedRollback: plugin.installedVersion === version ? retained : undefined } }
+            : original(path, params);
+      port.post = async (path, _params, body) => {
+        expect(path).toBe('/api/plugin-manager/plugins/install');
+        calls.push(body);
+        const call = calls.length;
+        if (call === 1) await pendingOffer;
+        if ([1, 2, 4].includes(call))
+          throw Object.assign(new Error('Review retained release'), {
+            status: 409,
+            code: 'ARCHIVE_REPLACEMENT_CONFIRMATION_REQUIRED',
+            replacement: offer,
+          });
+        if (calls.length === 3) throw new Error('The installed release changed. Review a new offer.');
+        plugin.installedVersion = retained.version;
+        return { pluginId: plugin.pluginId, pluginInstanceId: plugin.pluginInstanceId };
+      };
+    });
+    try {
+      w.eval("go('extItem','dev.owner.retained')");
+      await w.__settled();
+      const button = () => w.document.querySelector('[data-act="pluginRetainedRollback"]');
+      expect(button()).not.toBeNull();
+      button().click();
+      button().click();
+      releaseOffer();
+      await w.__settled();
+      expect(calls).toHaveLength(1);
+      expect(w.eval('S.dialog.kind')).toBe('pluginRetainedRollback');
+      expect(w.document.querySelector('[role="dialog"]').textContent).toContain(retained.version);
+      expect(w.document.querySelector('[role="dialog"]').textContent).toContain(version);
+      w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await w.__settled();
+      expect(calls).toHaveLength(1);
+      expect(plugin.installedVersion).toBe(version);
+      button().click();
+      await w.__settled();
+      await w.eval('dialogSubmit()');
+      await w.__settled();
+      expect(plugin.installedVersion).toBe(version);
+      expect(w.document.body.textContent).toContain('The installed release changed. Review a new offer.');
+      button().click();
+      await w.__settled();
+      await w.eval('dialogSubmit()');
+      await w.__settled();
+      const request = {
+        source: { kind: 'catalog', catalogId: plugin.pluginId },
+        expectedVersion: retained.version,
+        expectedDigest: retained.packageDigest,
+      };
+      expect(calls).toEqual([
+        { ...request, rollback: {} },
+        { ...request, rollback: {} },
+        { ...request, rollback: { confirmation } },
+        { ...request, rollback: {} },
+        { ...request, rollback: { confirmation } },
+      ]);
+      expect(plugin.installedVersion).toBe(retained.version);
+      expect(button()).toBeNull();
+    } finally {
+      dom.window.close();
+    }
+  },
+);
+
 it('waits for plugin update receipts and keeps offline installation inside the existing file dialog', async () => {
   const plugin = {
     pluginId: 'dev.owner.update',
@@ -8025,7 +8882,7 @@ it('waits for plugin update receipts and keeps offline installation inside the e
     contributions: [],
     actions: { install: true, setEnabled: true, uninstall: true, blockingReasons: [] },
     configFields: [],
-    source: { kind: 'local-archive' },
+    source: { kind: 'catalog', catalogId: 'dev.owner.update' },
   };
   const calls: { path: string; body: unknown }[] = [];
   const { dom, w, action, errors } = await boot(undefined, undefined, undefined, {}, (port) => {
@@ -8034,11 +8891,18 @@ it('waits for plugin update receipts and keeps offline installation inside the e
       path === '/api/plugin-manager/plugins'
         ? { plugins: [plugin] }
         : path.endsWith('/dev.owner.update')
-          ? { plugin }
+          ? {
+              plugin: {
+                ...plugin,
+                retainedRollback:
+                  plugin.installedVersion === '2.0.0' ? { version: '1.0.0', packageDigest: 'retained-sri' } : undefined,
+              },
+            }
           : original(path, params);
     port.post = async (path, _params, body) => {
       calls.push({ path, body });
       plugin.lifecycleRevision = 8;
+      plugin.installedVersion = '2.0.0';
       return { plugin };
     };
   });
@@ -8056,6 +8920,7 @@ it('waits for plugin update receipts and keeps offline installation inside the e
         body: { expectedVersion: '2.0.0', expectedRevision: 7 },
       },
     ]);
+    expect(w.document.querySelector('[data-act="pluginRetainedRollback"]')).not.toBeNull();
     w.eval('A.installFile()');
     await w.__settled();
     const input = w.document.getElementById('cap-file');
@@ -8065,6 +8930,54 @@ it('waits for plugin update receipts and keeps offline installation inside the e
     await w.__settled();
     expect(action).toHaveBeenCalledWith('pluginArchive', {}, input);
     expect(errors).not.toHaveBeenCalled();
+  } finally {
+    dom.window.close();
+  }
+});
+
+it('requires explicit confirmation for archive replacement and resends the selected file and offered revision', async () => {
+  const replacement = {
+    confirmation: {
+      pluginId: 'official.agent-access',
+      pluginInstanceId: 'agent-access-instance',
+      currentPackageDigest: 'selected-digest',
+      candidatePackageDigest: 'replacement-digest',
+      expectedLifecycleRevision: 7,
+    },
+    displayName: 'Agent Access',
+    currentVersion: '1.0.0',
+    candidateVersion: '1.0.1',
+  };
+  const { dom, w, action } = await boot(undefined, undefined, undefined, {}, (port) => {
+    const original = port.action;
+    port.action = async (name, args, input) => {
+      if (name === 'pluginArchive' && !args.replacement) return { replacement };
+      return original(name, args, input);
+    };
+  });
+  try {
+    w.eval('A.installFile()');
+    await w.__settled();
+    const input = w.document.getElementById('cap-file');
+    Object.defineProperty(input, 'files', { value: [new w.File(['archive'], 'agent-access.tgz')] });
+    input.dispatchEvent(new w.Event('change', { bubbles: true }));
+    await w.eval('dialogSubmit()');
+    await w.__settled();
+    expect(w.eval('S.dialog?.kind')).toBe('pluginArchiveReplace');
+    expect(w.document.body.textContent).toContain('1.0.0');
+    expect(w.document.body.textContent).toContain('1.0.1');
+    expect(action).not.toHaveBeenCalledWith(
+      'pluginArchive',
+      { replacement: JSON.stringify(replacement.confirmation) },
+      input,
+    );
+    await w.eval('dialogSubmit()');
+    await w.__settled();
+    expect(action).toHaveBeenCalledWith(
+      'pluginArchive',
+      { replacement: JSON.stringify(replacement.confirmation) },
+      input,
+    );
   } finally {
     dom.window.close();
   }
@@ -8472,6 +9385,62 @@ describe('W2 handler coverage', () => {
       dom.window.close();
     }
   });
+
+  it('opens a workbench shell action through the slot alongside existing tab tools', async () => {
+    const plugin = {
+      pluginId: 'dev.pdl-tool',
+      displayName: 'Plugin Tool',
+      icon: 'code',
+      artifact: 'installed',
+      intent: 'enabled',
+      actions: {},
+      source: { kind: 'local-archive' },
+    };
+    const cover = { action: 'open', args: { node: 'test.cover', anchor: 'shell', as: 'cover' } };
+    const fragment = {
+      id: 'pdl-tool',
+      inserts: [
+        { id: 'cover', node: { title: 'Project board', icon: 'code', open: cover } },
+        { id: 'hidden', node: { title: 'Hidden board', icon: 'code', open: cover, hidden: true } },
+        { id: 'guarded', node: { title: 'Guarded board', icon: 'code', open: cover, when: 'testDenied' } },
+        { id: 'tab', node: { title: 'Tab tool', icon: 'code', open: { node: 'test.tab' } } },
+      ].map((insert) => ({ ...insert, anchor: 'panel.tools', at: 'inside' })),
+      views: {
+        'test.cover': { type: 'frame', src: 'https://tool.test/cover/' },
+        'test.tab': { type: 'frame', src: 'https://tool.test/tab/' },
+      },
+    };
+    const { dom, w, errors } = await boot(undefined, undefined, undefined, {}, (port) => {
+      const original = port.get;
+      port.get = async (path, params) =>
+        path === '/api/plugin-manager/plugins'
+          ? { plugins: [plugin] }
+          : path === '/api/plugin-manager/pdl'
+            ? { fragments: { [plugin.pluginId]: fragment } }
+            : path === `/api/plugin-manager/pdl/${plugin.pluginId}/index`
+              ? { fragment }
+              : original(path, params);
+    });
+    try {
+      await w.eval('A.wsReopen({})');
+      w.document.querySelector('[data-act="wsPop"][data-v="launcher"]').click();
+      const menu = () => w.document.querySelector('[data-pop="ws.launcher"]');
+      const entry = '[data-entry="plugin:dev.pdl-tool/cover"]';
+      expect(menu().querySelectorAll(entry)).toHaveLength(1);
+      expect(menu().querySelectorAll('[data-entry^="plugin:dev.pdl-tool/"]')).toHaveLength(1);
+      expect(menu().querySelectorAll('[data-act="wsTool"][data-k="test.tab"]')).toHaveLength(1);
+      expect(menu().querySelector('[data-act="tab"][data-op="itemPin"][data-k="test.tab"]')).not.toBeNull();
+
+      w.eval("INPUTS.wsQ({target:{value:'Project board'}})");
+      menu().querySelector(entry).click();
+      await w.__settled();
+      expect(w.eval("navTop(navEffective('shell')).f")).toBe('node:test.cover');
+      expect(w.eval('S.panel')).toBe('home');
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      dom.window.close();
+    }
+  }, 30000);
 
   it('opens a directory in the file tool and creates a file relative to that directory', async () => {
     const { dom, w, action } = await boot(undefined, undefined, undefined, {
@@ -9325,3 +10294,742 @@ describe('console sidebar thread drops', () => {
     }
   });
 });
+
+describe('member detect entry', () => {
+  it('keeps the built-in members.detect entry visible in the simplified theme', async () => {
+    const { dom, w } = await boot(undefined, undefined, undefined, {}, (port) => {
+      const get = port.get;
+      port.get = async (path, params) => {
+        if (path === '/api/config/console-themes') return { themes: { active: 'pkg:v2', customs: [] } };
+        if (path === '/api/accounts') return { providers: [] };
+        if (path.startsWith('/api/accounts/') && path.endsWith('/members')) return { selection: { members: [] } };
+        return get(path, params);
+      };
+      const action = port.action;
+      port.action = (name, args, element) => {
+        if (name === 'membersRead') return advancedMemberMetadata();
+        if (name === 'nativeDetect') return [];
+        return action(name, args, element);
+      };
+    });
+    try {
+      w.eval('go("members")');
+      await w.__settled();
+      expect(w.eval('PACK_LOADED')).toBe('v2');
+      expect(w.document.querySelector('[data-entry="members.detect"]')).not.toBeNull();
+      expect(w.document.body.textContent).toContain('探测可用 Client');
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  async function detectBoot(
+    nativeDetect: (args: { journeyId: string; refresh: string }) => unknown,
+    theme = 'sys:1',
+    emptyRoster = false,
+  ) {
+    return boot(
+      undefined,
+      emptyRoster
+        ? (data) => {
+            data.cats = [];
+          }
+        : undefined,
+      undefined,
+      {},
+      (port) => {
+        const get = port.get;
+        port.get = async (path, params) => {
+          if (path === '/api/config/console-themes') return { themes: { active: theme, customs: [] } };
+          if (path === '/api/accounts') return { providers: [] };
+          if (path.startsWith('/api/accounts/') && path.endsWith('/members')) return { selection: { members: [] } };
+          return get(path, params);
+        };
+        const action = port.action;
+        port.action = (name, args, element) => {
+          if (name === 'membersRead') return advancedMemberMetadata();
+          if (name === 'nativeDetect') return nativeDetect(args as { journeyId: string; refresh: string });
+          return action(name, args, element);
+        };
+      },
+    );
+  }
+
+  it.each(['sys:1', 'pkg:v2'])('keeps legacy DSH when the Kimi adapter is disabled in %s', async (theme) => {
+    const kimi = 'plugin:official.agent-kimi/kimi';
+    const second = 'plugin:test.second/second';
+    const splitCandidate = (ref: string, label: string) => ({
+      id: ref,
+      label,
+      clientId: 'acp',
+      installed: true,
+      models: [],
+      acp: { agentProvider: ref, command: 'plugin-agent', startupArgs: [] },
+    });
+    const desktop = {
+      id: 'dsh-desktop',
+      label: 'DSH Desktop',
+      clientId: 'acp',
+      installed: true,
+      models: [],
+      dshDesktop: true,
+      acp: { command: 'C:/DSH/resources/runtime/cli/bin/dsh.cmd', startupArgs: ['--profile', 'acp'] },
+    };
+    let enabled = true;
+    const payloads: unknown[] = [];
+    const fetchMock = vi.mocked(apiFetch);
+    const previous = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation(async (path, init) => {
+      if (path === '/api/agent-access/v1/detect') {
+        payloads.push(JSON.parse(String(init?.body)));
+        return Response.json({
+          readiness: { state: 'ready' },
+          candidates: [
+            desktop,
+            ...(enabled ? [splitCandidate(kimi, 'Kimi Code')] : []),
+            splitCandidate(second, 'Other split client'),
+          ],
+        });
+      }
+      if (path === '/api/cats') return Response.json({ cats: [] });
+      if (path === '/api/accounts') return Response.json({ providers: [] });
+      if (path === '/api/cat-templates') return Response.json({ templates: [] });
+      throw new Error(String(path));
+    });
+    const { dom, w } = await detectBoot(
+      ({ journeyId, refresh }) => detectNativeMembers(journeyId, refresh === 'true'),
+      theme,
+    );
+    try {
+      w.eval('go("members")');
+      await w.__settled();
+      expect(w.eval('PACK_LOADED')).toBe(theme === 'pkg:v2' ? 'v2' : null);
+      const entry = w.document.querySelector('[data-entry="members.detect"]') as HTMLElement;
+      expect(entry).not.toBeNull();
+      entry.click();
+      await w.__settled();
+      expect(payloads).toEqual([{ refresh: false }]);
+      expect(w.document.body.textContent).toContain('Kimi Code');
+      expect(w.document.body.textContent).toContain('Other split client');
+      expect(w.document.body.textContent).toContain('DSH Desktop');
+      expect(w.eval('S.nativeSetup.partners.map(p=>p.form.acpAgentProvider)')).toEqual([null, kimi, second]);
+      expect(w.document.querySelector('[data-act="nativeReadinessAction"]')).toBeNull();
+
+      enabled = false;
+      const refresh = w.document.querySelector('[data-act="nativeDetect"]') as HTMLElement;
+      expect(refresh).not.toBeNull();
+      refresh.click();
+      await w.__settled();
+      expect(payloads).toEqual([{ refresh: false }, { refresh: true }]);
+      expect(w.document.body.textContent).not.toContain('Kimi Code');
+      expect(w.document.body.textContent).toContain('Other split client');
+      expect(w.document.body.textContent).toContain('DSH Desktop');
+      expect(w.eval('S.nativeSetup.partners[0].form.acpCommand')).toBe(desktop.acp.command);
+    } finally {
+      if (previous) fetchMock.mockImplementation(previous);
+      else fetchMock.mockReset();
+      dom.window.close();
+    }
+  });
+
+  it('finishes from the member page without writing the first-run receipt', async () => {
+    const { dom, w, action } = await detectBoot(() => []);
+    try {
+      w.eval('go("members")');
+      await w.__settled();
+      w.eval('A.open({ref:"members.detect"})');
+      await w.__settled();
+      const done = w.document.querySelector('[data-act="nativeSetupDone"]');
+      expect(done).not.toBeNull();
+      done!.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+      await w.__settled();
+      expect(action.mock.calls.some(([name]) => name === 'guideEntryComplete')).toBe(false);
+      expect(action.mock.calls.some(([name]) => name === 'guideEntryDismiss')).toBe(false);
+      expect(w.eval('S.popOn.nativeSetup')).toBe(false);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('finishes from the member page on the default theme without writing the receipt', async () => {
+    const { dom, w, action } = await detectBoot(() => [], 'sys:1');
+    try {
+      w.eval('go("members")');
+      await w.__settled();
+      expect(w.eval('PACK_LOADED')).toBeNull();
+      w.eval('A.open({ref:"members.detect"})');
+      await w.__settled();
+      const done = w.document.querySelector('[data-act="nativeSetupDone"]');
+      expect(done).not.toBeNull();
+      done!.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+      await w.__settled();
+      expect(action.mock.calls.some(([name]) => name === 'guideEntryComplete')).toBe(false);
+      expect(action.mock.calls.some(([name]) => name === 'guideEntryDismiss')).toBe(false);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('writes the dismissed receipt only when the first-run popup closes', async () => {
+    const { dom, w, action } = await detectBoot(() => []);
+    try {
+      w.eval('go("members")');
+      await w.__settled();
+      w.eval(
+        'S.nativeSetupFrom="guide";S.popOn.nativeSetup=true;S.nativeSetup={journeyId:"guide-journey",partners:[],busy:false,submitError:"",failedPartner:null};render(true)',
+      );
+      await w.__settled();
+      w.eval('popClose("nativeSetup")');
+      await w.__settled();
+      expect(action.mock.calls.some(([name]) => name === 'guideEntryDismiss')).toBe(true);
+      expect(action.mock.calls.some(([name]) => name === 'guideEntryComplete')).toBe(false);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('renders the agent-access readiness state and its install action', async () => {
+    const { dom, w } = await detectBoot(() => ({
+      readiness: { state: 'missing', action: 'install' },
+      candidates: [],
+    }));
+    try {
+      w.eval('go("members")');
+      await w.__settled();
+      w.eval('A.open({ref:"members.detect"})');
+      await w.__settled();
+      expect(w.document.body.textContent).toContain('还没有安装接入插件');
+      const install = w.document.querySelector('[data-act="nativeReadinessAction"]');
+      expect(install).not.toBeNull();
+      install!.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+      await w.__settled();
+      expect(w.eval('S.route')).toBe('ext');
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('uses the host readiness action for a failed plugin state', async () => {
+    const { dom, w } = await detectBoot(() => ({
+      readiness: { state: 'failed', action: 'repair' },
+      candidates: [],
+    }));
+    try {
+      w.eval('go("members")');
+      await w.__settled();
+      w.eval('A.open({ref:"members.detect"})');
+      await w.__settled();
+      const action = w.document.querySelector('[data-act="nativeReadinessAction"]');
+      expect(action?.textContent).toContain('修复');
+      expect(w.document.body.textContent).not.toContain('重试');
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('does not render a readiness warning when the plugin is ready', async () => {
+    const { dom, w } = await detectBoot(() => ({ readiness: { state: 'ready' }, candidates: [] }));
+    try {
+      w.eval('go("members")');
+      await w.__settled();
+      w.eval('A.open({ref:"members.detect"})');
+      await w.__settled();
+      expect(w.document.body.textContent).not.toContain('还没有安装接入插件');
+      expect(w.document.querySelector('[data-act="nativeReadinessAction"]')).toBeNull();
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('shows partial candidate failures without hiding the ready state', async () => {
+    const { dom, w } = await detectBoot(() => ({
+      readiness: { state: 'ready' },
+      candidates: [],
+      partialFailures: [{ id: 'broken' }],
+    }));
+    try {
+      w.eval('go("members")');
+      await w.__settled();
+      w.eval('A.open({ref:"members.detect"})');
+      await w.__settled();
+      expect(w.document.body.textContent).toContain('部分候选探测失败（1）');
+      expect(w.document.body.textContent).not.toContain('还没有安装接入插件');
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('keeps the detect entry on the default theme for an empty and an existing roster', async () => {
+    for (const empty of [true, false]) {
+      const { dom, w } = await detectBoot(() => [], 'sys:1', empty);
+      try {
+        w.eval('go("members")');
+        await w.__settled();
+        expect(w.eval('PACK_LOADED')).toBeNull();
+        expect(w.document.querySelector('[data-entry="members.detect"]')).not.toBeNull();
+        expect(w.document.body.textContent).toContain('探测可用 Client');
+      } finally {
+        dom.window.close();
+      }
+    }
+  });
+
+  it('keeps the detect entry on the simplified theme for an empty roster too', async () => {
+    const { dom, w } = await boot(
+      undefined,
+      (data) => {
+        data.cats = [];
+      },
+      undefined,
+      {},
+      (port) => {
+        const get = port.get;
+        port.get = async (path, params) => {
+          if (path === '/api/config/console-themes') return { themes: { active: 'pkg:v2', customs: [] } };
+          if (path === '/api/accounts') return { providers: [] };
+          if (path.startsWith('/api/accounts/') && path.endsWith('/members')) return { selection: { members: [] } };
+          return get(path, params);
+        };
+        const action = port.action;
+        port.action = (name, args, element) =>
+          name === 'membersRead'
+            ? advancedMemberMetadata()
+            : name === 'nativeDetect'
+              ? []
+              : action(name, args, element);
+      },
+    );
+    try {
+      w.eval('go("members")');
+      await w.__settled();
+      expect(w.eval('PACK_LOADED')).toBe('v2');
+      expect(w.document.querySelector('[data-entry="members.detect"]')).not.toBeNull();
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('renders the readiness action in the simplified theme too', async () => {
+    const { dom, w } = await detectBoot(
+      () => ({ readiness: { state: 'missing', action: 'install' }, candidates: [], partialFailures: [] }),
+      'pkg:v2',
+    );
+    try {
+      w.eval('go("members")');
+      await w.__settled();
+      expect(w.eval('PACK_LOADED')).toBe('v2');
+      w.eval('A.open({ref:"members.detect"})');
+      await w.__settled();
+      expect(w.document.body.textContent).toContain('还没有安装接入插件');
+      expect(w.document.querySelector('[data-act="nativeReadinessAction"]')).not.toBeNull();
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('shows sign-in-required and failed candidates instead of a single unavailable state', async () => {
+    const base = initialState();
+    const partner = (id: string, extra: Record<string, unknown>) => ({
+      id,
+      selected: false,
+      selectable: false,
+      form: { ...base, displayName: id },
+      runtime: {
+        id,
+        label: id,
+        clientId: 'openai',
+        installed: true,
+        models: [],
+        readiness: { status: 'login_required', loginCommand: 'codex login' },
+      },
+      ...extra,
+    });
+    const { dom, w } = await detectBoot(() => ({
+      readiness: { state: 'ready' },
+      candidates: [partner('codex', {}), partner('broken', { state: 'failed' })],
+    }));
+    try {
+      w.eval('go("members")');
+      await w.__settled();
+      w.eval('A.open({ref:"members.detect"})');
+      await w.__settled();
+      expect(w.document.body.textContent).toContain('需登录');
+      expect(w.document.body.textContent).toContain('探测失败');
+      w.eval('copyText = function (text) { window.copiedLoginCommand = text; }');
+      const login = w.document.querySelector(
+        '[data-act="nativeCopyLogin"][data-id="codex"]',
+      ) as HTMLButtonElement | null;
+      expect(login).not.toBeNull();
+      login?.click();
+      expect(w.eval('window.copiedLoginCommand')).toBe('codex login');
+    } finally {
+      dom.window.close();
+    }
+  });
+});
+
+describe('declared plugin ACP runtime picker', () => {
+  const pluginRuntime = (ref: string, installed = true) => ({
+    id: ref,
+    label: ref.includes('old') ? 'Old Agent' : 'Acme Agent',
+    clientId: 'acp',
+    installed,
+    models: [],
+    acp: { agentProvider: ref, command: 'plugin-agent', startupArgs: [] },
+  });
+  const withForm = (runtime: ReturnType<typeof pluginRuntime>) => ({
+    ...runtime,
+    form: runtimeDefaults(runtime as never),
+  });
+
+  it('does not show the picker when no declared ACP runtime exists', async () => {
+    const meta = advancedMemberMetadata();
+    const { dom, w } = await boot(undefined, undefined, undefined, {}, (port) => {
+      const previous = port.action;
+      port.action = (name, args, element) => (name === 'membersRead' ? meta : previous(name, args, element));
+    });
+    try {
+      w.eval('go("memberNew")');
+      await w.__settled();
+      expect(w.document.getElementById('f-runtime')).toBeNull();
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('shows the managed AGY account only for the selected official adapter and enables a ready login', async () => {
+    const ref = 'plugin:official.agent-agy/agy';
+    const other = 'plugin:acme/agent';
+    const defaults = advancedMemberMetadata();
+    const meta = {
+      ...defaults,
+      runtimes: [withForm(pluginRuntime(ref)), withForm(pluginRuntime(other))],
+      accounts: [
+        {
+          id: 'agy-ready',
+          displayName: 'Fixture AGY',
+          authType: 'oauth',
+          agy: { storage: 'cli_file' },
+          agyLoginStatus: 'ready',
+        },
+        {
+          id: 'agy-unlogged',
+          displayName: 'Fixture offline',
+          authType: 'oauth',
+          agy: { storage: 'cli_file' },
+          agyLoginStatus: 'not_logged_in',
+        },
+        { id: 'ordinary', displayName: 'Fixture generic', authType: 'oauth' },
+      ],
+      clients: defaults.clients.map((client) =>
+        client.id === 'acp'
+          ? { ...client, accounts: ['ordinary'], accountsByAgentProvider: { [ref]: ['agy-ready', 'agy-unlogged'] } }
+          : client,
+      ),
+    };
+    const { dom, w } = await boot(undefined, undefined, undefined, {}, (port) => {
+      const previous = port.action;
+      port.action = (name, args, element) => (name === 'membersRead' ? meta : previous(name, args, element));
+    });
+    try {
+      w.eval('go("memberNew")');
+      await w.__settled();
+      const select = async (id: string, value: string) => {
+        const field = w.document.getElementById(id) as HTMLSelectElement | null;
+        if (!field) throw new Error('Missing field ' + id);
+        field.value = value;
+        field.dispatchEvent(new w.Event('change', { bubbles: true }));
+        await w.__settled();
+      };
+      await select('f-runtime', ref);
+      const option = (id: string) =>
+        w.document.querySelector(`#f-acc option[value="${id}"]`) as HTMLOptionElement | null;
+      expect(option('agy-ready')?.disabled).toBe(false);
+      expect(option('agy-unlogged')?.disabled).toBe(true);
+      expect(option('ordinary')).toBeNull();
+      await select('f-acc', 'agy-ready');
+      expect(w.eval('VM.memberNew().form.d.acc')).toBe('agy-ready');
+      expect(w.eval('VM.memberNew().form.configurationSource')).toBe('managed_account');
+      await select('f-runtime', other);
+      expect(option('agy-ready')).toBeNull();
+      expect(option('ordinary')?.disabled).toBe(false);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('does not offer an unavailable declared ACP runtime for a new member', async () => {
+    const meta = advancedMemberMetadata();
+    meta.runtimes = [withForm(pluginRuntime('plugin:new/agent')), withForm(pluginRuntime('plugin:off/agent', false))];
+    const { dom, w } = await boot(undefined, undefined, undefined, {}, (port) => {
+      const previous = port.action;
+      port.action = (name, args, element) => (name === 'membersRead' ? meta : previous(name, args, element));
+    });
+    try {
+      w.eval('go("memberNew")');
+      await w.__settled();
+      const picker = w.document.getElementById('f-runtime') as HTMLSelectElement | null;
+      expect(picker).not.toBeNull();
+      expect(Array.from(picker!.options).map((option) => option.value)).toEqual(['', 'plugin:new/agent']);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('keeps the current unavailable binding visible so it can be switched out', async () => {
+    const meta = advancedMemberMetadata();
+    meta.runtimes = [withForm(pluginRuntime('plugin:old/agent', false)), withForm(pluginRuntime('plugin:new/agent'))];
+    const { dom, w } = await boot(
+      undefined,
+      (data) =>
+        Object.assign(data.cats[0], {
+          clientId: 'acp',
+          carrier: 'acp',
+          agentProvider: 'plugin:old/agent',
+          acp: { agentProvider: 'plugin:old/agent', command: 'plugin-agent', startupArgs: [] },
+          configurationRevision: 'rev-old',
+        }),
+      undefined,
+      {},
+      (port) => {
+        const previous = port.action;
+        port.action = (name, args, element) => (name === 'membersRead' ? meta : previous(name, args, element));
+      },
+    );
+    try {
+      w.eval('go("member-codex")');
+      await w.__settled();
+      const picker = w.document.getElementById('f-runtime') as HTMLSelectElement | null;
+      expect(picker).not.toBeNull();
+      expect(picker!.value).toBe('plugin:old/agent');
+      expect(Array.from(picker!.options).map((option) => option.value)).toEqual([
+        '',
+        'plugin:old/agent',
+        'plugin:new/agent',
+      ]);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('reads the old declared ACP binding and rebinds it through the same picker', async () => {
+    const meta = advancedMemberMetadata();
+    meta.runtimes = [withForm(pluginRuntime('plugin:old/agent')), withForm(pluginRuntime('plugin:new/agent'))];
+    const saves: Record<string, string>[] = [];
+    const { dom, w } = await boot(
+      undefined,
+      (data) =>
+        Object.assign(data.cats[0], {
+          clientId: 'acp',
+          carrier: 'acp',
+          agentProvider: 'plugin:old/agent',
+          acp: { agentProvider: 'plugin:old/agent', command: 'plugin-agent', startupArgs: [] },
+          configurationRevision: 'rev-old',
+        }),
+      undefined,
+      {},
+      (port) => {
+        const previous = port.action;
+        port.action = (name, args, element) => {
+          if (name === 'membersRead') return meta;
+          if (name === 'memberSave') {
+            saves.push(args);
+            return { ...fixtureData().cats[0], configurationRevision: 'rev-new' };
+          }
+          return previous(name, args, element);
+        };
+      },
+    );
+    try {
+      w.eval('go("member-codex")');
+      await w.__settled();
+      const picker = w.document.getElementById('f-runtime') as HTMLSelectElement | null;
+      expect(picker).not.toBeNull();
+      expect(picker!.value).toBe('plugin:old/agent');
+      picker!.value = 'plugin:new/agent';
+      picker!.dispatchEvent(new w.Event('change', { bubbles: true }));
+      await w.__settled();
+      expect(w.eval('VM.member().form.fromPlugin')).toBe('plugin:new/agent');
+      const save = w.document.querySelector('#savebar button[type="submit"]') as HTMLButtonElement | null;
+      expect(save).not.toBeNull();
+      save!.click();
+      await w.__settled();
+      const payload = JSON.parse(saves.at(-1)!.value);
+      expect(payload.acpAgentProvider).toBe('plugin:new/agent');
+      expect(saves.at(-1)!.expectedRevision).toBe('rev-old');
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('offers the same declared ACP runtime picker in the simplified theme', async () => {
+    const meta = advancedMemberMetadata();
+    meta.runtimes = [withForm(pluginRuntime('plugin:acme/agent'))];
+    const { dom, w } = await boot(undefined, undefined, undefined, {}, (port) => {
+      const get = port.get;
+      port.get = async (path, params) => {
+        if (path === '/api/config/console-themes') return { themes: { active: 'pkg:v2', customs: [] } };
+        if (path === '/api/accounts') return { providers: [] };
+        if (path.startsWith('/api/accounts/') && path.endsWith('/members')) return { selection: { members: [] } };
+        return get(path, params);
+      };
+      const previous = port.action;
+      port.action = (name, args, element) => {
+        if (name === 'membersRead') return meta;
+        if (name === 'memberSave') return { id: 'acme', configurationRevision: 'rev-1' };
+        return previous(name, args, element);
+      };
+    });
+    try {
+      w.eval('go("memberNew")');
+      await w.__settled();
+      expect(w.eval('PACK_LOADED')).toBe('v2');
+      const picker = w.document.getElementById('f-runtime') as HTMLSelectElement | null;
+      expect(picker).not.toBeNull();
+      expect(picker!.value).toBe('');
+      picker!.value = 'plugin:acme/agent';
+      picker!.dispatchEvent(new w.Event('change', { bubbles: true }));
+      await w.__settled();
+      expect(w.eval('VM.memberNew().form.fromPlugin')).toBe('plugin:acme/agent');
+      const handleInput = w.document.querySelector('#mc-aliases-in') as HTMLInputElement;
+      handleInput.value = 'declared-agent';
+      const addHandle = w.document.querySelector('[data-for="mc-aliases"] [data-act="fieldGo"]') as HTMLButtonElement;
+      addHandle.click();
+      await w.__settled();
+      expect(w.eval('VM.memberNew().form.d.aliases')).toContain('@declared-agent');
+      expect(w.document.querySelector('#ms-handles')?.textContent).toContain('@declared-agent');
+      const save = w.document.querySelector('#mform #savebar button[type="submit"]') as HTMLButtonElement | null;
+      expect(save).not.toBeNull();
+      expect(Boolean(save!.closest('[hidden]'))).toBe(false);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('offers a declared ACP runtime and saves its agentProvider', async () => {
+    const meta = advancedMemberMetadata();
+    meta.runtimes = [withForm(pluginRuntime('plugin:acme/agent'))];
+    const saves: Record<string, string>[] = [];
+    const { dom, w } = await boot(undefined, undefined, undefined, {}, (port) => {
+      const previous = port.action;
+      port.action = (name, args, element) => {
+        if (name === 'membersRead') return meta;
+        if (name === 'memberSave') {
+          saves.push(args);
+          return { id: 'acme', configurationRevision: 'rev-1' };
+        }
+        return previous(name, args, element);
+      };
+    });
+    try {
+      w.eval('go("memberNew")');
+      await w.__settled();
+      const picker = w.document.getElementById('f-runtime') as HTMLSelectElement | null;
+      expect(picker).not.toBeNull();
+      expect(picker!.value).toBe('');
+      picker!.value = 'plugin:acme/agent';
+      picker!.dispatchEvent(new w.Event('change', { bubbles: true }));
+      await w.__settled();
+      expect(w.eval('VM.memberNew().form.fromPlugin')).toBe('plugin:acme/agent');
+      const save = w.document.querySelector('#savebar button[type="submit"]') as HTMLButtonElement | null;
+      expect(save).not.toBeNull();
+      save!.click();
+      await w.__settled();
+      const payload = JSON.parse(saves.at(-1)!.value);
+      expect(payload.acpAgentProvider).toBe('plugin:acme/agent');
+      expect(payload.clientId).toBe('acp');
+      expect(payload.carrier).toBe('acp');
+      expect(payload.acpCommand).toBe('plugin-agent');
+    } finally {
+      dom.window.close();
+    }
+  });
+});
+
+it.each([
+  'sys:1',
+  'pkg:v2',
+])('opens and resumes official AGY and Kimi account login from settings in %s', async (theme) => {
+  const profiles: Record<string, unknown>[] = [];
+  const commandFor = (agent: string) =>
+    `& 'G:/fake app/node/node.exe' 'G:/fake app/scripts/${agent}-account-login.js' --home 'G:/fake data/${agent} owner'`;
+  const posts: unknown[] = [];
+  const { dom, w } = await boot(undefined, undefined, undefined, {}, (port) => {
+    const { get, post } = port;
+    port.get = async (path, params) => {
+      if (path === '/api/config/console-themes') return { themes: { active: theme, customs: [] } };
+      if (path === '/api/accounts') return { providers: profiles.slice() };
+      if (path.startsWith('/api/accounts/')) return { selection: { members: [] } };
+      return get(path, params);
+    };
+    port.post = async (path, params, body) => {
+      if (path !== '/api/accounts') return post(path, params, body);
+      posts.push(body);
+      const fields = body as { kimiOAuth?: boolean; displayName: string; clientId: string };
+      const kimi = fields.kimiOAuth === true;
+      const command = commandFor(kimi ? 'kimi' : 'agy');
+      const profile = {
+        id: kimi ? 'kimi-fixture' : 'agy-fixture',
+        displayName: fields.displayName,
+        clientId: fields.clientId,
+        authType: 'oauth',
+        models: [],
+        ...(kimi
+          ? { kimiManagedOAuth: true, kimiLoginReady: false, kimiLoginCommand: command }
+          : { agy: { storage: 'cli_file' }, agyLoginStatus: 'not_logged_in', agyLoginCommand: command }),
+      };
+      profiles.push(profile);
+      return { profile };
+    };
+  });
+  try {
+    const click = (selector: string) => {
+      const target = (w.document as Document).querySelector<HTMLButtonElement>(selector);
+      expect(target, selector).not.toBeNull();
+      target?.click();
+    };
+    const openMenu = () => {
+      if (theme === 'pkg:v2') {
+        const menu = (w.document as Document).querySelector<HTMLDetailsElement>('.account-add');
+        expect(menu).not.toBeNull();
+        if (menu && !menu.open) click('.account-add summary');
+      } else {
+        const label = w.eval("tc('accounts.add')");
+        click('button[aria-label="' + label + '"]');
+      }
+    };
+    w.eval('go("accounts")');
+    await w.__settled();
+    await vi.waitFor(() => expect(w.eval('PACK_LOADED')).toBe(theme === 'pkg:v2' ? 'v2' : null));
+    for (const agent of ['agy', 'kimi']) {
+      openMenu();
+      click('[data-act="' + agent + 'Open"]');
+      expect(w.document.getElementById(agent + '-note')).not.toBeNull();
+      w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await w.__settled();
+      expect(posts).toHaveLength(agent === 'agy' ? 0 : 1);
+      openMenu();
+      click('[data-act="' + agent + 'Open"]');
+      const input = w.document.getElementById(agent + '-note') as HTMLInputElement;
+      input.value = agent + ' QA';
+      input.dispatchEvent(new w.Event('input', { bubbles: true }));
+      click('form[data-form="dialog"] button[type="submit"]');
+      await w.__settled();
+      await vi.waitFor(() =>
+        expect(posts.at(-1)).toEqual({
+          displayName: agent + ' QA',
+          clientId: agent === 'agy' ? 'google' : 'kimi',
+          authType: 'oauth',
+          [agent + 'OAuth']: true,
+        }),
+      );
+      await vi.waitFor(() => expect(w.document.body.textContent).toContain(commandFor(agent)));
+      click('[data-act="nativeLoginRefresh"]');
+      await w.__settled();
+      expect(w.document.body.textContent).toContain(commandFor(agent));
+    }
+    expect(posts).toHaveLength(2);
+  } finally {
+    dom.window.close();
+  }
+}, 60_000);

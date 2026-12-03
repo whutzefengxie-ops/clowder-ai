@@ -18,7 +18,11 @@ import { COMMIT_LIFECYCLE_RESPONSE_WITH_LEDGER_LUA } from './lifecycle-response-
 import { withOwnerUncertaintyIndex } from './owner-uncertainty-lua.js';
 import { readOwnerUncertainty } from './owner-uncertainty-read.js';
 import { recordRedisCompanionAcceptance } from './redis-companion-acceptance.js';
-import { artifactMessageHash, MESSAGE_ARTIFACT_FIELDS } from './redis-message-artifact-fields.js';
+import {
+  artifactMessageHash,
+  MESSAGE_ARTIFACT_FIELDS,
+  MESSAGE_WORK_LINK_FIELDS,
+} from './redis-message-artifact-fields.js';
 import { readArtifactBeforeRange, readArtifactMessagePage } from './redis-message-artifact-page.js';
 import { evidenceMessageHash, MESSAGE_EVIDENCE_FIELDS } from './redis-message-evidence-fields.js';
 import { MESSAGE_RECIPIENT_FIELDS, recipientMessageHash } from './redis-message-recipient-fields.js';
@@ -158,6 +162,8 @@ import {
   prepareQueueLedgerSourceLifecycle,
   settleAssignedLifecycleDispatchFailureMetadata,
 } from '../ports/MessageStore.js';
+import { awaitStoreRead, type StoreReadOptions, throwIfStoreReadAborted } from '../ports/StoreReadOptions.js';
+import { type MeasureUnreadRead, unmeasuredUnreadRead } from '../ports/ThreadReadStateStore.js';
 import { MessageKeys } from '../redis-keys/message-keys.js';
 import {
   isBrowserHistoryMessageVisibleToViewer,
@@ -2984,9 +2990,14 @@ export class RedisMessageStore {
   async getUnreadSummaryProjection(
     cursors: readonly ThreadUnreadProjectionCursor[],
     userId: string,
+    options?: StoreReadOptions,
+    measure: MeasureUnreadRead = unmeasuredUnreadRead,
   ): Promise<ThreadUnreadMessageProjection[]> {
-    await this.ensureVisibilityMigratedBatch(cursors.map(({ threadId }) => threadId));
-    return projectRedisUnreadSummaries(this.redis, cursors, userId);
+    throwIfStoreReadAborted(options);
+    await measure('visibilityMigrationMs', () =>
+      this.ensureVisibilityMigratedBatch(cursors.map(({ threadId }) => threadId), options),
+    );
+    return projectRedisUnreadSummaries(this.redis, cursors, userId, options, measure);
   }
 
   /**
@@ -3170,13 +3181,28 @@ export class RedisMessageStore {
     );
   }
 
-  /** Batch form used by Sidebar unread projection to preserve its O(1) round trips. */
-  private async ensureVisibilityMigratedBatch(threadIds: readonly string[]): Promise<void> {
+  /** Use the backfill script's durable completion markers to avoid running it for warm threads. */
+  private async ensureVisibilityMigratedBatch(threadIds: readonly string[], options?: StoreReadOptions): Promise<void> {
     const uniqueThreadIds = [...new Set(threadIds)];
     if (uniqueThreadIds.length === 0) return;
 
-    const pipeline = this.redis.pipeline();
+    const markerRead = this.redis.pipeline();
     for (const threadId of uniqueThreadIds) {
+      markerRead.hmget(MessageKeys.threadVisibilityMeta(threadId), 'migrated', 'terminalResponseRepair');
+    }
+    const markers = await awaitStoreRead(markerRead.exec(), options);
+    throwIfStoreReadAborted(options);
+    if (!markers) throw new Error('Visibility migration marker pipeline returned no results');
+    const pending = uniqueThreadIds.filter((_, index) => {
+      const [error, values] = markers[index]!;
+      if (error) throw error;
+      const [migrated, terminalRepair] = values as [string | null, string | null];
+      return migrated === null || terminalRepair === null;
+    });
+    if (pending.length === 0) return;
+
+    const pipeline = this.redis.pipeline();
+    for (const threadId of pending) {
       pipeline.eval(
         ENSURE_VISIBILITY_MIGRATED_LUA,
         1,
@@ -3186,7 +3212,7 @@ export class RedisMessageStore {
         String(MAX_BACKFILL_MEMBERS),
       );
     }
-    const results = await pipeline.exec();
+    const results = await awaitStoreRead(pipeline.exec(), options);
     if (!results) throw new Error('Visibility migration pipeline returned no results');
     for (const [error] of results) {
       if (error) throw error;
@@ -3427,7 +3453,7 @@ export class RedisMessageStore {
           options?.recipientProjection
             ? { recipientOnly: true, strict: true }
             : options?.artifactProjection
-              ? { artifactOnly: true, strict: true }
+              ? { artifactOnly: options.artifactProjection, strict: true }
               : undefined,
         );
         storageRoundTrips += 1;
@@ -4492,7 +4518,7 @@ return 1`,
       strict?: boolean;
       humanOnly?: true;
       evidenceOnly?: true;
-      artifactOnly?: true;
+      artifactOnly?: true | 'with-content';
       recipientOnly?: true;
     },
   ): Promise<StoredMessage[]> {
@@ -4501,8 +4527,10 @@ return 1`,
       if (options?.humanOnly) pipeline.eval(HUMAN_SOURCE_HASH_LUA, 1, MessageKeys.detail(id));
       else if (options?.evidenceOnly) pipeline.hmget(MessageKeys.detail(id), ...MESSAGE_EVIDENCE_FIELDS);
       else if (options?.recipientOnly) pipeline.hmget(MessageKeys.detail(id), ...MESSAGE_RECIPIENT_FIELDS);
-      else if (options?.artifactOnly) pipeline.hmget(MessageKeys.detail(id), ...MESSAGE_ARTIFACT_FIELDS);
-      else pipeline.hgetall(MessageKeys.detail(id));
+      else if (options?.artifactOnly) {
+        const fields = options.artifactOnly === 'with-content' ? MESSAGE_WORK_LINK_FIELDS : MESSAGE_ARTIFACT_FIELDS;
+        pipeline.hmget(MessageKeys.detail(id), ...fields);
+      } else pipeline.hgetall(MessageKeys.detail(id));
     }
     let span: MessageReadSpan | undefined;
     try {
@@ -4540,7 +4568,7 @@ return 1`,
         const d = options?.recipientOnly
           ? recipientMessageHash(data, ids[index])
           : options?.artifactOnly
-            ? artifactMessageHash(data)
+            ? artifactMessageHash(data, options.artifactOnly === 'with-content')
             : options?.humanOnly
               ? humanSourceHash(data)
               : options?.evidenceOnly

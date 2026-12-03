@@ -149,7 +149,6 @@ pdl:
             - esc
           drag: true
           focus: true
-          close: guideEntryDismiss
       views:
         members.setup.window:
           bare: true
@@ -171,10 +170,61 @@ pdl:
                   act: nativeCreate
                   disabled: $.createDisabled
                 - type: button
+                  label: t:nativeSetup.readiness.install
+                  act: nativeReadinessAction
+                  args:
+                    action: install
+                  when: $.readiness.canInstall
+                - type: button
+                  label: t:nativeSetup.readiness.enable
+                  act: nativeReadinessAction
+                  args:
+                    action: enable
+                  when: $.readiness.canEnable
+                - type: button
+                  label: t:nativeSetup.readiness.retry
+                  act: nativeReadinessAction
+                  args:
+                    action: retry
+                  when: $.readiness.canRetry
+                - type: button
+                  label: t:nativeSetup.readiness.repair
+                  act: nativeReadinessAction
+                  args:
+                    action: repair
+                  when: $.readiness.canRepair
+                - type: button
                   label: t:common.done
-                  act: guideEntryComplete
+                  act: nativeSetupDone
                   when: $.hasMembers
               blocks:
+                - type: notice
+                  tone: warn
+                  parts:
+                    - text:
+                        of: $.readiness.state
+                        map:
+                          missing: t:nativeSetup.readiness.missing
+                          disabled: t:nativeSetup.readiness.disabled
+                          starting: t:nativeSetup.readiness.starting
+                          failed: t:nativeSetup.readiness.failed
+                          incompatible: t:nativeSetup.readiness.incompatible
+                  when: $.readiness
+                - type: notice
+                  tone: danger
+                  parts:
+                    - text:
+                        t: nativeSetup.partialFailureCount
+                        args:
+                          - $.partialFailureCount
+                  when: $.partialFailureCount
+                - type: notice
+                  tone: danger
+                  parts:
+                    - text: $.readiness.reason
+                  when:
+                    - $.readiness
+                    - $.readiness.reason
                 - type: list
                   id: native-partners
                   from: $.items
@@ -203,8 +253,20 @@ pdl:
                               dshAuto: t:nativeSetup.dshAuto
                               unavailable: t:common.status.notInstalled
                               conflict: t:nativeSetup.conflict
+                              loginRequired: t:nativeSetup.loginRequired
+                              unsupported: t:nativeSetup.unsupported
+                              needsConfig: t:nativeSetup.needsConfig
+                              partialFailure: t:nativeSetup.partialFailure
                               _: "@state"
                         w: auto
+                      - w: ctl
+                        control:
+                          type: button
+                          label: t:nativeSetup.copyLogin
+                          act: nativeCopyLogin
+                          args:
+                            id: "@id"
+                          when: "@loginCommand"
                       - w: ctl
                         control:
                           type: button
@@ -1562,6 +1624,7 @@ pdl:
         - works
         - work
         - memory
+        - memoryPlugin
         - trash
         - export
       prefix: plug-
@@ -5202,6 +5265,8 @@ pdl:
           kind: token
       - label: t:accounts.agy.title
         act: agyOpen
+      - label: t:accounts.kimi.title
+        act: kimiOpen
       - label: t:accounts.create.enterApiKey
         act: accOpen
         args:
@@ -5221,6 +5286,7 @@ pdl:
           act: accSwitch
           args:
             k: "@id"
+            nativeIdentity: "@nativeIdentity"
           why:
             of: "@using"
             map:
@@ -6156,6 +6222,20 @@ pdl:
                       items:
                         $frag: ADD_ACCOUNT_ITEMS
               - kind: field
+                label: t:memberForm.fields.pluginClient
+                id: f-runtime
+                control:
+                  type: select
+                  id: f-runtime
+                  value: $.form.runtimeChoice
+                  change: memberRuntime
+                  options:
+                    - from: $.form.pluginRuntimes
+                      item:
+                        v: "@id"
+                        label: "@label"
+                when: $.form.hasPluginRuntimes
+              - kind: field
                 label: t:common.source
                 control:
                   type: text
@@ -6281,7 +6361,7 @@ pdl:
                     when: $.form.invalid.agyDirs
                 when: $.form.active.agyDirs
               - kind: field
-                label: t:memberForm.runtime.executionApproval
+                label: $.form.approval.label
                 id: f-executionApproval
                 control:
                   type: select
@@ -6290,13 +6370,9 @@ pdl:
                   change: md
                   args:
                     k: executionApproval
-                  options:
-                    - v: auto
-                      label: t:memberForm.runtime.auto
-                    - v: ask_user
-                      label: t:memberForm.runtime.ask_user
+                  options: $.form.approval.options
                 when: $.form.active.executionApproval
-                help: t:memberForm.runtime.executionApprovalHelp
+                help: $.form.approval.help
               - kind: field
                 label: t:market.detail.launchCommand
                 id: f-acpCmd
@@ -6381,11 +6457,13 @@ pdl:
                 control:
                   - type: input
                     id: f-model
-                    value: $.form.d.model
+                    value: $.form.modelDisplay
+                    curValue: $.form.d.model
                     input: md
                     change: md
                     args:
                       k: model
+                      modelId: $.form.d.modelId
                     mono: true
                     placeholder: t:memberForm.runtime.follow
                     listFrom:
@@ -6425,7 +6503,9 @@ pdl:
                           map:
                             $frag: MEMBER_MODEL_SOURCE
                         - $.form.preferences.catalog.defaultModelLabel
-                    when: $.form.preferences.catalog.defaultModelLabel
+                    when:
+                      - $.form.preferences.catalog.defaultModelLabel
+                      - "!$.form.d.model"
                   - text: $.form.dshSetupError
                     tone: danger
                     when: $.form.dshSetupError
@@ -6476,6 +6556,10 @@ pdl:
                               dsh_setup_credential_missing: t:runtime.dshSetupError.dsh_setup_credential_missing
                               dsh_setup_credential_invalid: t:runtime.dshSetupError.dsh_setup_credential_invalid
                               dsh_setup_auth_refresh_required: t:runtime.dshSetupError.dsh_setup_auth_refresh_required
+                              dsh_setup_bootstrap_root_invalid: t:runtime.dshSetupError.dsh_setup_bootstrap_root_invalid
+                              dsh_setup_bootstrap_root_untrusted: t:runtime.dshSetupError.dsh_setup_bootstrap_root_untrusted
+                              dsh_setup_bootstrap_startup_unverified: t:runtime.dshSetupError.dsh_setup_bootstrap_startup_unverified
+                              dsh_setup_bootstrap_startup_changed: t:runtime.dshSetupError.dsh_setup_bootstrap_startup_changed
                               dsh_setup_model_unavailable: t:runtime.dshSetupError.dsh_setup_model_unavailable
                               dsh_setup_busy: t:runtime.dshSetupError.dsh_setup_busy
                               _: t:runtime.dshSetupError.default
@@ -7325,6 +7409,10 @@ pdl:
                             $frag: MEMBER_MODEL_SOURCE
                         - $.form.preferences.effortLabel
                     when: $.form.preferences.effortLabel
+                  - text: t:memberForm.runtime.effortUnset
+                    when:
+                      - $.form.preferences.effortUnset
+                      - "!$.form.preferences.effortLabel"
                   - text: t:memberForm.runtime.invalidEffort
                     tone: danger
                     when: $.form.preferences.invalidEffort
@@ -7358,6 +7446,25 @@ pdl:
                         "false": ""
                         _: $.form.astra
                 when: $.form.speedOn
+              - kind: field
+                label: t:threadSettings.speed
+                id: f-speed-unreported
+                control:
+                  type: text
+                  variant: meta
+                  text: t:memberForm.runtime.fastUnreported
+                when: $.form.speedUnreported
+              - kind: field
+                label: t:threadSettings.speed
+                id: f-speed-reported
+                control:
+                  type: text
+                  id: f-speed-reported
+                  variant: value
+                  text: $.form.speedReportedLabel
+                foot:
+                  - text: t:memberForm.runtime.fastReadOnly
+                when: $.form.speedReported
               - kind: field
                 label: t:memberForm.fields.extraCliArguments
                 help: t:memberForm.fields.extraCliArgumentsHelp
@@ -9290,8 +9397,20 @@ pdl:
                 k: works-t
                 view: global
           blocks:
+            - type: notice
+              text: t:home.recentWorksPartial
+              when:
+                of: $.rw.load
+                map:
+                  partial: true
+                  _: false
             - type: list
               id: home-rw
+              when:
+                of: $.rw.load
+                map:
+                  partial: false
+                  _: true
               from: $.rw.works.items
               row: works.item
               load: $.rw.load
@@ -9594,17 +9713,13 @@ pdl:
                 of: $.all.cat
                 map:
                   taste:
-                    t: chat.memoryEmpty.taste
-                    args:
-                      - of: $.all.cat
-                        map:
-                          taste: t:memoryOwners.category.taste
-                          profile: t:memoryOwners.layer.primer
-                          person: t:memoryOwners.category.person
-                          entity: t:memoryOwners.category.entity
-                          event: t:settingsUi.contribution.kind.events
-                          meeting: t:memoryOwners.category.meeting
-                          _: $.all.cat
+                    of: $.all.tasteUnpublished
+                    map:
+                      "true": t:memory.tasteNotPublished
+                      _:
+                        t: chat.memoryEmpty.taste
+                        args:
+                          - t:memoryOwners.category.taste
                   profile:
                     t: chat.memoryEmpty.taste
                     args:
@@ -9668,7 +9783,11 @@ pdl:
                   _: $.all.cat
               when: $.all
               load: $.all.load
-              error: t:memory.eventsError
+              error:
+                of: $.all.cat
+                map:
+                  event: t:memory.eventsError
+                  _: t:frame.loadError
               retry:
                 act: cafeMemRetry
                 args:
@@ -11451,9 +11570,12 @@ pdl:
               sep: " · "
         - type: text
           parts:
+            - text: $.modelLabel
+              variant: meta
+              when: $.modelLabel
             - text: $.model
               variant: meta
-          when: $.model
+              when: "!$.modelLabel"
         - type: text
           parts:
             - text: $.role
@@ -16377,6 +16499,8 @@ pdl:
                                     - "@name"
                                     - "@handle"
                             state:
+                              - text: t:queue.preparing
+                                when: "@preparing"
                               - text: t:composer.actions.state
                                 tone: danger
                                 when: "@error"
@@ -16419,6 +16543,7 @@ pdl:
                                     watch: t:chat.execWhat.watch
                                     _: "@kind"
                                 when:
+                                  - "!@preparing"
                                   - "!@error"
                                   - "!@quiet"
                             seconds: "@seconds"
@@ -16459,6 +16584,7 @@ pdl:
                                 act: cafeRunStop
                                 args:
                                   id: "@who"
+                                  executionId: "@preparationExecutionId"
                                   kind: "@kind"
                       label: t:composer.running
                 - share: 3
@@ -16505,9 +16631,32 @@ pdl:
                                 unknown: true
                                 not_accepted: true
                                 _: "@dispatch"
+                        note:
+                          of: "@taskHandoffWait.phase"
+                          map:
+                            waiting:
+                              t: queue.handoff.waiting
+                              args: ["@taskHandoffWait.ownerName"]
+                            blocked:
+                              of: "@taskHandoffWait.reason"
+                              map:
+                                execution_active:
+                                  t: queue.handoff.active
+                                  args: ["@taskHandoffWait.ownerName"]
+                                _:
+                                  t: queue.handoff.blocked
+                                  args: ["@taskHandoffWait.ownerName"]
                         actions:
-                          - label: t:queue.item.label
-                            icon: send
+                          - label:
+                              of: "@taskHandoff"
+                              map:
+                                true: t:queue.handoff.check
+                                _: t:queue.item.label
+                            icon:
+                              of: "@taskHandoff"
+                              map:
+                                true: refresh
+                                _: send
                             act: cafeQueueSend
                             args:
                               i: "@index"
@@ -16519,7 +16668,11 @@ pdl:
                               v: edit
                               i: "@index"
                             when: "@recallable"
-                          - label: t:common.delete
+                          - label:
+                              of: "@taskHandoff"
+                              map:
+                                true: t:queue.handoff.withdraw
+                                _: t:common.delete
                             icon: delete
                             act: cafeQueue
                             args:
@@ -16536,6 +16689,7 @@ pdl:
                             when:
                               - "@queued"
                               - "@key"
+                              - "!@taskHandoff"
                       when: $.queue
             - type: toolbar
               when: $.input.rec
@@ -16799,11 +16953,10 @@ pdl:
                             "false": ""
                             _: "@quote"
                         x:
-                          act: listOp
+                          act: remove
                           args:
-                            path: cs.ctx
-                            op: del
-                            i: "@index"
+                            entity: ctx
+                            id: "@index"
                           label: t:common.remove
                 - type: each
                   from:
@@ -16828,9 +16981,9 @@ pdl:
                           iconOnly: true
                           icon: close
                           label: t:composer.cancelQuote
-                          act: close
+                          act: reply
                           args:
-                            path: cs.reply
+                            mid: ""
             - type: toolbar
               when: $.input.home
               items:
@@ -17429,9 +17582,15 @@ pdl:
                       - text: t:delivery.recovery.repeated
                         variant: meta
                         when: "@repeated"
-                    help: "@help"
+                    sub: "@help"
                     cols:
                       - control:
+                          - type: button
+                            label: t:delivery.recovery.openSettings
+                            act: open
+                            args:
+                              page: "@settingsPage"
+                            when: "@settingsPage"
                           - type: button
                             label: t:common.retry
                             act: cafeDeliveryRecover
@@ -18704,11 +18863,10 @@ pdl:
               items:
                 - type: button
                   label: t:common.remove
-                  act: listOp
+                  act: remove
                   args:
-                    path: cs.ctx
-                    op: del
-                    i: $.ref.i
+                    entity: ctx
+                    id: $.ref.i
             - type: toolbar
               when: $.sel
               items:
@@ -18791,7 +18949,26 @@ pdl:
     nav.threads:
       vm: navThreads
       loading: t:common.loading
+      error: t:sidebarHistory.failed
+      retry:
+        act: sidebarRetry
       blocks:
+        - type: empty
+          when: $.readEmpty
+          text: t:sidebarHistory.empty
+        - type: notice
+          when: $.readNotice
+          text: $.readNotice
+          tone:
+            of: $.stale
+            map:
+              "true": warn
+              _: info
+          action:
+            type: button
+            when: $.stale
+            label: t:common.retry
+            act: sidebarRetry
         - type: empty
           text: t:chat.sidebar.tag.empty
           when: $.empty
@@ -20051,12 +20228,25 @@ pdl:
               placeholder: t:classify.searchPlaceholder
               value: $.q
               input: cafeLive
+              when: "!$.generating"
         - type: box
           load: $.load
           error: $.error
           retry:
             act: clSuggest
           blocks:
+            - type: status
+              tone: info
+              text: t:classify.background
+              when: $.generating
+            - type: button
+              label: t:classify.openAssistant
+              act: clOpenAssistant
+              args:
+                id: $.organizerThreadId
+              when:
+                - $.generating
+                - $.organizerThreadId
             - type: status
               tone: ok
               text: t:common.done
@@ -21006,6 +21196,7 @@ pdl:
                       label: t:work.view.rendered
                     - v: src
                       label: t:work.view.source
+                  when: $.text.canRender
                   act: set
                   args:
                     path: cs.ws.mode
@@ -21029,10 +21220,31 @@ pdl:
               annotations: $.text.annotations
               when:
                 - $.text
+                - "!$.htmlPreview"
                 - of: $.text.mode
                   map:
                     src: false
                     _: true
+            - type: frame
+              title: $.title
+              html: $.htmlPreview.document
+              tall: true
+              when: $.htmlPreview.document
+            - type: notice
+              when:
+                of: $.htmlPreview.load
+                map:
+                  loading: true
+                  _: false
+              text: t:common.loading
+            - type: notice
+              when:
+                of: $.htmlPreview.load
+                map:
+                  error: true
+                  _: false
+              tone: warn
+              text: t:work.htmlPreviewFailed
             - type: toolbar
               when: $.canReview
               items:
@@ -21054,6 +21266,7 @@ pdl:
               when:
                 of: $.kind
                 map:
+                  html: false
                   text: false
                   image: false
                   video: false
@@ -22483,16 +22696,14 @@ pdl:
                 label: t:chat.sidebar.moreActions
                 items:
                   - label:
-                      t: chat.sidebar.menu.label
-                      args:
-                        - $.unclassified
-                    act: cafeAutoClassify
-                    why:
                       of: $.classifying
                       map:
-                        "true": t:common.loading
-                        "false": ""
-                        _: $.classifying
+                        "true": t:classify.viewProgress
+                        _:
+                          t: chat.sidebar.menu.label
+                          args:
+                            - $.unclassified
+                    act: cafeAutoClassify
                     when: $.unclassified
                   - label: t:chat.sidebar.menu.classifyManually
                     act: modal
@@ -25799,6 +26010,10 @@ pdl:
                 map:
                   tool_schema_rejected: t:runtime.dshCheck.tool_schema_rejected
                   dsh_setup_auth_refresh_required: t:runtime.dshSetupError.dsh_setup_auth_refresh_required
+                  dsh_setup_bootstrap_root_invalid: t:runtime.dshSetupError.dsh_setup_bootstrap_root_invalid
+                  dsh_setup_bootstrap_root_untrusted: t:runtime.dshSetupError.dsh_setup_bootstrap_root_untrusted
+                  dsh_setup_bootstrap_startup_unverified: t:runtime.dshSetupError.dsh_setup_bootstrap_startup_unverified
+                  dsh_setup_bootstrap_startup_changed: t:runtime.dshSetupError.dsh_setup_bootstrap_startup_changed
                   dsh_setup_credential_missing: t:runtime.dshSetupError.dsh_setup_credential_missing
                   dsh_setup_credential_invalid: t:runtime.dshSetupError.dsh_setup_credential_invalid
                   dsh_setup_custom_startup: t:runtime.dshSetupError.dsh_setup_custom_startup
@@ -25854,7 +26069,7 @@ pdl:
               - text: $.breed
               - text: $.id
                 mono: true
-              - text: $.model
+              - text: $.modelLabel
               - control:
                   type: status
                   tone: warn
@@ -25967,6 +26182,7 @@ pdl:
         act: accSwitch
         args:
           k: $.id
+          retry: true
       blocks:
         - type: list
           label: t:runtime.affected
@@ -25997,6 +26213,16 @@ pdl:
             - parts: $.name
               mono: true
       ok: t:common.uninstall
+    dlg.pluginRetainedRollback:
+      title: t:retainedRelease.title
+      text:
+        - t: retainedRelease.versions
+          args:
+            - $.displayName
+            - $.currentVersion
+            - $.candidateVersion
+        - t: retainedRelease.retention
+      ok: t:retainedRelease.confirm
     dlg.pluginUninstall:
       title:
         t: settingsUi.plugin.uninstallTitle
@@ -26034,6 +26260,16 @@ pdl:
           foot: $.error
           footTone: err
       ok: t:guide.next
+    dlg.pluginArchiveReplace:
+      title: t:archiveReplacement.title
+      text:
+        - t: archiveReplacement.version
+          args:
+            - $.displayName
+            - $.currentVersion
+            - $.candidateVersion
+        - t: archiveReplacement.retention
+      ok: t:archiveReplacement.confirm
     dlg.pluginFileInspect:
       bare: true
       title:
@@ -26083,6 +26319,16 @@ pdl:
         - text: $.text
       ok: $.label
       danger: true
+    dlg.threadStorageTrash:
+      title: t:chat.threadStorageTrash.title
+      text:
+        - text: $.title
+        - t: chat.threadStorageTrash.recovery
+        - when: $.transcript
+          t: chat.threadStorageTrash.transcript
+        - when: $.worktrees
+          t: chat.threadStorageTrash.worktrees
+      ok: t:chat.threadStorageTrash.title
     dlg.routingRedirect:
       title: t:chat.routingRedirect.title
       text:
@@ -26237,6 +26483,14 @@ pdl:
       fields:
         - label: t:accounts.form.noteName
           id: agy-note
+          value: $.name
+          req: true
+    dlg.kimi:
+      title: t:accounts.kimi.title
+      ok: t:common.save
+      fields:
+        - label: t:accounts.form.noteName
+          id: kimi-note
           value: $.name
           req: true
     dlg.token:
@@ -27122,6 +27376,7 @@ pdl:
       blocks: []
     file.body:
       vm: filePage
+      loading: t:common.loading
       error:
         of: $.readError
         map:
@@ -27364,6 +27619,7 @@ pdl:
                 - $.binary
                 - "!$.media"
                 - "!$.documentFrame"
+                - "!$.inlineXlsx"
             - type: toolbar
               when: $.documentEditor
               items:
@@ -27381,6 +27637,12 @@ pdl:
               src: $.documentFrame
               tall: true
               when: $.documentFrame
+            - type: component
+              use: workspaceXlsxPreview
+              props:
+                worktreeId: $.worktreeId
+                path: $.filePath
+              when: $.inlineXlsx
             - $frag: FILE_INFO
             - type: notice
               tone: warn
@@ -28371,6 +28633,8 @@ pdl:
                 path: wc.qMode
         - type: list
           id: wcFind
+          load: $.searchLoad
+          error: t:workbench.file.searchFailed
           from: $.found
           item:
             name:
@@ -31679,6 +31943,16 @@ pdl:
                           update: true
                           _: false
                     - type: button
+                      label:
+                        t: retainedRelease.action
+                        args:
+                          - $.sel.retainedRollback.version
+                      act: pluginRetainedRollback
+                      args:
+                        k: $.sel.key
+                      busy: $.sel.rollingBack
+                      when: $.sel.retainedRollback
+                    - type: button
                       label: t:ext.needAct.error
                       act: capRestart
                       args:
@@ -34893,8 +35167,38 @@ pdl:
           variant: meta
           when: "!@renaming"
       sub:
+        - text:
+            t: accounts.sources.count
+            args:
+              - "@sourceCount"
+          when: "@sources"
+        - text:
+            t: accounts.sources.kind
+            args:
+              - "@selectedSource.sourceKind"
+          when: "@selectedSource"
+        - text:
+            t: accounts.sources.kind
+            args:
+              - "@sourceKind"
+          when: "@sourceKind"
+        - text: t:accounts.sources.unconfirmed
+          when: "@identityUnconfirmed"
+        - text: t:accounts.quotaIdentityChanged
+          when: "@selectedSource.quotaIdentityChanged"
+        - text:
+            t: accounts.quotaFailure
+            args:
+              - "@selectedSource.quotaData.fail"
+          when: "@selectedSource.quotaData.fail"
         - control:
             $frag: ACCOUNT_QUOTA
+          when: "!@hideInlineQuota"
+        - text:
+            t: accounts.quotaFailure
+            args:
+              - "@quotaData.fail"
+          when: "@hideInlineQuota"
         - text:
             of: "@agyState"
             map:
@@ -34956,13 +35260,17 @@ pdl:
               expired: ""
               login: ""
               conflict: ""
+              identity_changed: t:accounts.sources.identityChanged
+              not_prepared: t:accounts.sources.notPrepared
+              unreadable: t:accounts.sources.unknown
               _: "@state"
           when:
-            of:
-              $frag: ACCOUNT_EXCEPTION
-            map:
-              "true": false
-              _: true
+            - "!@sources"
+            - of:
+                $frag: ACCOUNT_EXCEPTION
+              map:
+                "true": false
+                _: true
       cols:
         - v:
             - text: "@usersCount"
@@ -34987,8 +35295,13 @@ pdl:
           _: "@open"
       moreWhen: "@open"
       more:
+        - type: list
+          inline: true
+          from: "@sources"
+          row: accounts.account
+          when: "@sources"
         - type: settings
-          when: "@open"
+          when: "!@sources"
           rows:
             - label: t:accounts.detail.label
               ctls:
@@ -35009,22 +35322,25 @@ pdl:
                   variant: value
                   text: t:chip.empty
                   when: "!@hasUsers"
-            - label: t:accounts.agy.command
-              when: "@agy"
+            - label: t:accounts.nativeLogin.command
+              when: "@nativeLogin"
               ctls:
                 - type: copy
-                  value: "@agyCommand"
-                  v: "@agyCommand"
-                  when: "@agyCommand"
+                  label: t:accounts.nativeLogin.copy
+                  value: "@nativeLoginCommand"
+                  v: "@nativeLoginCommand"
+                  when: "@nativeLoginCommand"
                 - type: text
                   variant: meta
-                  text: t:accounts.agy.noCommand
-                  when: "!@agyCommand"
+                  text: t:accounts.nativeLogin.help
+                  when: "@nativeLoginCommand"
+                - type: text
+                  variant: meta
+                  text: t:accounts.nativeLogin.noCommand
+                  when: "!@nativeLoginCommand"
                 - type: button
-                  label: t:accounts.agy.refresh
-                  act: agyRefresh
-                  args:
-                    id: "@id"
+                  label: t:accounts.nativeLogin.refresh
+                  act: nativeLoginRefresh
             - label: t:accounts.detail.loginIdentity
               when: "@email"
               control:
@@ -35093,9 +35409,15 @@ pdl:
                 - $frag: ACCOUNT_QUOTA
                 - type: text
                   variant: value
-                  text:
-                    of: "@quotaData.at"
-                    fmt: hm
+                  parts:
+                    - text:
+                        of: "@quotaData.fail"
+                        map:
+                          "": t:accounts.sources.observed
+                          _: t:accounts.sources.lastReading
+                    - text:
+                        of: "@quotaData.at"
+                        fmt: stamp
                   faint: true
                   num: true
                   when: "@quotaData.hasAt"
@@ -35120,10 +35442,16 @@ pdl:
                   - "@builtin"
               ctls:
                 - type: button
-                  label: t:accounts.switchTo
+                  label:
+                    of: "@sourceKind"
+                    map:
+                      managed: t:accounts.sources.use
+                      native: t:accounts.sources.use
+                      _: t:accounts.switchTo
                   act: accSwitch
                   args:
                     k: "@id"
+                    nativeIdentity: "@nativeIdentity"
                   when: "@canSwitch"
                 - type: button
                   label: t:accounts.resolve
@@ -35208,6 +35536,11 @@ pdl:
                       args:
                         id: "@id"
                       when: "@agy"
+                    - label: t:common.edit
+                      act: kimiOpen
+                      args:
+                        id: "@id"
+                      when: "@kimiManagedOAuth"
                     - label: t:common.edit
                       act: accOpen
                       args:

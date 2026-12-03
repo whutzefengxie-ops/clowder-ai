@@ -22,12 +22,14 @@ const TEST_POOL_KEY = { projectPath: '/tmp', providerProfile: 'test' };
 function makeClient({ resumedEvents = [], freshEvents = [], onFreshPrompt, failNewSession = false } = {}) {
   const client = {
     newSessionCalls: 0,
+    newSessionMcpServers: [],
     loadSessionCalls: [],
     prompts: [],
     cancelledSessions: [],
     recentCapacitySignal: null,
-    async newSession() {
+    async newSession(_cwd, mcpServers) {
       client.newSessionCalls++;
+      client.newSessionMcpServers.push((mcpServers ?? []).map((server) => server.name).sort());
       if (failNewSession) throw new Error('newSession boom');
       return { sessionId: `fresh-${client.newSessionCalls}` };
     },
@@ -95,7 +97,6 @@ describe('AcpAgentService zero-event resume retry (#1091 review P1)', () => {
     })) {
       messages.push(msg);
     }
-
     const inits = messages.filter((m) => m.type === 'session_init');
     assert.equal(inits.length, 2, 'retry must announce the replacement session via a second session_init');
     assert.equal(inits[0].sessionId, 'sess-dead');
@@ -119,6 +120,29 @@ describe('AcpAgentService zero-event resume retry (#1091 review P1)', () => {
     assert.ok(
       client.prompts[1].text.startsWith('FALLBACK-IDENTITY'),
       'retry prompt must re-inject the fallback system prompt',
+    );
+  });
+
+  it('telemetry uses the retry session own MCP servers, not the replaced list', async () => {
+    const client = makeClient({ resumedEvents: [], freshEvents: ['retry reply'] });
+    const pool = makePool(client);
+    const adapter = makeAdapter(pool);
+    const launches = [];
+    for await (const _message of adapter.invoke('hello', {
+      sessionId: 'sess-dead',
+      beforeProviderLaunch: (prepared) => {
+        launches.push(prepared);
+      },
+    })) {
+      // drain
+    }
+
+    assert.equal(launches.length, 2, 'resume + fresh-session retry each announce a launch boundary');
+    const freshNames = client.newSessionMcpServers.at(-1) ?? [];
+    assert.deepEqual(
+      launches[1].tools.declaredServerNames ?? [],
+      freshNames,
+      'retry telemetry must describe the session that actually starts',
     );
   });
 
@@ -198,5 +222,48 @@ describe('AcpAgentService zero-event resume retry (#1091 review P1)', () => {
     assert.equal(inits.length, 1);
     assert.equal(inits[0].sessionId, 'sess-live');
     assert.ok(messages.some((m) => m.type === 'text' && m.content === 'normal reply'));
+  });
+
+  for (const mismatch of ['missing', 'different ID']) {
+    it(`a required native resume fails before sending for a ${mismatch} session`, async () => {
+      const client = makeClient({ freshEvents: ['unexpected replacement'] });
+      client.loadSession = async () => {
+        if (mismatch === 'missing') throw new Error('private provider details');
+        return { sessionId: 'unexpected-session' };
+      };
+      const messages = await Array.fromAsync(
+        makeAdapter(makePool(client)).invoke('continue', {
+          sessionId: 'sess-original',
+          requireExactResume: true,
+        }),
+      );
+
+      assert.equal(client.newSessionCalls, 0);
+      assert.deepEqual(client.prompts, []);
+      assert.equal(
+        messages.some((message) => message.type === 'session_init'),
+        false,
+      );
+      const failure = messages.find((message) => message.type === 'error');
+      assert.equal(failure?.errorCode, 'resume_unavailable');
+      assert.doesNotMatch(failure.error, /private provider details/);
+    });
+  }
+
+  it('a required native resume does not replay an empty turn into a fresh session', async () => {
+    const client = makeClient({ freshEvents: ['unexpected replacement'] });
+    const messages = await Array.fromAsync(
+      makeAdapter(makePool(client)).invoke('continue', {
+        sessionId: 'sess-original',
+        requireExactResume: true,
+      }),
+    );
+
+    assert.equal(client.newSessionCalls, 0);
+    assert.deepEqual(
+      client.prompts.map(({ sessionId }) => sessionId),
+      ['sess-original'],
+    );
+    assert.equal(messages.find((message) => message.type === 'error')?.errorCode, 'empty_response');
   });
 });

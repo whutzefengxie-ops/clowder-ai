@@ -19,6 +19,9 @@ async function bootConsole(
     threadId?: string;
     configure?: (data: ReturnType<typeof fixtureData>, sidebar: ReturnType<typeof fixtureSidebar>) => void;
     decisions?: (query?: Record<string, unknown>) => unknown[];
+    resolvedFile?: { w: string; p: string };
+    fileChildren?: () => Promise<boolean | void>;
+    refreshFiles?: () => void;
     resolveFilePath?: () => { code: string; root?: string };
   } = {},
 ) {
@@ -132,16 +135,20 @@ async function bootConsole(
       actions.push({ name, args });
       if (name === 'homeTitle') ui.homeTitle = args.v ?? '';
       if (name === 'homePin') ui.homePin = args.pinned === 'true';
-      if (name === 'fileOpenPath') return options.resolveFilePath?.() ?? {};
+      if (name === 'fileOpenPath') return options.resolveFilePath?.() ?? options.resolvedFile ?? {};
+      if (name === 'fileChildren') return { loaded: (await options.fileChildren?.()) ?? true };
+      if (name === 'refresh' && args.k === 'files') options.refreshFiles?.();
+      if (name === 'fileSearch') evalIn(`S.ws.q = ${JSON.stringify(args.q)}`);
       return {};
     }),
     richRender: vi.fn(),
     terminal: vi.fn(),
+    workspaceXlsxPreviews: vi.fn(),
     navResize: { min: 200, max: () => 400, width: () => 260, preview: vi.fn(), commit: vi.fn(), reset: vi.fn() },
   } as unknown as ChatPort;
 
   await w.clowderChat.start(port, chatModels);
-  return { dom, w, evalIn, data, sidebar, actions };
+  return { dom, w, evalIn, data, sidebar, actions, port };
 }
 
 it('keeps the current recipient readable only on the new conversation homepage', async () => {
@@ -236,6 +243,41 @@ describe('#2067 follow-up fixes across default and v2 themes', () => {
         expect(actions.filter(({ name }) => name === 'removeImage').map(({ args }) => Number(args.id))).toEqual([0, 1]);
       } finally {
         await w.__settled();
+        dom.window.close();
+      }
+    });
+
+    it(`reopens a running classification and reviews the same batch (${themeId})`, async () => {
+      const { dom, w, evalIn, sidebar, actions, port } = await bootConsole(themeId, {
+        configure: (_data, sidebar) => {
+          sidebar.owner = { preferences: { groups: [], aliases: {}, open: {} }, labels: [] };
+          Object.assign(sidebar.classification, { phase: 'generating', organizerThreadId: 'organizer' });
+        },
+      });
+      const modal = () => w.document.querySelector('[data-pop="chat.modal"]');
+      try {
+        await evalIn('A.cafeAutoClassify()');
+        expect(modal()?.textContent).toMatch(/Closing the dialog|关闭弹窗/);
+        expect(modal()?.textContent).not.toMatch(/Retry|重试/);
+        expect(actions.filter(({ name }) => name === 'clSuggest')).toEqual([]);
+
+        evalIn("A.close({popup:'chat.modal'})");
+        expect(modal()).toBeNull();
+        await evalIn('A.cafeAutoClassify()');
+        modal()?.querySelector('[data-act="clOpenAssistant"]')?.click();
+        await w.__settled();
+        expect(actions).toContainEqual({ name: 'thread', args: { id: 'organizer' } });
+        expect(modal()).toBeNull();
+
+        Object.assign(sidebar.classification, {
+          phase: 'review',
+          suggestions: [{ threadId: 'pdl-test', labels: ['pending:Research'], accepted: false }],
+        });
+        w.clowderChat.update(port);
+        await evalIn('A.cafeAutoClassify()');
+        expect(modal()?.textContent).toContain('Research');
+        expect(actions.filter(({ name }) => name === 'clSuggest' || name === 'clAccept')).toEqual([]);
+      } finally {
         dom.window.close();
       }
     });
@@ -772,8 +814,463 @@ describe('#2067 follow-up fixes across default and v2 themes', () => {
   });
 
   for (const themeId of ['default', 'v2'] as const) {
+    it.each([
+      false,
+      true,
+    ])(`offers the conversation project after the previous root disappears (${themeId}, dirty: %s)`, async (dirty) => {
+      const { dom, w, evalIn, actions } = await bootConsole(themeId);
+      try {
+        const project = {
+          id: 'new_project',
+          root: 'E:/project',
+          resolvedRoot: 'E:/project',
+          branch: 'exported',
+          head: 'nogit',
+        };
+        const workspace = {
+          worktreeId: 'old-project',
+          worktrees: [project],
+          projectRootRecovery: project,
+          tree: [],
+          loading: false,
+          error: 'Failed to load file tree',
+        };
+        const file = {
+          path: 'report.md',
+          absolutePath: 'C:/previous/report.md',
+          content: 'Original report',
+          sha256: 'a'.repeat(64),
+          mime: 'text/markdown',
+          binary: false,
+        };
+        const fileScope = JSON.stringify(['old-project', file.path]);
+        const bench = {
+          ...fixtureWorkbenchSource(),
+          workspace,
+          opened: { worktreeId: 'old-project', file },
+          fileEdits: dirty
+            ? { [fileScope]: { content: file.content, original: file.content, baseSha256: file.sha256 } }
+            : {},
+          editing: { editMode: dirty, isTokenValid: dirty, canEdit: true, saveError: null },
+        };
+        const oldProject = { ...project, id: 'old-project', root: 'C:/previous', resolvedRoot: 'C:/previous' };
+        w.clowderChat.pushProject({
+          workbench: {
+            ...bench,
+            workspace: {
+              ...workspace,
+              worktrees: [oldProject],
+              projectRootRecovery: null,
+              error: null,
+              tree: [{ path: file.path, kind: 'file' }],
+            },
+          },
+        });
+        await evalIn("A.wsFile({ p: 'report.md', w: 'old-project' })");
+        const tabKey = 'file:' + fileScope;
+        const openTab = () =>
+          [...w.document.querySelectorAll('[data-act="tab"][data-op="show"]')].find((tab) => tab.dataset.k === tabKey);
+        expect(Boolean(openTab())).toBe(true);
+        const draftEditor = () => w.document.querySelector('[data-view="file.body"] textarea');
+        const draftText = 'Unwritten report\n  Keep these spaces  ';
+        if (dirty) {
+          const input = draftEditor();
+          expect(input?.value).toBe(file.content);
+          input.value = draftText;
+          input.dispatchEvent(new w.Event('input', { bubbles: true }));
+          expect(actions.at(-1)).toEqual({ name: 'fileDraft', args: { id: file.absolutePath, content: draftText } });
+          bench.fileEdits = { [fileScope]: { content: draftText, original: file.content, baseSha256: file.sha256 } };
+        }
+        await evalIn("A.wsTool({ k: 'files' })");
+        w.clowderChat.pushProject({ workbench: bench });
+        await new Promise<void>((resolve) => w.requestAnimationFrame(() => resolve()));
+        const recoveryButton = () =>
+          [...w.document.querySelectorAll('aside.panel .empty button')].find(
+            (button) => button.textContent === '打开会话项目',
+          );
+        const choice = recoveryButton();
+        expect(choice?.textContent).toContain('打开会话项目');
+        expect(choice?.closest('.empty')?.textContent).toContain('E:/project');
+        expect(actions.some(({ name }) => name === 'worktree')).toBe(false);
+        choice.click();
+        await Promise.resolve();
+        if (dirty) {
+          const confirmation = () =>
+            w.document.querySelector('.dialog[data-pop="dialog"], [data-pop="dialog"] .dialog');
+          expect(actions.some(({ name }) => name === 'worktree')).toBe(false);
+          expect(confirmation()?.textContent).toContain('未保存');
+          const buttons = () => [...confirmation().querySelectorAll('button')];
+          buttons()
+            .find((button) => button.textContent === '取消')
+            .click();
+          expect(confirmation()).toBeNull();
+          expect(actions.some(({ name }) => name === 'worktree' || name === 'fileDrop')).toBe(false);
+          openTab().click();
+          expect(draftEditor()?.value).toBe(draftText);
+          expect(evalIn(`projectFiles[${JSON.stringify(tabKey)}].w`)).toBe('old-project');
+          await evalIn("A.wsTool({ k: 'files' })");
+          recoveryButton().click();
+          buttons()
+            .find((button) => button.textContent === '打开会话项目')
+            .click();
+          await Promise.resolve();
+          expect(actions.some(({ name }) => name === 'fileDrop' || name === 'fileSave')).toBe(false);
+        }
+        expect(actions.find(({ name }) => name === 'worktree')?.args.v).toBe(project.id);
+        w.clowderChat.pushProject({
+          workbench: {
+            ...bench,
+            opened: { worktreeId: project.id, file: { ...file, absolutePath: 'E:/project/report.md' } },
+            workspace: {
+              ...workspace,
+              worktreeId: project.id,
+              projectRootRecovery: null,
+              error: null,
+              tree: [{ path: 'recovered.xlsx', kind: 'file' }],
+            },
+          },
+        });
+        await new Promise<void>((resolve) => w.requestAnimationFrame(() => resolve()));
+        expect(Boolean(openTab())).toBe(true);
+        expect(evalIn(`projectFiles[${JSON.stringify(tabKey)}].w`)).toBe('old-project');
+        expect(Boolean(recoveryButton())).toBe(false);
+        expect(w.document.querySelector('aside.panel')?.textContent).toContain('recovered.xlsx');
+        openTab().click();
+        await Promise.resolve();
+        expect(actions.at(-1)).toEqual({ name: 'fileOpen', args: { p: file.path, w: 'old-project' } });
+        w.clowderChat.pushProject({
+          workbench: {
+            ...bench,
+            opened: null,
+            openFailed: { worktreeId: 'old-project', path: file.path, reason: 'missing' },
+            workspace: { ...workspace, worktreeId: project.id, projectRootRecovery: null, error: null },
+          },
+        });
+        await new Promise<void>((resolve) => w.requestAnimationFrame(() => resolve()));
+        expect(w.document.querySelector('[data-view="file.body"]')?.textContent).toContain('文件不存在');
+        [...w.document.querySelectorAll('[data-act="tab"][data-op="close"]')]
+          .find((tab) => tab.dataset.k === tabKey)
+          .click();
+        expect(openTab()).toBeUndefined();
+      } finally {
+        await new Promise<void>((resolve) => w.requestAnimationFrame(() => resolve()));
+        dom.window.close();
+      }
+    });
+
+    it(`reloads only missing children after tree replacement (${themeId})`, async () => {
+      let release!: () => void;
+      let refreshFiles!: () => void;
+      let holdRead = false;
+      const inFlight = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const { dom, w, evalIn, actions } = await bootConsole(themeId, {
+        fileChildren: () => (holdRead ? inFlight : Promise.resolve()),
+        refreshFiles: () => refreshFiles(),
+      });
+      const frame = () => new Promise<void>((resolve) => w.requestAnimationFrame(() => resolve()));
+      try {
+        const bench = fixtureWorkbenchSource();
+        const deep = { name: 'deep', path: 'deep', type: 'directory' };
+        const empty = { name: 'empty', path: 'empty', type: 'directory', children: [] };
+        const child = { name: 'visible.xlsx', path: 'deep/visible.xlsx', type: 'file' };
+        const push = (tree: unknown[]) =>
+          w.clowderChat.pushProject({
+            workbench: { ...bench, workspace: { ...bench.workspace, worktreeId: 'wt', tree } },
+          });
+        const folder = (path: string) => w.document.querySelector(`aside.panel [data-l="wcFiles"][data-p="${path}/"]`);
+        const toggle = (path: string) => folder(path).click();
+        const open = (path: string) => folder(path).closest('.lr-node').dataset.open;
+        const panel = () => w.document.querySelector('aside.panel');
+        const childReads = () => actions.filter(({ name }) => name === 'fileChildren').map(({ args }) => args.p);
+        push([deep, empty]);
+        await evalIn("A.wsTool({ k: 'files' })");
+        await frame();
+        toggle('deep');
+        push([{ ...deep, children: [child] }, empty]);
+        await frame();
+        await frame();
+        expect(w.document.querySelector('aside.panel')?.textContent).toContain(child.name);
+        expect(childReads()).toEqual(['deep/']);
+        toggle('empty');
+
+        refreshFiles = () => push([deep, empty]);
+        panel().querySelector('[data-act="refresh"][data-k="files"]').click();
+        await frame();
+        await frame();
+        expect(panel().textContent).not.toContain(child.name);
+        expect(panel().textContent).not.toContain('加载中');
+        expect(open('deep')).toBe('false');
+        expect(open('empty')).toBe('true');
+        expect(childReads()).toEqual(['deep/']);
+        holdRead = true;
+        toggle('deep');
+        await frame();
+        expect(childReads()).toEqual(['deep/', 'deep/']);
+        expect(panel().textContent).toContain('加载中');
+        panel().querySelector('[data-act="refresh"][data-k="files"]').click();
+        await frame();
+        await frame();
+        expect(open('deep')).toBe('true');
+        expect(panel().textContent).toContain('加载中');
+        toggle('empty');
+        toggle('empty');
+        toggle('deep');
+        toggle('deep');
+        await frame();
+        expect(childReads()).toEqual(['deep/', 'deep/']);
+        expect(w.document.querySelector('aside.panel')?.textContent).not.toContain(child.name);
+        push([{ ...deep, children: [child] }, empty]);
+        release();
+        await frame();
+        expect(w.document.querySelector('aside.panel')?.textContent).toContain(child.name);
+      } finally {
+        release();
+        await frame();
+        dom.window.close();
+      }
+    });
+
+    it(`settles an unsuccessful subtree read and lets the user retry (${themeId})`, async () => {
+      let fail = true;
+      const { dom, w, evalIn, actions } = await bootConsole(themeId, {
+        fileChildren: async () => !fail,
+      });
+      const frame = () => new Promise<void>((resolve) => w.requestAnimationFrame(() => resolve()));
+      try {
+        const bench = fixtureWorkbenchSource();
+        const deep = { name: 'deep', path: 'deep', type: 'directory' };
+        const push = (node: object) =>
+          w.clowderChat.pushProject({
+            workbench: { ...bench, workspace: { ...bench.workspace, worktreeId: 'wt', tree: [node] } },
+          });
+        const row = () => w.document.querySelector('aside.panel [data-l="wcFiles"][data-p="deep/"]');
+        const text = () => w.document.querySelector('aside.panel').textContent;
+        const requests = () => actions.filter(({ name }) => name === 'fileChildren').length;
+        push(deep);
+        await evalIn("A.wsTool({ k: 'files' })");
+        await frame();
+        row().click();
+        await frame();
+        await frame();
+        expect(requests()).toBe(1);
+        expect(text()).not.toContain('加载中');
+        expect(evalIn('TOAST_LOG.at(-1)')).toBe(evalIn("tc('frame.loadError')"));
+
+        fail = false;
+        row().click();
+        push({ ...deep, children: [] });
+        await frame();
+        expect(requests()).toBe(2);
+        expect(text()).not.toContain('加载中');
+        row().click();
+        row().click();
+        await frame();
+        expect(requests()).toBe(2);
+      } finally {
+        await frame();
+        dom.window.close();
+      }
+    });
+
+    it(`keeps the tree available after clearing a failed search (${themeId})`, async () => {
+      const { dom, w, evalIn, actions } = await bootConsole(themeId);
+      const frame = () => new Promise<void>((resolve) => w.requestAnimationFrame(() => resolve()));
+      try {
+        const bench = fixtureWorkbenchSource();
+        const push = (loading = false, error: string | null = null) =>
+          w.clowderChat.pushProject({
+            workbench: {
+              ...bench,
+              fileSearch: { results: [], loading, error },
+              workspace: {
+                ...bench.workspace,
+                worktreeId: 'wt',
+                tree: [{ path: 'report.md', name: 'report.md', type: 'file' }],
+              },
+            },
+          });
+        const panel = () => w.document.querySelector('aside.panel');
+        const query = () => panel().querySelector('#wc-q');
+        const enter = (value: string) => {
+          query().value = value;
+          query().dispatchEvent(new w.Event('input', { bubbles: true }));
+        };
+        push();
+        await evalIn("A.wsTool({ k: 'files' })");
+        await frame();
+        expect(panel().textContent).toContain('report.md');
+        enter('timed out');
+        await frame();
+        push(true);
+        await frame();
+        expect(query()).not.toBeNull();
+        expect(panel().textContent).not.toContain('report.md');
+        expect(panel().textContent).not.toContain('暂时无法搜索文件');
+        push(false, 'Failed to search workspace');
+        await frame();
+        expect(query()).not.toBeNull();
+        expect(panel().textContent).toContain('暂时无法搜索文件');
+        enter('');
+        await frame();
+        // The owner can publish the cleared query before the search error resets.
+        expect(panel().textContent).toContain('report.md');
+        expect(panel().textContent).not.toContain('暂时无法搜索文件');
+        panel().querySelector('[data-act="wsFile"][data-p="report.md"]').click();
+        await frame();
+        expect(actions.find(({ name }) => name === 'fileOpen')?.args).toMatchObject({ w: 'wt', p: 'report.md' });
+        await evalIn("A.wsTool({ k: 'files' })");
+        await frame();
+        expect(panel().textContent).toContain('report.md');
+      } finally {
+        await frame();
+        dom.window.close();
+      }
+    });
+
+    it(`keeps a registered XLSX preview mount independent of metadata (${themeId})`, async () => {
+      const { dom, w, evalIn } = await bootConsole(themeId);
+      try {
+        const path = '2026 Forecast %20.xlsx';
+        const bench = {
+          ...fixtureWorkbenchSource(),
+          workspace: {
+            worktreeId: 'wt',
+            worktrees: [{ id: 'wt', root: '/project', branch: 'next', head: '266714d', current: true }],
+            tree: [{ path, kind: 'file' }],
+            loading: false,
+            error: null,
+          },
+          opened: null,
+        };
+        w.clowderChat.pushProject({ workbench: bench });
+        await evalIn(`A.wsFile({ p: ${JSON.stringify(path)}, w: 'wt' })`);
+        const mount = () => w.document.querySelector('[data-workspace-xlsx-preview]');
+        const slot = mount();
+        expect(slot?.dataset.path).toBe(path);
+        expect(slot?.dataset.worktreeId).toBe('wt');
+        expect(w.document.querySelector('aside.panel iframe[src^="/workspace-document"]')).toBeNull();
+
+        w.clowderChat.pushProject({
+          workbench: {
+            ...bench,
+            opened: {
+              worktreeId: 'wt',
+              file: { path, absolutePath: '/project/' + path, mime: 'application/octet-stream', binary: true },
+            },
+          },
+        });
+        evalIn('render(true)');
+        expect(mount()).toBe(slot);
+        expect(w.document.querySelector('aside.panel iframe[src^="/workspace-document"]')).toBeNull();
+
+        evalIn('rtClose("panel", S.panel)');
+        expect(mount()).toBeNull();
+      } finally {
+        await new Promise<void>((resolve) => w.requestAnimationFrame(() => setTimeout(resolve, 0)));
+        dom.window.close();
+      }
+    });
+
+    it(`mounts linked XLSX before metadata with its registered durable owner (${themeId})`, async () => {
+      const path = 'office-samples/2026 Forecast %20.xlsx';
+      const rootIdentity = 'f063_root_v1_' + 'a'.repeat(64);
+      const { dom, w, evalIn, actions } = await bootConsole(themeId, {
+        resolvedFile: { w: rootIdentity, p: path },
+      });
+      try {
+        const bench = {
+          ...fixtureWorkbenchSource(),
+          workspace: {
+            worktreeId: 'project',
+            worktrees: [{ id: 'project', rootIdentity, root: 'G:/project', branch: 'exported', head: 'nogit' }],
+            tree: [{ path, kind: 'file' }],
+            loading: false,
+            error: null,
+          },
+          opened: null,
+        };
+        w.clowderChat.pushProject({ workbench: bench });
+        await evalIn(`A.fileOpen({ v: ${JSON.stringify('/G:/project/' + path)} })`);
+        expect(actions).toContainEqual({ name: 'fileOpenPath', args: { p: '/G:/project/' + path } });
+        const slot = w.document.querySelector('[data-workspace-xlsx-preview]');
+        expect(slot?.dataset.worktreeId).toBe(rootIdentity);
+        expect(slot?.dataset.path).toBe(path);
+
+        w.clowderChat.pushProject({
+          workbench: {
+            ...bench,
+            opened: {
+              worktreeId: rootIdentity,
+              file: { path, absolutePath: 'G:/project/' + path, mime: 'application/octet-stream', binary: true },
+            },
+          },
+        });
+        evalIn('render(true)');
+        expect(w.document.querySelector('[data-workspace-xlsx-preview]')).toBe(slot);
+        expect(w.document.querySelector('aside.panel iframe[src^="/workspace-document"]')).toBeNull();
+      } finally {
+        await new Promise<void>((resolve) => w.requestAnimationFrame(() => setTimeout(resolve, 0)));
+        dom.window.close();
+      }
+    });
+
+    it(`waits for the selected Office file before rendering its metadata and actions (${themeId})`, async () => {
+      const { dom, w, evalIn } = await bootConsole(themeId);
+      const pdf = { path: 'office-samples/report.pdf', mime: 'application/pdf', size: 210368, app: 'WPS PDF' };
+      const pptx = {
+        path: 'office-samples/deck.pptx',
+        mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        size: 30598,
+        app: 'WPS Office',
+      };
+      const bench = fixtureWorkbenchSource();
+      const publish = ({ path, mime, size, app }: typeof pdf) => {
+        w.clowderChat.pushProject({
+          workbench: {
+            ...bench,
+            opened: { worktreeId: 'wt', file: { path, mime, size, binary: true } },
+            fileInfo: {
+              scope: JSON.stringify(['wt', path]),
+              info: { local: true, canOpen: true, defaultApplication: app },
+            },
+          },
+        });
+        evalIn('render(true)');
+      };
+      const select = (path: string) => evalIn('A.wsFile({ p: ' + JSON.stringify(path) + ', w: "wt" })');
+      const panel = () => w.document.querySelector('aside.panel .panel-body:not(.layer-covered)');
+      const openButton = () => panel()?.querySelector('button[data-act="fileAction"][data-op="open"]');
+      try {
+        w.clowderChat.pushProject({ workbench: bench });
+        await select(pdf.path);
+        publish(pdf);
+        expect(openButton()?.dataset.path).toBe(pdf.path);
+        expect(panel().textContent).toContain(pdf.mime);
+
+        await select(pptx.path);
+        // The tab already names the PPTX, but the last snapshot still belongs to the PDF.
+        expect(evalIn('projectFiles[S.panel].p')).toBe(pptx.path);
+        expect(panel().textContent).toContain('加载中…');
+        expect.soft(openButton()?.dataset.path).toBeUndefined();
+        expect.soft(panel().textContent).not.toContain(pdf.mime);
+        expect.soft(panel().textContent).not.toContain('205.4 KB');
+        expect.soft(panel().querySelector('iframe[src*="report.pdf"]')).toBeNull();
+
+        publish(pptx);
+        expect(openButton()?.dataset.path).toBe(pptx.path);
+        expect(openButton()?.textContent).toContain(pptx.app);
+        expect(panel().textContent).toContain(pptx.mime);
+      } finally {
+        await w.__settled();
+        dom.window.close();
+      }
+    });
+
     it(`preserves #2031 documentFrame wiring and marks tall PDF/PPTX frames in workbench (${themeId})`, async () => {
       const { w, evalIn } = await bootConsole(themeId);
+      const panel = () => w.document.querySelector('aside.panel .panel-body:not(.layer-covered)');
       const benchBase = {
         ...fixtureWorkbenchSource(),
         workspace: {
@@ -818,7 +1315,7 @@ describe('#2067 follow-up fixes across default and v2 themes', () => {
       await evalIn(`A.wsFile({ p: 'deck.pptx', w: 'wt' })`);
       pushOpened('deck.pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation', 'slides', 1);
       evalIn(`render(true)`);
-      const pptxFrame = w.document.querySelector('aside.panel iframe') as HTMLIFrameElement | null;
+      const pptxFrame = panel().querySelector('iframe') as HTMLIFrameElement | null;
       expect(pptxFrame).not.toBeNull();
       expect(pptxFrame?.getAttribute('src')).toBe('/workspace-document?worktreeId=wt&path=deck.pptx');
       expect(pptxFrame?.classList.contains('tall')).toBe(true);
@@ -832,7 +1329,7 @@ describe('#2067 follow-up fixes across default and v2 themes', () => {
       await evalIn(`A.wsFile({ p: 'report.pdf', w: 'wt' })`);
       pushOpened('report.pdf', 'application/pdf', 'pages', 1);
       evalIn(`render(true)`);
-      const pdfFrame = w.document.querySelector('aside.panel iframe') as HTMLIFrameElement | null;
+      const pdfFrame = panel().querySelector('iframe') as HTMLIFrameElement | null;
       expect(pdfFrame).not.toBeNull();
       expect(pdfFrame?.getAttribute('src')).toBe('/workspace-document?worktreeId=wt&path=report.pdf');
       expect(pdfFrame?.classList.contains('tall')).toBe(true);
@@ -844,15 +1341,15 @@ describe('#2067 follow-up fixes across default and v2 themes', () => {
       await evalIn(`A.wsFile({ p: 'spec.docx', w: 'wt' })`);
       pushOpened('spec.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'pages', 1);
       evalIn(`render(true)`);
-      expect(w.document.querySelector('aside.panel iframe')?.getAttribute('src')).toBe(
+      expect(panel().querySelector('iframe')?.getAttribute('src')).toBe(
         '/workspace-document?worktreeId=wt&path=spec.docx',
       );
-      const editBtn = w.document.querySelector('aside.panel [data-act="fileOffice"]') as HTMLButtonElement | null;
+      const editBtn = panel().querySelector('[data-act="fileOffice"]') as HTMLButtonElement | null;
       expect(editBtn).not.toBeNull();
       expect(editBtn?.textContent?.trim()).toBe('协作编辑');
       editBtn!.click();
       evalIn(`render(true)`);
-      const docxFrame = w.document.querySelector('aside.panel iframe') as HTMLIFrameElement | null;
+      const docxFrame = panel().querySelector('iframe') as HTMLIFrameElement | null;
       expect(docxFrame?.getAttribute('src')).toBe('/workspace-document?worktreeId=wt&path=spec.docx&mode=edit');
       expect(docxFrame?.classList.contains('tall')).toBe(true);
     });

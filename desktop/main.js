@@ -4,11 +4,11 @@ const path = require('node:path');
 const { resolveProjectRootFromDir } = require('./project-root');
 const { installationIdentity, isInstallationShutdownRequest } = require('./installation-lifecycle');
 const { createServiceFailureHandler } = require('./service-failure-handler');
-const { createStartupReporter, showStartupFailure } = require('./startup-state');
+const { createStartupReporter, createNativeStartupRecovery } = require('./startup-state');
 const { createStartupTimeline } = require('./startup-timing');
-const { createStartupSplash, showVisibleRenderer } = require('./visible-renderer');
+const { createHiddenMainWindow, createStartupSplash, showVisibleRenderer, waitForStartupSplash } = require('./visible-renderer');
 const { installRendererNavigation } = require('./renderer-navigation');
-const { initializeDesktopInstance, createDesktopLogger, prepareDesktopStorage } = require('./runtime-config');
+const { prepareDesktopLaunch, prepareDesktopStorage, initializeDesktopInstance, createDesktopLogger } = require('./runtime-config');
 const {
   createRendererLinkOrigins,
   createVersionedRendererUrl,
@@ -16,13 +16,14 @@ const {
 } = require('./renderer-link-policy');
 const { safeErrorMessage } = require('./update-network-diagnostics');
 const { createStartupFailureHandler } = require('./startup-failure-handler');
+const { installStartupAppearance } = require('./startup-appearance');
+const { createStartupSplashStatus } = require('./startup-splash-status');
 const { createShutdownController } = require('./shutdown-controller');
 const { DESKTOP_APP_ID } = require('./app-identity');
 const { createDesktopUpdateRuntime } = require('./desktop-update-runtime');
 const { ensureValidMacInstallLocation } = require('./mac-install-location');
 const { createInterfaceReloadHandler } = require('./interface-reload');
-const { createWindowRecoveryController } = require('./window-recovery');
-const { decideWindowClose } = require('./window-close-policy');
+const { createWindowRecoveryController, installMainWindowLifecycle } = require('./window-recovery');
 const { createLifecycleLogger } = require('./lifecycle-diagnostics');
 const appLifecycle = require('./app-lifecycle');
 const {
@@ -31,20 +32,12 @@ const {
   installMacApplicationMenu,
   showAboutDialog,
 } = require('./desktop-update-menu');
-if (process.platform === 'win32') {
-  app.setAppUserModelId(DESKTOP_APP_ID);
-}
+if (process.platform === 'win32') app.setAppUserModelId(DESKTOP_APP_ID);
 const PROJECT_ROOT = resolveProjectRootFromDir(__dirname);
-const desktopRuntime = prepareDesktopStorage(app, dialog);
-// Loading ServiceManager resolves the profile and creates its log directory.
+const { runtime: desktopRuntime, appOrigin: APP_ORIGIN, apiOrigin: API_ORIGIN } = prepareDesktopLaunch(app, prepareDesktopStorage(app, dialog));
+// ServiceManager resolves the profile and creates its log directory.
 const ServiceManager = require('./service-manager');
-const FRONTEND_PORT = desktopRuntime.frontendPort;
-const API_PORT = desktopRuntime.apiPort;
-// Keep the renderer's API origin and cookies on localhost while using the IPv4 address verified at startup.
-app.commandLine.appendSwitch('host-resolver-rules', `MAP localhost:${API_PORT} 127.0.0.1`);
-const APP_URL = `http://localhost:${FRONTEND_PORT}`;
-const APP_ORIGIN = new URL(APP_URL).origin;
-const API_ORIGIN = new URL(`http://localhost:${API_PORT}`).origin;
+const APP_URL = APP_ORIGIN;
 const createBaseRendererLinkOrigins = () =>
   createRendererLinkOrigins({
     appOrigin: APP_ORIGIN,
@@ -58,7 +51,14 @@ const dbg = createDesktopLogger(userDataRoot);
 const lifecycle = createLifecycleLogger(dbg);
 const startupLogDir = path.join(userDataRoot, 'data', 'logs');
 const reportStartup = createStartupReporter(startupLogDir);
-const startupTimeline = createStartupTimeline({ component: 'desktop', emit: dbg });
+const recovery = createNativeStartupRecovery({ app, dialog, shell, runtime: desktopRuntime, userDataRoot });
+const startupTimeline = createStartupTimeline({
+  component: 'desktop',
+  emit: (entry) => {
+    dbg(entry);
+    recovery.diagnostics.record('desktop', entry);
+  },
+});
 startupTimeline.mark('main-initialized');
 dbg(`Electron starting. ELECTRON_RUN_AS_NODE=${process.env.ELECTRON_RUN_AS_NODE}`);
 dbg(`process.type=${process.type}, versions.electron=${process.versions.electron}`);
@@ -67,6 +67,8 @@ appLifecycle.logRuntimeIdentity({ dbg, app, projectRoot: PROJECT_ROOT });
 let mainWindow = null;
 let mainWindowPresentable = false;
 let splashWindow = null;
+const splashStatus = createStartupSplashStatus(() => splashWindow, desktopRuntime, recovery.diagnostics);
+let startupAppearance;
 let tray = null;
 let services = null;
 let updater = null;
@@ -75,6 +77,7 @@ let isQuitting = false;
 let quitSource = null;
 let startupPhase = 'booting';
 const startupController = new AbortController();
+const reloadInterface = createInterfaceReloadHandler({ dialog, MessageChannelMain: electron.MessageChannelMain });
 const checkForUpdatesManually = createManualUpdateHandler({
   getUpdatePrompt: () => updatePrompt,
   getUpdater: () => updater,
@@ -101,27 +104,13 @@ function getPresentableMainWindow() {
   // Keep early renderer IPC identity separate from permission to show the window.
   return mainWindowPresentable ? mainWindow : null;
 }
+let startupEntriesObserved = false;
 async function createMainWindow() {
   // Service readiness can expire while resolving preview origins or loading
   // the first frame. Use the same owned child handles at both boundaries.
   const activeServices = services;
   activeServices.assertStartupProcessesRunning();
-  mainWindow = new BrowserWindow({
-    width: 1280,
-    height: 800,
-    minWidth: 900,
-    minHeight: 600,
-    title: 'Clowder AI',
-    icon: path.join(__dirname, 'assets', 'icon.ico'),
-    show: false,
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      additionalArguments: [`--cat-cafe-api-origin=${API_ORIGIN}`, `--cat-cafe-app-origin=${APP_ORIGIN}`],
-      contextIsolation: true,
-      nodeIntegration: false,
-    },
-  });
-
+  mainWindow = createHiddenMainWindow(BrowserWindow, API_ORIGIN, APP_ORIGIN, startupAppearance?.colorMode());
   mainWindow.setMenu(null);
   installRendererNavigation({
     window: mainWindow,
@@ -132,29 +121,14 @@ async function createMainWindow() {
     dbg,
   });
   mainWindow.webContents.on('did-navigate', () => updatePrompt?.markRendererUnavailable());
-  appLifecycle.installRendererProcessDiagnostics({
-    webContents: mainWindow.webContents,
+  installMainWindowLifecycle({
+    window: mainWindow,
     lifecycle,
-    onUnavailable: () => updatePrompt?.markRendererUnavailable(),
+    getState: getWindowRecoveryState,
+    onRendererUnavailable: () => updatePrompt?.markRendererUnavailable(),
+    onRendererExited: (window) =>
+      void reloadInterface(window, { rendererExited: true, reopenWindow: reopenMainWindow }),
   });
-  mainWindow.on('close', (e) => {
-    const decision = decideWindowClose({
-      platform: process.platform,
-      isQuitting,
-      trayAvailable: Boolean(tray),
-    });
-    lifecycle('window-close-requested', { ...decision, trayAvailable: Boolean(tray), isQuitting });
-    if (decision.action !== 'allow') {
-      e.preventDefault();
-      if (decision.action === 'hide') {
-        mainWindow.hide();
-        lifecycle('window-close-hidden', { reason: decision.reason });
-      } else {
-        lifecycle('window-close-kept-visible', { reason: decision.reason });
-      }
-    }
-  });
-
   mainWindow.on('closed', () => {
     mainWindow = null;
     mainWindowPresentable = false;
@@ -171,16 +145,18 @@ async function createMainWindow() {
       signal: startupController.signal,
       onVisible: () => {
         activeServices.assertStartupProcessesRunning();
-        if (splashWindow && !splashWindow.isDestroyed()) splashWindow.close();
         mainWindowPresentable = true;
         if (!updatePrompt?.presentPending()) mainWindow.show();
+        const splash = splashWindow;
+        splashWindow = null;
+        if (splash && !splash.isDestroyed()) splash.close();
+        startupAppearance?.requestSavedMode();
         if (process.env.CLOWDER_QA_ENTRY_TIMING === '1')
           require('./startup-plugin-entries').startOnce(mainWindow, APP_ORIGIN, startupTimeline);
       },
     }),
   );
 }
-
 const shutdown = createShutdownController({
   app,
   startupController,
@@ -193,62 +169,79 @@ const shutdown = createShutdownController({
   setUpdatePrompt: (value) => (updatePrompt = value),
   setQuitting: (value) => (isQuitting = value),
   setPhase: (phase) => (startupPhase = phase),
+  onRestartRefused: recovery.onRestartRefused,
   dbg,
 });
 function requestQuit(source = 'unknown') {
   quitSource = source;
   lifecycle('quit-requested', { source });
-  return shutdown.quitApp();
+  return shutdown.quitApp({ restart: source === 'same-instance-restart' });
 }
 const quitApp = () => requestQuit('startup-failure');
 
 const getLifecycleState = () => ({ isQuitting, quitSource, trayAvailable: Boolean(tray), startupPhase });
 const serviceOptions = {
-  frontendPort: FRONTEND_PORT,
-  apiPort: API_PORT,
+  startupDiagnostics: recovery.diagnostics,
+  previousRedisPort: desktopRuntime.previousRedisPort,
+  recoveredPorts: desktopRuntime.redirected,
+  frontendPort: desktopRuntime.frontendPort,
+  apiPort: desktopRuntime.apiPort,
   redisPort: desktopRuntime.redisPort,
   pluginNetworkFetch: net.fetch.bind(net),
-  onUnexpectedExit: createServiceFailureHandler({ dialog, getState: getLifecycleState, requestQuit, dbg }),
+  onUnexpectedExit: createServiceFailureHandler({ dialog, getState: getLifecycleState, requestQuit, dbg, recovery }),
 };
 appLifecycle.installAppLifecycleDiagnostics({ app, lifecycle, requestQuit, shutdown, getState: getLifecycleState });
-
-function sendSplashStatus(msg) {
-  if (splashWindow && !splashWindow.isDestroyed()) splashWindow.webContents.send('splash-status', msg);
-}
 
 const handleStartupFailure = createStartupFailureHandler({
   isQuitting: () => isQuitting,
   setPhase: (phase) => (startupPhase = phase),
   dbg,
   reportStartup,
-  sendSplashStatus,
+  sendSplashStatus: () => splashStatus.serviceCallbacks.onStartupStage('failed'),
   stopServices: async () => {
     const activeServices = services;
-    services = null;
-    if (activeServices) await activeServices.stopAll();
+    if (!activeServices) return true;
+    const stopped = await activeServices.stopAll({ verifyExit: true });
+    if (stopped && services === activeServices) services = null;
+    return stopped;
   },
-  showFailure: (message, error) => showStartupFailure({ app, dialog, shell, message, error, userDataRoot }),
+  showFailure: recovery.showFailure,
   quitApp,
 });
 
+const getWindowRecoveryState = () => ({
+  ...getLifecycleState(),
+  phase: startupPhase,
+  mainWindow: getPresentableMainWindow(),
+  splashWindow: splashWindow && !splashWindow.isDestroyed() && splashWindow.isVisible() ? splashWindow : null,
+  services,
+});
 const windowRecovery = createWindowRecoveryController({
-  getState: () => ({ phase: startupPhase, mainWindow: getPresentableMainWindow(), splashWindow, services, isQuitting }),
+  getState: getWindowRecoveryState,
   createMainWindow,
   quitArg: QUIT_FOR_UPDATE_ARG,
   isShutdownRequest: isInstallationShutdownRequest,
   projectRoot: PROJECT_ROOT,
   getUserDataRoot: () => app.getPath('userData'),
   quitApp: () => requestQuit('window-recovery'),
+  chooseSameInstance: recovery.chooseSameInstance,
+  restartOwned: () => requestQuit('same-instance-restart'),
   dbg,
   onRecoveryError: (error) => void handleStartupFailure(error),
 });
+function reopenMainWindow() {
+  return windowRecovery.recreateMainWindowIfReady().catch((error) => {
+    lifecycle('renderer-recovery-failed', { message: safeErrorMessage(error) });
+    if (mainWindow && !mainWindowPresentable && !mainWindow.isDestroyed()) mainWindow.destroy();
+    return false;
+  });
+}
 app.on('second-instance', (_event, commandLine, _workingDirectory, identity) =>
   windowRecovery.handleSecondInstance(commandLine, identity),
 );
 app.on('ready', async () => {
   startupTimeline.mark('electron-ready');
   dbg('app ready event fired');
-
   if (!ensureValidMacInstallLocation({ app, dialog })) {
     return;
   }
@@ -262,8 +255,15 @@ app.on('ready', async () => {
     await requestQuit('installer');
     return;
   }
-
-  splashWindow = createStartupSplash(BrowserWindow, API_ORIGIN);
+  startupAppearance = installStartupAppearance(electron, userDataRoot, getPresentableMainWindow, APP_ORIGIN, dbg);
+  splashWindow = createStartupSplash(BrowserWindow, API_ORIGIN, {
+    colorMode: startupAppearance?.colorMode(),
+    getStatus: splashStatus.getStatus,
+    onVisible: (source) => startupTimeline.mark('splash-visible', { source }),
+    onMilestone: startupTimeline.mark,
+    onError: (error) => lifecycle('splash-load-failed', { message: safeErrorMessage(error) }),
+    onFatal: handleStartupFailure,
+  });
   lifecycle('splash-created');
   startupPhase = 'starting';
   initializeDesktopInstance(session, desktopRuntime, PROJECT_ROOT);
@@ -274,7 +274,9 @@ app.on('ready', async () => {
     electron,
     getMainWindow: getPresentableMainWindow,
     onManualUpdate: checkForUpdatesManually,
-    onReloadInterface: createInterfaceReloadHandler({ dialog, MessageChannelMain: electron.MessageChannelMain }),
+    onReloadInterface: (window) =>
+      reloadInterface(window, { reopenWindow: startupPhase === 'ready' && !isQuitting ? reopenMainWindow : undefined }),
+    desktopLogRetention: ServiceManager.desktopLogRetention,
     onQuit: () => requestQuit('tray'),
     showAbout,
   });
@@ -294,8 +296,7 @@ app.on('ready', async () => {
       .catch((error) => lifecycle('tray-failure-notice-failed', { message: safeErrorMessage(error) }));
   }
   installMacApplicationMenu({ app, Menu, onManualUpdate: checkForUpdatesManually, showAbout });
-
-  services = new ServiceManager(PROJECT_ROOT, { ...serviceOptions, onStatus: sendSplashStatus });
+  services = new ServiceManager(PROJECT_ROOT, { ...serviceOptions, ...splashStatus.serviceCallbacks });
   ({ updater, updatePrompt } = createDesktopUpdateRuntime({
     app,
     net,
@@ -328,10 +329,14 @@ app.on('ready', async () => {
   const upgradeResult = await updater.checkPendingUpgrade();
   if (upgradeResult === 'quitting' || isQuitting) return; // Installer/quit must not start services later.
   try {
+    if (upgradeResult === 'quitting' || isQuitting || startupPhase === 'failed') return;
+    if (process.platform === 'win32') await waitForStartupSplash(splashWindow, startupController.signal);
+    if (isQuitting || startupPhase === 'failed') return;
     dbg('startAll() called');
     reportStartup('starting');
     await services.startAll();
     startupTimeline.mark('services-ready');
+    splashStatus.serviceCallbacks.onStartupStage('interface');
     await startupTimeline.runPhase('preview-origin', () => refreshRendererLinkOrigins());
     startupController.signal.throwIfAborted();
     dbg('startAll() done — creating main window');

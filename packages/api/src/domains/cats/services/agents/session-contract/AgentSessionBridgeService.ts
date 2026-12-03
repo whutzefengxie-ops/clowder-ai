@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { CatId } from '@cat-cafe/shared';
+import { renderFrozenL0Input } from '@cat-cafe/shared/l0-input';
 import type * as Service from '../../types.js';
 import type { AgentMessage, AgentServiceOptions as InvokeOptions, MessageMetadata } from '../../types.js';
 import { projectSessionEvent } from './event-projection.js';
 import type * as Contract from './types.js';
+import { HostProviderLaunchRejected } from './types.js';
 
 export interface BridgeHostSession {
   sessionId: string;
@@ -19,6 +21,8 @@ interface BridgeInput {
     ctx: { sessionId: string },
   ): void | Promise<void>;
   passHostOptions?: boolean;
+  requireExactResume?: boolean;
+  resolveInstructions?(options: InvokeOptions): Promise<string>;
   metadata?: { provider: string; model: string };
   log?: { info(...a: unknown[]): void; warn(...a: unknown[]): void };
 }
@@ -26,7 +30,7 @@ interface LiveTurn {
   sessionId: string;
   turn: Contract.TurnRef;
   accepting: boolean;
-  receipts: Map<string, () => Promise<void>>;
+  receipts: Map<string, (() => Promise<void>) | undefined>;
   release?: () => void;
 }
 class SessionFailure extends Error {
@@ -53,7 +57,14 @@ function dispatchResult(
 /** Internal / unstable. No provider-specific policy or Host invocation machinery crosses this boundary. */
 export class AgentSessionBridgeService implements Service.AgentService {
   readonly cancellationMode = 'drain' as const;
-  private readonly sessions = new Map<string, Promise<Contract.OpenSessionResult>>();
+  private readonly sessions = new Map<
+    string,
+    {
+      instructions: string;
+      preferences: InvokeOptions['executionPreferences'];
+      opened: Promise<Contract.OpenSessionResult>;
+    }
+  >();
   private readonly active = new Set<string>();
   constructor(private readonly input: BridgeInput) {}
   invoke(prompt: string, options?: InvokeOptions): AsyncIterable<AgentMessage> {
@@ -69,7 +80,7 @@ export class AgentSessionBridgeService implements Service.AgentService {
     const sessions = [...this.sessions];
     this.sessions.clear();
     await Promise.all(
-      sessions.map(async ([id, opened]) => {
+      sessions.map(async ([id, { opened }]) => {
         try {
           if (!(await opened).ok) return;
           const result = await this.input.provider.release(id, reason);
@@ -80,29 +91,78 @@ export class AgentSessionBridgeService implements Service.AgentService {
       }),
     );
   }
-  private open(
+  private async open(
     host: BridgeHostSession,
     options: InvokeOptions,
     signal: AbortSignal,
+    requireExactResume: boolean,
   ): Promise<Contract.OpenSessionResult> {
+    const instructions = this.input.resolveInstructions
+      ? await this.input.resolveInstructions(options)
+      : options.registeredAcpLaunch?.agyProfile && options.frozenL0Input
+        ? renderFrozenL0Input(options.frozenL0Input)
+        : (options.systemPrompt ?? '');
+    const { provider } = this.input;
     const cached = this.sessions.get(host.sessionId);
-    if (cached) return cached;
-    const opened = Promise.resolve().then(() =>
-      this.input.provider.openSession(
+    const instructionsChanged = provider.revalidateInstructions && cached?.instructions !== instructions;
+    const preferences = provider.usesExecutionPreferences ? options.executionPreferences : undefined;
+    const savedResume = provider.requiresExactSavedResume?.(options) ? host.resumeNativeSessionId : undefined;
+    const savedBinding = savedResume ? await cached?.opened : undefined;
+    const savedBindingChanged =
+      savedBinding?.ok &&
+      (savedBinding.binding.state !== 'bound' || savedBinding.binding.nativeSessionId !== savedResume);
+    if (
+      cached &&
+      !savedBindingChanged &&
+      !instructionsChanged &&
+      !provider.requiresReopenForExecutionPreferences?.(cached.preferences, preferences)
+    )
+      return cached.opened;
+    const opened = Promise.resolve().then(async () => {
+      let previousSessionId = host.resumeNativeSessionId;
+      if (cached) {
+        const previous = savedBinding ?? (await cached.opened);
+        if (this.active.has(host.sessionId)) throw new SessionFailure('session_busy');
+        if (previous.ok) {
+          if (!savedResume && previous.binding.state === 'bound') previousSessionId = previous.binding.nativeSessionId;
+          const reason = savedBindingChanged
+            ? 'native_binding_changed'
+            : instructionsChanged
+              ? 'instructions_changed'
+              : 'execution_preferences_changed';
+          const released = await provider.release(host.sessionId, reason);
+          if (!released.ok) throw new SessionFailure('session_release_failed', released.reason);
+        }
+      }
+      if (signal.aborted) throw new SessionFailure('cancelled');
+      return provider.openSession(
         {
           sessionId: host.sessionId,
-          instructions: options.systemPrompt ?? '',
+          instructions,
           cwd: options.workingDirectory ?? process.cwd(),
-          ...(host.resumeNativeSessionId
-            ? { resume: { nativeSessionId: host.resumeNativeSessionId, onUnavailable: 'start_new' as const } }
+          ...(preferences ? { model: preferences.model, config: { effort: preferences.effort } } : {}),
+          ...(this.input.passHostOptions
+            ? {
+                hostOptions: options,
+                ...(options.executionAccount ? { executionAccount: options.executionAccount } : {}),
+              }
+            : {}),
+          ...(previousSessionId
+            ? {
+                resume: {
+                  nativeSessionId: previousSessionId,
+                  onUnavailable: requireExactResume || savedResume ? ('fail' as const) : ('start_new' as const),
+                },
+              }
             : {}),
         },
         signal,
-      ),
-    );
-    this.sessions.set(host.sessionId, opened);
+      );
+    });
+    const entry = { instructions, preferences, opened };
+    this.sessions.set(host.sessionId, entry);
     const forget = () => {
-      if (this.sessions.get(host.sessionId) === opened) this.sessions.delete(host.sessionId);
+      if (this.sessions.get(host.sessionId) === entry) this.sessions.delete(host.sessionId);
     };
     void opened.then((result) => {
       if (!result.ok) forget();
@@ -114,7 +174,9 @@ export class AgentSessionBridgeService implements Service.AgentService {
     const registration = options.activeRunDispatch;
     const capabilities = provider.capabilities(live.sessionId);
     if (!registration || capabilities.input !== 'supported') return;
-    const expected = { ...live.turn, invocationId: registration.invocationId };
+    const expected = live.turn;
+    if (registration.invocationId !== expected.invocationId) return;
+    const steer = capabilities.steer === 'supported';
     const handle: Service.AgentClientActiveRunHandle = {
       provider: 'other',
       carrier: 'other',
@@ -124,22 +186,31 @@ export class AgentSessionBridgeService implements Service.AgentService {
     const dispatcher: Service.AgentClientActiveRunDispatcher = {
       invocationId: registration.invocationId,
       handle,
-      capabilities: { append: true, steer: false, inputReadReceipt: capabilities.inputReadReceipt === 'supported' },
+      capabilities: { append: true, steer, inputReadReceipt: capabilities.inputReadReceipt === 'supported' },
       dispatch: async (input, options) => {
         if (!live.accepting) return { accepted: false, reason: 'active_run_closed', acceptance: 'not_accepted' };
         if (options.expectedInvocationId !== expected.invocationId)
           return { accepted: false, reason: 'active_run_mismatch', acceptance: 'not_accepted' };
-        if (options.force) return { accepted: false, reason: 'provider_rejected', acceptance: 'not_accepted' };
+        if (options.force && !steer)
+          return { accepted: false, reason: 'provider_rejected', acceptance: 'not_accepted' };
         const deliveryId = input.deliveryId ?? randomUUID();
-        if (input.onInputRead) live.receipts.set(deliveryId, input.onInputRead);
+        const receipt = live.receipts.has(deliveryId) ? undefined : input.onInputRead;
+        if (receipt) live.receipts.set(deliveryId, receipt);
         try {
           const result = await provider.input(live.sessionId, expected, {
             text: input.text,
             images: input.imagePaths,
             messageIds: input.messageIds,
             deliveryId,
+            ...(options.force ? { force: true } : {}),
           });
-          if (result.status !== 'accepted' && result.status !== 'unknown') live.receipts.delete(deliveryId);
+          if (
+            receipt &&
+            live.receipts.get(deliveryId) === receipt &&
+            result.status !== 'accepted' &&
+            result.status !== 'unknown'
+          )
+            live.receipts.delete(deliveryId);
           return dispatchResult(result, handle);
         } catch {
           return dispatchResult({ status: 'unknown' }, handle);
@@ -156,16 +227,18 @@ export class AgentSessionBridgeService implements Service.AgentService {
     live.accepting = false;
     const release = live.release;
     live.release = undefined;
-    live.receipts.clear();
     release?.();
   }
   private async observe(event: Contract.AgentSessionEvent, live: LiveTurn): Promise<void> {
     if (event.type === 'input_read') {
       const receipt = live.receipts.get(event.deliveryId);
-      live.receipts.delete(event.deliveryId);
-      void Promise.resolve()
-        .then(receipt)
-        .catch(() => this.input.log?.warn('Input receipt failed'));
+      if (receipt) {
+        // Keep the consumed id through turn shutdown so a duplicate cannot install a new callback.
+        live.receipts.set(event.deliveryId, undefined);
+        void Promise.resolve()
+          .then(receipt)
+          .catch(() => this.input.log?.warn('Input receipt failed'));
+      }
     }
     if (event.type === 'continuity') this.input.log?.info('Session continuity', event.evidence);
     if (event.type === 'compaction_observed') {
@@ -183,15 +256,7 @@ export class AgentSessionBridgeService implements Service.AgentService {
     signal: AbortSignal,
     session: Extract<Contract.OpenSessionResult, { ok: true }>,
   ): AsyncIterable<AgentMessage> {
-    const cancel = () => {
-      this.close(live);
-      void this.input.provider
-        .cancelTurn(live.sessionId, live.turn, 'abort')
-        .catch(() => this.input.log?.warn('Session turn cancellation failed'));
-    };
     const iterator = events[Symbol.asyncIterator]();
-    signal.addEventListener('abort', cancel, { once: true });
-    if (signal.aborted) cancel();
     try {
       while (true) {
         const next = await iterator.next();
@@ -216,7 +281,6 @@ export class AgentSessionBridgeService implements Service.AgentService {
         if (next.value.type === 'done') return;
       }
     } finally {
-      signal.removeEventListener('abort', cancel);
       await iterator.return?.();
     }
   }
@@ -232,8 +296,17 @@ export class AgentSessionBridgeService implements Service.AgentService {
     if (!options) throw new SessionFailure('host_session_unavailable');
     if (!options.invocationId) throw new SessionFailure('invocation_id_missing');
     const host = this.input.resolveHostSession(options);
-    const session = await this.open(host, options, signal);
+    const requireExactResume =
+      this.input.requireExactResume === true ||
+      Boolean(this.input.provider.revalidateInstructions && options.requireExactResume);
+    const session = await this.open(host, options, signal, requireExactResume);
     if (!session.ok) throw new SessionFailure(session.code, session.reason);
+    if (
+      requireExactResume &&
+      host.resumeNativeSessionId &&
+      (session.binding.state !== 'bound' || session.binding.nativeSessionId !== host.resumeNativeSessionId)
+    )
+      throw new SessionFailure('resume_unavailable', 'Exact native session is unavailable');
     const invocation = {
       invocationId: options.invocationId,
       callbackEnv: options.callbackEnv ?? {},
@@ -242,7 +315,17 @@ export class AgentSessionBridgeService implements Service.AgentService {
       ...(options.requiredTools ? { requiredTools: options.requiredTools } : {}),
     };
     if (this.active.has(host.sessionId)) throw new SessionFailure('session_busy');
-    if (session.binding.state === 'bound') metadata.sessionId = session.binding.nativeSessionId;
+    if (session.binding.state === 'bound') {
+      if (
+        options.requireExactResume &&
+        host.resumeNativeSessionId !== undefined &&
+        host.resumeNativeSessionId !== session.binding.nativeSessionId
+      ) {
+        delete metadata.sessionId;
+      } else {
+        metadata.sessionId = session.binding.nativeSessionId;
+      }
+    }
     if (
       prompt.kind === 'deferred' &&
       this.input.provider.capabilities(host.sessionId).continuityEvidence !== 'pre_send'
@@ -262,18 +345,44 @@ export class AgentSessionBridgeService implements Service.AgentService {
     if (error instanceof SessionFailure) return error;
     return new SessionFailure('session_contract_failed', error instanceof Error ? error.message : String(error));
   }
+  private cancelled(error: unknown, signal: AbortSignal): boolean {
+    if (!signal.aborted) return false;
+    if (error instanceof SessionFailure && error.code === 'cancelled') return true;
+    const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    return /abort|cancel|closed|terminated|SIGTERM/i.test(text);
+  }
   private async *run(prompt: Contract.PromptSource, options?: InvokeOptions): AsyncIterable<AgentMessage> {
     const metadata: MessageMetadata = {
       ...(this.input.metadata ?? { provider: 'session-contract', model: 'unknown' }),
     };
     const signal = options?.signal ?? new AbortController().signal;
     let live: LiveTurn | undefined;
+    let cancelLive: (() => void) | undefined;
     let startMayHaveAccepted = false;
     let terminal: AgentMessage | undefined;
     try {
       const prepared = await this.prepare(options, signal, prompt, metadata);
       live = prepared.live;
+      cancelLive = () => {
+        if (!live) return;
+        this.close(live);
+        void this.input.provider
+          .cancelTurn(live.sessionId, live.turn, 'abort')
+          .catch(() => this.input.log?.warn('Session turn cancellation failed'));
+      };
+      signal.addEventListener('abort', cancelLive, { once: true });
+      if (signal.aborted) cancelLive();
       const { host, session, invocation } = prepared;
+      const fallback = session.resumeFallback;
+      if (fallback) {
+        delete session.resumeFallback;
+        yield this.message('system_info', metadata, {
+          content: JSON.stringify({
+            type: fallback.reason === 'unavailable' ? 'session_resume_fresh_start' : 'l0_resume_fresh_start',
+            ...fallback,
+          }),
+        });
+      }
       startMayHaveAccepted = true;
       const started = await this.input.provider.startTurn(
         host.sessionId,
@@ -285,6 +394,7 @@ export class AgentSessionBridgeService implements Service.AgentService {
         throw new SessionFailure(started.code, started.reason);
       }
       live.turn = { ...started.turn, invocationId: live.turn.invocationId };
+      metadata.sessionStarted = true;
       if (!signal.aborted) this.register(live, metadata, options ?? {});
       for await (const message of this.consume(started.events, live, metadata, signal, session)) {
         if (message.type === 'done') {
@@ -294,16 +404,23 @@ export class AgentSessionBridgeService implements Service.AgentService {
         yield message;
       }
     } catch (error) {
-      const failure = this.failure(error);
+      const failure =
+        signal.aborted && (this.cancelled(error, signal) || error === signal.reason)
+          ? new SessionFailure('cancelled')
+          : this.failure(error);
       terminal = this.message('done', metadata, {
         errorCode: failure.code,
-        ...(startMayHaveAccepted ? { providerTeardown: 'unconfirmed' as const } : {}),
+        ...(startMayHaveAccepted && !(error instanceof HostProviderLaunchRejected)
+          ? { providerTeardown: 'unconfirmed' as const }
+          : {}),
       });
       if (!signal.aborted) yield this.message('error', metadata, { errorCode: failure.code, error: failure.message });
     } finally {
+      if (cancelLive) signal.removeEventListener('abort', cancelLive);
       if (live) {
         this.active.delete(live.sessionId);
         this.close(live);
+        live.receipts.clear();
       }
     }
     // A synthetic terminal uses the final session context; a provider terminal keeps its own usage fact.

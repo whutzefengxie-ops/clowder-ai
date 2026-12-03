@@ -12,6 +12,7 @@ export { WorkspaceSecurityError } from './workspace-security-error.js';
 import { realpath, stat } from 'node:fs/promises';
 import { basename, dirname, relative, resolve, sep } from 'node:path';
 import { resolveStartupProjectRoot } from '../../utils/startup-root.js';
+import { isTopicPrivateCanonicalPath, isTopicPrivatePathLexical } from '../../utils/topic-private-path.js';
 import { readGitWorktreeList } from './git-worktree-probe.js';
 import { resolveCurrentWorkspaceContentRoot } from './roots/workspace-content-root-resolution.js';
 import { canonicalWorkspacePath } from './workspace-canonical-path.js';
@@ -52,14 +53,22 @@ async function resolveWorkspacePathValue(root: string, pathValue: string): Promi
     throw new WorkspaceSecurityError('Path outside workspace root', 'TRAVERSAL');
   assertWorkspacePathAllowed(relFromRoot);
 
+  // Former topic directories still contain owner-private files.
+  if (isTopicPrivatePathLexical(resolved)) denyTopicPrivatePath();
+
   // Existing and missing leaves share the same canonical root and denylist proof.
   const [real, realRoot] = await Promise.all([canonicalWorkspacePath(resolved), realpath(root)]);
   if (!real.startsWith(realRoot + sep) && real !== realRoot) {
     throw new WorkspaceSecurityError('Symlink escapes workspace root', 'TRAVERSAL');
   }
+  if (await isTopicPrivateCanonicalPath(real)) denyTopicPrivatePath();
   assertWorkspacePathAllowed(relative(realRoot, real));
 
   return resolved;
+}
+
+function denyTopicPrivatePath(): never {
+  throw new WorkspaceSecurityError('Access denied: work topic private directory', 'DENIED');
 }
 
 /**

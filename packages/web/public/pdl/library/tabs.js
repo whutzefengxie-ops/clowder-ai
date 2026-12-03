@@ -29,17 +29,25 @@ function rtToolAttrs(k) { return ' data-k="' + h(k) + '"' + (S.editLayout ? ' da
 function rtToolRow(r, k) { const d = PANEL_VIEWS[k]; return lrow({ layout: 'record', hook: 'ws-tool' + (rtHas(r, k) ? ' open' : ''), rootAttrs: rtToolAttrs(k), act: 'wsTool', data: ' data-k="' + k + '"', headAttrs: ' data-tip="' + h(d[4]) + (rtHas(r, k) ? tc('frame.alreadyOpen') : '') + '"', cur: rtHas(r, k), lead: icon(d[1], 15), title: h(d[0]), actsHtml: rtItemPinBtn(r, k) }); }
 function wsLauncher() {
   const q = S.wsQ.trim().toLowerCase(), r = 'panel', menu = rtMenuItems(r), tool = function (k) { return rtToolRow(r, k); };   /* 菜单里的项和顺序（固定的在前，其余按分组、名字） */
+  const slot = rtCfg(r).tools;
+  /* 整窗操作通过工作台槽位的可见性和打开声明绘制。 */
+  const actions = pdlNodeHidden(slot) ? '' : Array.from(new Set(pdlKids(slot))).map(function (id) {
+    const o = pdlOpenOf(id);
+    if (!o || o.action !== 'open' || !o.args || !o.args.node || o.args.anchor !== 'shell' || o.args.as !== 'cover') return '';
+    if (menu.indexOf(rtPageKey(r, id)) >= 0 || (q && String(pdlEntry(id).title || '').toLowerCase().indexOf(q) < 0)) return '';
+    return pdlItem(id, slot);
+  }).join('');
   let body = '';
   if (q) {
-    const tools = menu.filter(function (k) { const d = PANEL_VIEWS[k]; return (d[0] + d[4]).toLowerCase().indexOf(q) >= 0; });
+    const tools = menu.filter(function (k) { const d = PANEL_VIEWS[k]; return (d[0] + d[4]).toLowerCase().indexOf(q) >= 0; }).map(tool).join('') + actions;
     const byName = (REGION_TABS[r].files ? REGION_TABS[r].files() : []).filter(function (f) { return f.p.toLowerCase().split('/').pop().indexOf(q) >= 0; });
     const byBody = (REGION_TABS[r].files ? REGION_TABS[r].files() : []).filter(function (f) { return byName.indexOf(f) < 0 && f.body.toLowerCase().indexOf(q) >= 0; });
     const fileRow = function (f, snip) { return lrow({ layout: 'record', hook: 'ws-res', act: 'wsFile', data: ' data-p="' + h(f.p) + '"', lead: icon('file', 14), title: h(f.p.split('/').pop()), sub: '<span class="mono">' + h(snip ? wsSnippet(f.body, q) : f.p) + '</span>' }); };
-    body = (tools.length ? lrSection(tc('frame.tools'), '', { v: 'float' }) + '<div class="ws-grid">' + tools.map(tool).join('') + '</div>' : '') +
+    body = (tools ? lrSection(tc('frame.tools'), '', { v: 'float' }) + '<div class="ws-grid">' + tools + '</div>' : '') +
       (byName.length ? lrSection(tc('frame.byName', byName.length), '', { v: 'float' }) + byName.slice(0, 5).map(function (f) { return fileRow(f); }).join('') : '') +
       (byBody.length ? lrSection(tc('frame.byBody', byBody.length), '', { v: 'float' }) + byBody.slice(0, 5).map(function (f) { return fileRow(f, true); }).join('') : '') +
       ((byName.length > 5 || byBody.length > 5) ? btn(tc('frame.viewAll', byName.length + byBody.length), { link: true, cls: 'ws-all', act: 'open', data: ' data-node="files" data-anchor="panel"' }) : '') +
-      (!tools.length && !byName.length && !byBody.length ? '<div class="u-p-m empty">' + h(tc('frame.noResults', S.wsQ.trim())) + '</div>' : '');
+      (!tools && !byName.length && !byBody.length ? '<div class="u-p-m empty">' + h(tc('frame.noResults', S.wsQ.trim())) + '</div>' : '');
   } else {
     const pins = menu.filter(function (k) { return rtItemPinned(r, k); });
     body = /* 菜单里固定的项单独一组在最前（菜单条也是这个顺序）；其余按分组，组里按名字（rtMenuItems 的顺序） */
@@ -47,7 +55,7 @@ function wsLauncher() {
       rtGroups().map(function (g) {
         const ks = menu.filter(function (k) { return rtGroupOf(k) === g[0] && pins.indexOf(k) < 0; });
         return ks.length ? lrSection('', '', { v: 'float', html: g[1] }) + '<div class="ws-grid">' + ks.map(tool).join('') + '</div>' : '';   /* 空的分组不画（和所有空分区同一条规则） */
-      }).join('');
+      }).join('') + (actions ? lrSection(tc('frame.tools'), '', { v: 'float' }) + '<div class="ws-grid">' + actions + '</div>' : '');
   }
   return floatHtml({ cls: 'ws-pop ws-launcher', label: tc('frame.launcher'), attrs: rtToolsAttr(r) + (S.panel === rtHome('panel') ? ' data-note="3"' : ''), head: search('ws-q', tc('frame.launcherSearch'), S.wsQ, 'wsQ', 'ws-q') + rtMenuPinBtn(r) + popX('ws.launcher'), body: body });   /* 面（阴影）和滚动分两层；搜索头留在滚动外；头上的图钉固定整个菜单（右边缘的菜单条） */
 }
@@ -89,12 +97,16 @@ function pdlItem(id, slot) {
   /* 平时什么都不能拖；编辑布局时只有导航结构里的入口能拖（页面内容不在范围里） */
   const cur = pdlCur(id), data = ' data-act="open" data-ref="' + id + '" data-entry="' + id + '" data-from="' + slot + '"' + (S.editLayout && e.movable !== false ? ' data-edit="entry"' : '');
   const n = e.badge && BADGES[e.badge] ? BADGES[e.badge]() : null;   /* 入口的计数（数据给的）：窄栏是角上的点，行是行尾的数 */
+  const activity = railActivity(n, disp === 'icon'), label = activity?.label ? e.title + ' · ' + activity.label : e.title;
   let html;
   if (disp === 'mark') html = '<button type="button" class="rail-mark"' + data + ' aria-label="' + h(e.title) + '" data-tip="' + h(e.title) + '"><img src="' + asset(e.asset) + '" alt=""></button>';
   else if (disp === 'icon') {
-    const dot = e.badge && BADGES[e.badge] ? badge(n, { corner: true }) : '';
-    html = '<button type="button" class="rail-btn' + (S.justAdded && S.justAdded === id ? ' arrive' : '') + '"' + data + ' aria-label="' + h(e.title) + '" data-tip="' + h(e.title) + '"' + (cur ? ' aria-current="page"' : '') + '>' + icon(e.icon, 20) + dot + '</button>';
-  } else html = navRow({ label: e.title, icon: e.icon, attrs: data, current: cur, trail: n ? '<span class="trail num">' + n + '</span>' : '' });
+    const dot = activity?.html || (n ? badge(n, { corner: true }) : '');
+    html = '<button type="button" class="rail-btn' + (S.justAdded && S.justAdded === id ? ' arrive' : '') + '"' + data + ' aria-label="' + h(label) + '" data-tip="' + h(label) + '"' + (cur ? ' aria-current="page"' : '') + '>' + icon(e.icon, 20) + dot + '</button>';
+  } else {
+    const hint = activity?.label ? ' aria-label="' + h(label) + '" data-tip="' + h(label) + '"' : '';
+    html = navRow({ label: e.title, icon: e.icon, attrs: data + hint, current: cur, trail: activity?.html || (n ? '<span class="trail num">' + n + '</span>' : '') });
+  }
   const acts = PDL_SLOTS[slot].itemActions || [];
   return acts.length ? '<div class="nav-row" data-entry="' + id + '" data-from="' + slot + '">' + html + acts.map(function (a) { return ITEM_ACTIONS[a] ? ITEM_ACTIONS[a](id) : ''; }).join('') + '</div>' : html;
 }

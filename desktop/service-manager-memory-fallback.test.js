@@ -95,10 +95,10 @@ test('ordinary install fails closed when the port is held by a non-Redis process
   const root = tempRoot('occupied');
   const manager = managerFor(root);
   manager._isPortOpen = async () => true;
-  manager._verifyRedisPing = async () => false;
+  manager._probeRedisListener = async () => 'other';
   await assert.rejects(
     manager._startRedis(path.join(root, 'userdata')),
-    (error) => error.code === 'REDIS_UNAVAILABLE' && error.reason === 'port_in_use_non_redis',
+    (error) => error.code === 'DESKTOP_PORT_CONFLICT' && error.conflictingPorts[0] === 'redisPort',
   );
   assert.equal(manager.memoryMode, false);
   assert.equal(lastChildEnv(manager, root).MEMORY_STORE, undefined);
@@ -131,6 +131,41 @@ test('an explicit memory decision enables the degraded env for that launch', asy
   assert.equal(env.MEMORY_STORE, '1');
   assert.equal(env.CAT_CAFE_INVOCATION_REGISTRY, 'memory');
   assert.equal(Object.hasOwn(env, 'REDIS_URL'), false);
+});
+
+test('a failed parallel service keeps its identity when the other startup task is cancelled', async () => {
+  const events = [];
+  const manager = managerFor(tempRoot('startup-progress'), {
+    onStartupService: (name, state) => events.push([name, state]),
+  });
+  manager.startupAbort = new AbortController();
+  const error = new Error('controlled API readiness failure');
+  const { prepareStartupServices } = require('./startup-services');
+  await assert.rejects(
+    prepareStartupServices({
+      controller: manager.startupAbort,
+      api: () =>
+        manager._runStartupService('API', 'api-port-ready', async () => {
+          throw error;
+        }),
+      web: (signal) =>
+        manager._runStartupService(
+          'Web',
+          'web-http-ready',
+          () =>
+            new Promise((_resolve, reject) => {
+              signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+            }),
+        ),
+    }),
+    (actual) => actual === error,
+  );
+  assert.deepEqual(events, [
+    ['API', 'starting'],
+    ['Web', 'starting'],
+    ['API', 'failed'],
+    ['Web', 'cancelled'],
+  ]);
 });
 
 test('a one-launch consent file is consumed exactly once', async () => {
@@ -264,4 +299,19 @@ test('API startup failure retries in memory only after explicit consent', async 
   await manager._startApiWithFallback(process.execPath, root, controller.signal);
   assert.equal(attempts, 2);
   assert.equal(manager.memoryMode, true);
+});
+
+test('consented transient storage emits its user-visible warning without changing the startup phase', async () => {
+  const root = tempRoot('temporary-storage-warning');
+  const notifications = [];
+  const manager = managerFor(root, {
+    onStartupStage: (...args) => notifications.push(args),
+  });
+  const userdata = path.join(root, 'userdata');
+  requestMemoryFallbackOnce(userdata);
+  assert.equal(manager._consumeMemoryConsent(userdata), true);
+  await manager._startRedis(userdata);
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0][0], undefined);
+  assert.match(notifications[0][1], /重启后数据不会保留/);
 });

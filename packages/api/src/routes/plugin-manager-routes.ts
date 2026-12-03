@@ -341,6 +341,7 @@ export function registerPluginManagerRoutes(app: FastifyInstance, options: Plugi
     const parsed = installSchema.safeParse(request.body);
     if (!parsed.success) return invalidRequest(reply);
     const installRequest = parsed.data as PluginManagerInstallRequest;
+    const isRollback = 'expectedVersion' in installRequest && installRequest.rollback !== undefined;
     try {
       await appendMutationAudit(auditLog, {
         operator: access.operator,
@@ -351,7 +352,7 @@ export function registerPluginManagerRoutes(app: FastifyInstance, options: Plugi
       return reply.status(503).send({ error: 'Plugin audit log is unavailable', code: 'AUDIT_UNAVAILABLE' });
     }
     try {
-      if (installRequest.source.kind === 'catalog' && options.installedMigration) {
+      if (installRequest.source.kind === 'catalog' && !isRollback && options.installedMigration) {
         const selectedCatalogId = installRequest.source.catalogId;
         const selected = (await options.manager.list()).plugins.find(
           (plugin) => plugin.source.kind === 'catalog' && plugin.source.catalogId === selectedCatalogId,

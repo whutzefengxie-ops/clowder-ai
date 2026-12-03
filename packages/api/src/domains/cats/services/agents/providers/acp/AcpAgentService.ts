@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { deploymentDefaults } from '@cat-cafe/shared';
 import { buildCliDiagnosticContext } from '../../../../../../utils/cli-diagnostics.js';
 import { isInvocationBoundMcpLaunch } from '../session-credential-file.js';
@@ -19,7 +20,7 @@ import { createAcpPermissionHandler } from './permissions/acp-permission-interac
  *     if the session is gone (process restarted, evicted, etc.).
  *   - 4-window abort coverage (pre-invoke, post-newSession, post-yield, during-prompt)
  *   - Failure classification: init_failure / prompt_failure / model_capacity / mcp_pollution / stream_idle_stall / turn_budget_exceeded
- *   - System prompt: prepended to prompt text (ACP agents have no system prompt flag)
+ *   - L0: native for supported DSH Desktop and AGY, user prefix for generic ACP
  */
 
 import { type CatId, type ClientId, catRegistry } from '@cat-cafe/shared';
@@ -31,6 +32,10 @@ import { getCatEffort } from '../../../../../../config/cat-config-loader.js';
 import { getCatModel } from '../../../../../../config/cat-models.js';
 import { readDshNativeAccount } from '../../../../../../config/native-accounts/dsh-account.js';
 import type { DshNativeLaunch } from '../../../../../../config/native-accounts/dsh-installation.js';
+import {
+  type DshDefaultsLaunch,
+  readDshNativeDefaultModel,
+} from '../../../../../../config/native-accounts/dsh-native-default-model.js';
 import { readKimiNativeAccount } from '../../../../../../config/native-accounts/kimi-account.js';
 import type { KimiNativeLaunch } from '../../../../../../config/native-accounts/kimi-installation.js';
 import { createModuleLogger } from '../../../../../../infrastructure/logger.js';
@@ -43,16 +48,25 @@ import type {
   PreparedProviderRequestV1,
 } from '../../../types.js';
 import { agentServiceGeneration } from '../../registry/AgentRegistry.js';
+import { compileL0ViaSubprocess } from '../l0-compiler.js';
 import {
   type AcpCapacitySignal,
   AcpClient,
+  type AcpClientConfig,
   type AcpPermissionHandler,
   AcpProtocolError,
   AcpSessionCancelledError,
   AcpStreamIdleError,
   AcpTimeoutError,
 } from './AcpClient.js';
-import { type AcpLease, type AcpProcessPool, DEFAULT_ACP_IDLE_TTL_MS, type PoolKey } from './AcpProcessPool.js';
+import {
+  type AcpLease,
+  type AcpPoolClient,
+  type AcpPoolStartup,
+  type AcpProcessPool,
+  DEFAULT_ACP_IDLE_TTL_MS,
+  type PoolKey,
+} from './AcpProcessPool.js';
 import {
   bindSessionCredentialFile,
   type PreparedCredentialEnv,
@@ -72,6 +86,7 @@ import { settlePendingAcpRecalls } from './acp-tool-events.js';
 import { AcpSessionBindingError } from './active-session-cache.js';
 import { createAgyAcpPermissionHandler } from './agy/agy-acp-permission.js';
 import { type AgyAcpConfig, prepareAgyAcpSession, selectAgyAcpModel } from './agy/agy-acp-session.js';
+import { prepareAgyAcpResume } from './agy/agy-acp-session-recovery.js';
 import { captureAcpMcpSources } from './configuration/acp-mcp-source.js';
 import { invokeDshMember } from './dsh/dsh-member-invocation.js';
 import { DshTurnInput } from './dsh/dsh-turn-input.js';
@@ -87,8 +102,16 @@ import {
   resolveKimiShareDir,
 } from './kimi/kimi-turn-outcome.js';
 import { AcpChildExitTimeout } from './lifecycle/acp-child-shutdown.js';
-import { captureNativeDefaults, defaultsForNativeResume } from './native-session-defaults.js';
-import { applySessionConfiguration, reportedSessionModel } from './session-configuration.js';
+import {
+  captureNativeDefaults,
+  configureDshNativeSession,
+  defaultsForNativeResume,
+} from './native-session-defaults.js';
+import {
+  applySessionConfiguration,
+  reportedSessionModel,
+  resolveSessionModelConfigOption,
+} from './session-configuration.js';
 import type {
   AcpInitializeResult,
   AcpMcpServer,
@@ -98,6 +121,8 @@ import type {
 } from './types.js';
 
 const log = createModuleLogger('acp-agent');
+// The Windows DSH idle-eviction incident needed 109.436s to confirm the child's exit.
+const ACP_RETIREMENT_ADMISSION_WAIT_MS = 120_000;
 
 /**
  * turn.agent_busy: the ACP agent (e.g. kimi) rejected session/prompt because an
@@ -161,13 +186,27 @@ type PromptPhase =
    */
   | 'busy_backoff';
 
+export type CreateAcpMemberClient = (
+  config: AcpClientConfig,
+  transport?: 'stdio' | 'httpstream',
+) => AcpPoolClient &
+  Pick<AcpClient, 'newSession' | 'promptStream' | 'setSessionModel'> & {
+    cancelSession(sessionId: string): void;
+  };
+
 export interface AcpAgentServiceConfig {
   /** Factory admitted the reviewed Desktop turn bridge for this pooled carrier. */
   dshTurnInput?: boolean;
+  dshL0Startup?: (body: string) => AcpPoolStartup;
   executionApproval?: 'auto' | 'ask_user';
   defaultPermissionDecision?: 'allow' | 'reject';
   /** Factory-verified installed native DSH, separate from ordinary pooled sessions. */
   nativeDsh?: DshNativeLaunch;
+  /** Opaque model value from the admitted Desktop ACP profile. */
+  dshDefaultModel?: string;
+  /** Registered launch before the Host adds its per-turn overrides. */
+  dshDefaultsLaunch?: DshDefaultsLaunch;
+  createStdioClient?: CreateAcpMemberClient;
   nativeKimi?: KimiNativeLaunch;
   antigravity?: AgyAcpConfig;
   catId: CatId;
@@ -191,6 +230,10 @@ export interface AcpAgentServiceConfig {
   modelName?: string;
   /** ACP session model override sent via session/set_config_option when the agent exposes model selection. */
   sessionModel?: string;
+  selectSessionModel?: (
+    session: { configOptions?: unknown },
+    model: string,
+  ) => { configId: string } | null | Promise<{ configId: string } | null>;
   /**
    * Protocol adapter selection. 'icode' switches the service onto iCode's ACP
    * dialect: model selection via standard session/set_model (fail-loud), no
@@ -221,6 +264,23 @@ export interface AcpAgentServiceConfig {
 /** @deprecated Use AcpAgentServiceConfig. Kept for backward compat during transition. */
 export type GeminiAcpAdapterConfig = AcpAgentServiceConfig;
 
+/**
+ * Launch-boundary tool evidence for ACP carriers.
+ *
+ * The ACP session config declares MCP servers but the host never sees their
+ * tool schemas; the agent fetches `tools/list` itself. Declared server names are
+ * real evidence and must reach telemetry (otherwise DSH's pre-change baseline
+ * reads as a fake zero-tool surface), while counts stay explicitly unmeasured.
+ */
+function declaredUnknownToolSurface(servers: readonly { readonly name: string }[]) {
+  return Object.freeze({
+    finalSurface: 'unknown' as const,
+    ...(servers.length > 0
+      ? { declaredServerNames: Object.freeze(servers.map((server) => server.name).sort()) as readonly string[] }
+      : {}),
+  });
+}
+
 export class AcpAgentService implements AgentService {
   readonly cancellationMode = 'drain' as const;
   /**
@@ -231,7 +291,11 @@ export class AcpAgentService implements AgentService {
    */
   readonly windowsProviderHosts = false;
   private readonly nativeDsh?: DshNativeLaunch;
+  private readonly dshDefaultModel?: string;
+  private readonly dshDefaultsLaunch?: DshDefaultsLaunch;
+  private readonly createStdioClient?: CreateAcpMemberClient;
   private readonly dshTurnInput: boolean;
+  private readonly dshL0Startup?: AcpAgentServiceConfig['dshL0Startup'];
   private readonly nativeKimi?: KimiNativeLaunch;
   private readonly antigravity?: AgyAcpConfig;
   readonly catId: CatId;
@@ -252,6 +316,7 @@ export class AcpAgentService implements AgentService {
    */
   private modelName: string;
   private readonly sessionModel?: string;
+  private readonly selectSessionModel: NonNullable<AcpAgentServiceConfig['selectSessionModel']>;
   readonly protocolAdapter: 'icode' | undefined;
   private readonly executionApproval: 'auto' | 'ask_user';
   private readonly defaultPermissionDecision?: 'allow' | 'reject';
@@ -274,7 +339,11 @@ export class AcpAgentService implements AgentService {
 
   constructor(config: AcpAgentServiceConfig) {
     this.dshTurnInput = config.dshTurnInput === true;
+    this.dshL0Startup = config.dshL0Startup;
     this.nativeDsh = config.nativeDsh;
+    this.dshDefaultModel = config.dshDefaultModel;
+    this.dshDefaultsLaunch = config.dshDefaultsLaunch ?? config.nativeDsh;
+    this.createStdioClient = config.createStdioClient;
     this.nativeKimi = config.nativeKimi;
     this.antigravity = config.antigravity;
     this.catId = config.catId;
@@ -287,6 +356,7 @@ export class AcpAgentService implements AgentService {
     this.providerName = config.providerName ?? 'acp';
     this.modelName = config.modelName ?? config.sessionModel ?? 'acp';
     this.sessionModel = config.sessionModel?.trim() || undefined;
+    this.selectSessionModel = config.selectSessionModel ?? resolveSessionModelConfigOption;
     this.protocolAdapter = config.protocolAdapter;
     this.executionApproval = config.executionApproval ?? 'auto';
     this.defaultPermissionDecision = config.defaultPermissionDecision;
@@ -345,7 +415,7 @@ export class AcpAgentService implements AgentService {
   }
 
   injectsL0Natively(): boolean {
-    return Boolean(this.antigravity);
+    return Boolean(this.antigravity || this.dshL0Startup);
   }
 
   supportsToolExecutionPolicy(policy: import('../../../types.js').ToolExecutionPolicy): boolean {
@@ -435,6 +505,7 @@ export class AcpAgentService implements AgentService {
     for (let attempt = 0; ; attempt++) {
       let yieldedEvents = 0;
       await hooks?.beforeAttempt?.(attempt);
+      signal?.throwIfAborted();
       hooks?.onAttemptStart?.();
       try {
         const stream = client.promptStream(sessionId, prompt, opts);
@@ -523,6 +594,7 @@ export class AcpAgentService implements AgentService {
         catId: this.catId,
         modelSelection: this.sessionModel ?? this.modelName,
         native: this.nativeKimi,
+        createClient: this.createStdioClient,
         prompt,
         options,
       });
@@ -533,6 +605,7 @@ export class AcpAgentService implements AgentService {
         catId: this.catId,
         modelSelection: this.sessionModel ?? this.modelName,
         native: this.nativeDsh,
+        createClient: this.createStdioClient,
         prompt,
         options,
       });
@@ -591,7 +664,13 @@ export class AcpAgentService implements AgentService {
           undefined
         : undefined,
     };
+    const cwd = options?.workingDirectory ?? this.projectRoot;
+    const requireExactResume = options?.requireExactResume === true;
+    const exactResumeUnavailable = '原 ACP 会话不可用，历史已保留。';
+    let boundAgyResume: AgentServiceOptions['nativeSessionBinding'];
     let lease: AcpLease | null = null;
+    let dshL0: string | undefined;
+    let startup: AcpPoolStartup | undefined;
     let invokeServers: AcpMcpServer[];
     let pluginMcpCurrentness: AgentServiceOptions['frozenAcpMcpCurrentness'];
     let preparingMcp = true;
@@ -613,7 +692,53 @@ export class AcpAgentService implements AgentService {
       }
       options?.signal?.throwIfAborted();
       preparingMcp = false;
-      lease = await this.pool.acquire(this.poolKey, { sessionId: options?.sessionId });
+      if (this.dshL0Startup) {
+        dshL0 = await compileL0ViaSubprocess({
+          catId: this.catId,
+          userId: options?.callbackEnv?.CAT_CAFE_USER_ID ?? options?.auditContext?.userId,
+          frozenInput: options?.frozenL0Input,
+          requireFrozenInput: true,
+        });
+        if (!dshL0.trim()) throw new Error('DSH Desktop canonical L0 is empty');
+        options?.signal?.throwIfAborted();
+        startup = this.dshL0Startup(dshL0);
+      }
+      const { userId: resumeUserId, threadId: resumeThreadId } = options?.auditContext ?? {};
+      if (
+        this.antigravity &&
+        options?.agyAcpRecovery &&
+        options.sessionId &&
+        options.hostSessionId &&
+        options.nativeSessionBinding?.carrier === 'agy_acp' &&
+        !options.toolExecutionPolicy &&
+        resumeUserId &&
+        resumeThreadId
+      ) {
+        await prepareAgyAcpResume(
+          options.agyAcpRecovery,
+          {
+            userId: resumeUserId,
+            threadId: resumeThreadId,
+            hostSessionId: options.hostSessionId,
+            memberId: this.catId,
+            sessionId: options.sessionId,
+            workspaceRoot: cwd,
+            profileHome: this.antigravity.profileHome,
+            expectedBinding: options.nativeSessionBinding,
+          },
+          this.antigravity.profile,
+          options.signal,
+        );
+        boundAgyResume = options.nativeSessionBinding;
+      }
+      options?.signal?.throwIfAborted();
+      const retirementDeadline = AbortSignal.timeout(ACP_RETIREMENT_ADMISSION_WAIT_MS);
+      lease = await this.pool.acquire(this.poolKey, {
+        sessionId: options?.sessionId,
+        retirementSignal: options?.signal ? AbortSignal.any([options.signal, retirementDeadline]) : retirementDeadline,
+        retirementObservation: invocationId ? { invocationId, deadline: retirementDeadline } : undefined,
+        ...(startup ? { startup } : {}),
+      });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       const errorCode = options?.signal?.aborted ? 'prompt_failure' : preparingMcp ? 'mcp_pollution' : 'init_failure';
@@ -630,6 +755,7 @@ export class AcpAgentService implements AgentService {
       return;
     }
 
+    const leaseId = randomUUID();
     // Pool returns AcpPoolClient; we know it's actually an AcpClient with full protocol methods
     const client = lease.client as unknown as {
       newSession(
@@ -651,6 +777,8 @@ export class AcpAgentService implements AgentService {
       ): Promise<AcpNewSessionResult>;
       setSessionPermissionHandler(sessionId: string, handler?: AcpPermissionHandler): void;
       readonly agentCapabilities?: AcpInitializeResult['agentCapabilities'];
+      readonly isDsh?: boolean;
+      readonly spawnContext?: SpawnContextCarrier['spawnContext'];
       setSessionConfigOption(sessionId: string, configId: string, value: string): Promise<unknown>;
       setSessionModel(sessionId: string, modelId: string): Promise<void>;
       closeSession(sessionId: string): Promise<void>;
@@ -671,9 +799,10 @@ export class AcpAgentService implements AgentService {
       close?(): Promise<void>;
       /** True when the latest prompt received a final RPC response, including a provider error. */
       hasPromptFinalResponse?(sessionId: string): boolean;
+      /** Agent Access Host-side evidence of a prompt that can still reach the native client. */
+      hasUnconfirmedPrompt?(sessionId: string): boolean;
       readonly promptCapabilities?: AcpPromptCapabilities;
     };
-    const cwd = options?.workingDirectory ?? this.projectRoot;
     let sessionId: string | undefined;
     let promptPhase: PromptPhase = 'not_started';
     let sessionSetupComplete = false;
@@ -717,14 +846,16 @@ export class AcpAgentService implements AgentService {
     const requiresProviderShutdown = () => promptPhase === 'locally_terminated_unacknowledged';
 
     const sealActivePromptSession = (activeSessionId: string): boolean => {
-      if (promptPhase !== 'active_unacknowledged') return false;
+      if (promptPhase !== 'active_unacknowledged' || client.hasUnconfirmedPrompt?.(activeSessionId) === false)
+        return false;
       promptPhase = 'locally_terminated_unacknowledged';
       const sessionIds = new Set([activeSessionId, options?.sessionId].filter((id): id is string => Boolean(id)));
       for (const id of sessionIds) this.pool.sealSession?.(this.poolKey, id);
       return true;
     };
     const cancelActivePromptSession = (activeSessionId: string): boolean => {
-      if (!sealActivePromptSession(activeSessionId)) return false;
+      if (promptPhase !== 'active_unacknowledged') return false;
+      sealActivePromptSession(activeSessionId);
       client.cancelSession(activeSessionId);
       return true;
     };
@@ -736,7 +867,8 @@ export class AcpAgentService implements AgentService {
     // notification; lease release and iterator return are not stop receipts), so the Host must
     // keep the physical stop unknown. A prompt that never left the Host owns no writer.
     const promptStopUnconfirmed = () =>
-      promptPhase === 'active_unacknowledged' || promptPhase === 'locally_terminated_unacknowledged';
+      promptPhase === 'locally_terminated_unacknowledged' ||
+      (promptPhase === 'active_unacknowledged' && !!sessionId && client.hasUnconfirmedPrompt?.(sessionId) !== false);
 
     // Per-invoke capacity listener — covers the entire invoke lifecycle (newSession + prompt + grace).
     // This is intentionally invoke-level, not prompt-level: capacity is a provider-level property
@@ -844,6 +976,7 @@ export class AcpAgentService implements AgentService {
           : 'resume_requested'
         : 'fresh_without_resume';
       const resumeSessionId = resumeDisposition === 'resume_requested' ? options?.sessionId : undefined;
+      if (requireExactResume && !resumeSessionId) throw new AcpSessionBindingError(exactResumeUnavailable);
       if (resumeDisposition === 'sealed_fresh') {
         log.warn(
           { ...ctx, sealedSessionId: options?.sessionId },
@@ -864,11 +997,32 @@ export class AcpAgentService implements AgentService {
       ];
 
       let nativeDefaults: { model?: string; effort?: string } = {};
-      if (nativeTool && resumeSessionId) {
+      if (nativeTool && resumeSessionId && !boundAgyResume && !requireExactResume && !client.isDsh) {
         nativeDefaults = await defaultsForNativeResume(client, cwd, preferences, () => client.newSession(cwd, []));
       }
       const configureNative = async (session: AcpNewSessionResult, fresh = false) => {
         if (!nativeTool) return;
+        if (client.isDsh && !requireExactResume) {
+          const defaultModel =
+            this.dshDefaultModel ??
+            (!fresh &&
+            this.dshDefaultsLaunch &&
+            client.spawnContext &&
+            (preferences.model === undefined || preferences.effort === undefined)
+              ? readDshNativeDefaultModel(this.dshDefaultsLaunch, client.spawnContext.env)
+              : undefined);
+          const scope = JSON.stringify([
+            this.catId,
+            this.poolKey.providerProfile,
+            cwd,
+            options?.auditContext?.userId,
+            options?.executionAccount?.accountRef,
+            session.sessionId,
+          ]);
+          const configured = await configureDshNativeSession(client, session, scope, preferences, fresh, defaultModel);
+          adoptObservedNativeModel(reportedSessionModel(configured));
+          return;
+        }
         if (fresh) nativeDefaults = await captureNativeDefaults(client, session, cwd, preferences.model);
         const configured = await applySessionConfiguration(client, session, {
           model: preferences.model || nativeDefaults.model,
@@ -903,13 +1057,12 @@ export class AcpAgentService implements AgentService {
           const session = agy?.resume
             ? await client.resumeSession(resumeSessionId, cwd, resumeOverlayServers, agy.meta)
             : await client.loadSession(resumeSessionId, cwd, resumeOverlayServers, agy?.meta);
-          if (agy && session.sessionId && session.sessionId !== resumeSessionId)
-            throw new Error('AGY ACP restored a different session ID');
+          if ((agy || requireExactResume) && session.sessionId && session.sessionId !== resumeSessionId)
+            throw new Error(agy ? 'AGY ACP restored a different session ID' : 'ACP restored a different session ID');
           if (agy) await selectAgyAcpModel(client, session, resumeSessionId, this.modelName);
           resumedSession = session;
           sessionId = session.sessionId || resumeSessionId;
-          this.pool.rememberSession?.(this.poolKey, sessionId, lease);
-          if (sessionId !== resumeSessionId) this.pool.rememberSession?.(this.poolKey, resumeSessionId, lease);
+          this.pool.rememberSession?.(this.poolKey, sessionId, lease, resumeSessionId);
           if (resumeCreds) {
             await writeSessionCredentialFile(options?.callbackEnv, resumeCreds.path);
             bindSessionCredentialFile(sessionId, resumeCreds.path);
@@ -932,7 +1085,9 @@ export class AcpAgentService implements AgentService {
             }
           }
         } catch (err) {
-          if (agy || err instanceof AcpSessionBindingError || options?.signal?.aborted) throw err;
+          if (err instanceof AcpSessionBindingError || options?.signal?.aborted) throw err;
+          if (requireExactResume) throw new AcpSessionBindingError(exactResumeUnavailable, { cause: err });
+          if (agy || dshL0) throw err;
           // The existing resume -> fresh fallback uses the same one-shot budget.
           initializationRecoveryUsed = true;
           const unavailable = removeUnavailablePluginMcp();
@@ -996,8 +1151,9 @@ export class AcpAgentService implements AgentService {
             return;
           }
         } else {
-          const modelConfig = !agy && sessionModel ? resolveSessionModelConfigOption(session, sessionModel) : null;
-          if (!nativeTool && modelConfig && sessionModel) {
+          const modelConfig =
+            !agy && !nativeTool && sessionModel ? await this.selectSessionModel(session, sessionModel) : null;
+          if (modelConfig && sessionModel && !options?.signal?.aborted) {
             try {
               await client.setSessionConfigOption(sessionId, modelConfig.configId, sessionModel);
               log.info({ ...ctx, sessionId, model: this.sessionModel }, 'ACP session model selected');
@@ -1103,7 +1259,7 @@ export class AcpAgentService implements AgentService {
         catId: this.catId,
         sessionId,
         ephemeralSession: false,
-        ...(agy ? { nativeSessionBinding: { ...agy.binding, cliSessionId: sessionId } } : {}),
+        ...(agy ? { nativeSessionBinding: boundAgyResume ?? { ...agy.binding, cliSessionId: sessionId } } : {}),
         metadata,
         timestamp: Date.now(),
       };
@@ -1114,19 +1270,20 @@ export class AcpAgentService implements AgentService {
         return;
       }
 
-      // Prepend system prompt (ACP agents have no system prompt flag).
+      // Generic ACP uses the user prefix; native adapters already supply L0.
       // Any resumed turn that had to create a fresh session lost the identity it
       // expected session memory to carry, so restore the fallback exactly once.
       const restoresResumeIdentity = resumeDisposition === 'load_failed_fresh' || resumeDisposition === 'sealed_fresh';
       const fallbackSystemPrompt =
         restoresResumeIdentity && options?.resumeFallbackSystemPrompt ? options.resumeFallbackSystemPrompt : undefined;
-      const effectivePrompt = agy
-        ? prompt
-        : options?.systemPrompt
-          ? `${options.systemPrompt}\n\n${prompt}`
-          : fallbackSystemPrompt
-            ? `${fallbackSystemPrompt}\n\n${prompt}`
-            : prompt;
+      const effectivePrompt =
+        agy || dshL0
+          ? prompt
+          : options?.systemPrompt
+            ? `${options.systemPrompt}\n\n${prompt}`
+            : fallbackSystemPrompt
+              ? `${fallbackSystemPrompt}\n\n${prompt}`
+              : prompt;
 
       // Window 4: onAbort listener covers the duration of promptStream
       // Kimi's cause must be a record appended after this boundary, not a clock guess.
@@ -1150,7 +1307,11 @@ export class AcpAgentService implements AgentService {
             ...(busyAttempt > 0 ? { boundaryReason: 'provider_busy' as const } : {}),
             message: Object.freeze({ body: effectivePrompt }),
             nativeInstructions: Object.freeze(
-              agy ? [{ body: agy.body, injectionDecision: 'antigravity_native_system_append' }] : [],
+              agy
+                ? [{ body: agy.body, injectionDecision: 'antigravity_native_system_append' }]
+                : dshL0
+                  ? [{ body: dshL0, injectionDecision: 'dsh_native_system_persona_prefix' }]
+                  : [],
             ),
             runtime: Object.freeze({
               provider: this.providerName,
@@ -1158,7 +1319,7 @@ export class AcpAgentService implements AgentService {
               ...(this.modelName ? { model: this.modelName } : {}),
               protocol: 'acp',
             }),
-            tools: Object.freeze({ finalSurface: 'unknown' as const }),
+            tools: declaredUnknownToolSurface(sessionMcpServers),
             providerNativeVisibility: 'unknown' as const,
           });
           await options?.beforeProviderLaunch?.(preparedRequest);
@@ -1187,7 +1348,6 @@ export class AcpAgentService implements AgentService {
         if (bridgeSteerAvailable && options?.activeRunDispatch)
           dshTurn = new DshTurnInput(dshClient, sessionId, options);
       }
-      promptPhase = 'active_unacknowledged';
       for await (const event of this.promptStreamWithBusyRetry(
         client,
         sessionId,
@@ -1294,8 +1454,15 @@ export class AcpAgentService implements AgentService {
       // Detect this and retry with a fresh session so the cat isn't silently dead.
       const promptElapsedMs = Date.now() - promptStreamStartedAt;
       const RESUME_EMPTY_THRESHOLD_MS = 3_000;
-      if (agy && eventCount === 0) throw new Error('AGY ACP returned an empty turn; no automatic replay was attempted');
-      if (resumeDisposition === 'resumed' && eventCount === 0 && promptElapsedMs < RESUME_EMPTY_THRESHOLD_MS) {
+      if ((agy || dshL0) && eventCount === 0)
+        throw new Error(`${agy ? 'AGY' : 'DSH Desktop'} ACP returned an empty turn; no automatic replay was attempted`);
+      if (
+        !requireExactResume &&
+        !client.isDsh &&
+        resumeDisposition === 'resumed' &&
+        eventCount === 0 &&
+        promptElapsedMs < RESUME_EMPTY_THRESHOLD_MS
+      ) {
         log.warn(
           { ...ctx, sessionId, promptElapsedMs },
           '#1091: ACP resumed session produced zero events in <3s — retrying with fresh session',
@@ -1374,8 +1541,9 @@ export class AcpAgentService implements AgentService {
               return;
             }
           } else {
-            const modelConfig = sessionModel ? resolveSessionModelConfigOption(freshSession, sessionModel) : null;
-            if (!nativeTool && modelConfig && sessionModel) {
+            const modelConfig =
+              !nativeTool && sessionModel ? await this.selectSessionModel(freshSession, sessionModel) : null;
+            if (modelConfig && sessionModel && !options?.signal?.aborted) {
               try {
                 await client.setSessionConfigOption(freshSessionId, modelConfig.configId, sessionModel);
               } catch {
@@ -1439,7 +1607,7 @@ export class AcpAgentService implements AgentService {
                     ...(this.modelName ? { model: this.modelName } : {}),
                     protocol: 'acp',
                   }),
-                  tools: Object.freeze({ finalSurface: 'unknown' as const }),
+                  tools: declaredUnknownToolSurface(retryConfig.mcpServers),
                   providerNativeVisibility: 'unknown' as const,
                 });
                 await options?.beforeProviderLaunch?.(preparedRequest);
@@ -1474,7 +1642,7 @@ export class AcpAgentService implements AgentService {
             throw new AcpTerminalFailureError(this.providerName, retryKimiOutcome.failure, retryHasResponseOutput);
           if (!retryHasResponseOutput && !options?.signal?.aborted) throw new AcpEmptyResponseError(this.providerName);
           client.clearRecentCapacitySignal();
-          yield { type: 'done', catId: this.catId, metadata, timestamp: Date.now() };
+          deferredTerminal = { metadata, unconfirmed: promptStopUnconfirmed() };
           return; // Exit — retry path handled completion
         } catch (retryErr) {
           if (sessionId && (retryErr instanceof AcpTimeoutError || retryErr instanceof AcpStreamIdleError)) {
@@ -1523,7 +1691,7 @@ export class AcpAgentService implements AgentService {
       // Successful prompt — provider has recovered; clear stale capacity signal
       client.clearRecentCapacitySignal();
 
-      yield { type: 'done', catId: this.catId, metadata, timestamp: Date.now() };
+      deferredTerminal = { metadata, unconfirmed: promptStopUnconfirmed() };
     } catch (err) {
       if (this.antigravity && sessionId) sealActivePromptSession(sessionId);
       if (sessionId && (err instanceof AcpTimeoutError || err instanceof AcpStreamIdleError)) {
@@ -1549,7 +1717,10 @@ export class AcpAgentService implements AgentService {
       const pendingThinking = flushAcpThinking(acpState, this.catId, metadata);
       if (pendingThinking) yield pendingThinking;
 
-      const classified = classifyError(err, capacitySignal, client.recentCapacitySignal);
+      const classified =
+        requireExactResume && err instanceof AcpSessionBindingError
+          ? { errorCode: 'resume_unavailable', errorMsg: err.message }
+          : classifyError(err, capacitySignal, client.recentCapacitySignal);
       const errorCode =
         !sessionSetupComplete && classified.errorCode === 'prompt_failure' ? 'init_failure' : classified.errorCode;
       const { errorMsg } = classified;
@@ -1613,7 +1784,7 @@ export class AcpAgentService implements AgentService {
         }
       }
       try {
-        if (isInvocationBoundMcpLaunch(options?.callbackEnv) && sessionId) {
+        if ((dshL0 || isInvocationBoundMcpLaunch(options?.callbackEnv)) && sessionId) {
           try {
             await lease.closeTurn(sessionId);
           } catch (err) {
@@ -1621,7 +1792,7 @@ export class AcpAgentService implements AgentService {
             // any active peers drain. Cleanup must not rewrite the turn result.
             log.warn(
               { ...ctx, sessionId, err: err instanceof Error ? err.message : String(err) },
-              'ACP turn-bound session cleanup failed; carrier draining',
+              'ACP session cleanup failed; carrier draining',
             );
           }
         } else if (this.protocolAdapter === 'icode' && sessionId) {
@@ -1649,10 +1820,34 @@ export class AcpAgentService implements AgentService {
         try {
           releaseStoppedCarrier = await lease.release();
         } catch (err) {
-          if (err instanceof AcpChildExitTimeout && client instanceof AcpClient && client.ownsShutdownTimeout(err)) {
-            options?.onAcpCarrierLateExit?.(err.lateExit);
+          // Keep the original completed response available for normal terminal delivery. A pool-key
+          // retirement failure can also belong to a different carrier, so pin the proof to our lease.
+          const ownTimeout =
+            err instanceof AcpChildExitTimeout &&
+            lease.client instanceof AcpClient &&
+            lease.client.ownsShutdownTimeout(err)
+              ? err
+              : undefined;
+          if (deferredTerminal && !deferredTerminal.unconfirmed && ownTimeout) {
+            log.info(
+              { ...ctx, sessionId, childPid: ownTimeout.childPid },
+              'Waiting for the completed ACP turn carrier to exit',
+            );
+            try {
+              await ownTimeout.waitForExit(options?.signal);
+              releaseStoppedCarrier = !options?.signal?.aborted && lease.client.hasExited === true;
+            } catch (lateError) {
+              releaseError = lateError;
+            }
           }
-          releaseError = err;
+          if (!releaseStoppedCarrier) {
+            // Only a native child-exit observation has the provenance required by the durable receipt.
+            if (ownTimeout?.nativeExit)
+              options?.onAcpCarrierLateExit?.(
+                ownTimeout.nativeExit.then((event) => ({ v: 1, kind: 'acp_child_exit', leaseId, ...event })),
+              );
+            releaseError ??= err;
+          }
         }
         // A release that kept the shared process alive is not stop proof. Only a real exit or a
         // release whose controlled close completed is: a transport error sets isAlive false without
@@ -1695,32 +1890,6 @@ export class AcpAgentService implements AgentService {
 export const GeminiAcpAdapter = AcpAgentService;
 /** @deprecated Use AcpAgentServiceConfig. */
 export type { AcpAgentServiceConfig as GeminiAcpAdapterConfig_Deprecated };
-
-function resolveSessionModelConfigOption(
-  session: { configOptions?: unknown },
-  modelId: string,
-): { configId: string } | null {
-  const configOptions = session.configOptions;
-  if (!Array.isArray(configOptions)) return null;
-  const modelOption = configOptions.find(
-    (option) => isRecord(option) && (option.id === 'model' || option.category === 'model'),
-  );
-  if (!isRecord(modelOption)) return null;
-  const configId = typeof modelOption.id === 'string' ? modelOption.id.trim() : '';
-  if (!configId) return null;
-  if (modelOption.currentValue === modelId) return null;
-  const optionValues = Array.isArray(modelOption.options)
-    ? modelOption.options
-        .map((option) => (isRecord(option) && typeof option.value === 'string' ? option.value.trim() : ''))
-        .filter(Boolean)
-    : [];
-  if (optionValues.length > 0 && !optionValues.includes(modelId)) return null;
-  return { configId };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
 
 /** F149: Build a provider_signal warning for realtime capacity display. */
 function makeCapacityWarning(
@@ -1890,20 +2059,20 @@ function toUserFacingError(providerName: string, errorCode: string, errorMsg: st
   const base = `${errorCode}: ${errorMsg}`;
   switch (errorCode) {
     case 'agent_busy':
-      return `${base}\n⚠️ ${label} 正在处理内部轮次（如后台任务完成通知），自动重试后仍被占用。非 ${deploymentDefaults.brand.displayName} 系统故障，稍后重试即可。`;
+      return `${base}\n! ${label} 正在处理内部轮次（如后台任务完成通知），自动重试后仍被占用。非 ${deploymentDefaults.brand.displayName} 系统故障，稍后重试即可。`;
     case 'model_capacity':
-      return `${base}\n⚠️ ${label} 服务端容量不足（服务器繁忙），非 ${deploymentDefaults.brand.displayName} 系统故障。`;
+      return `${base}\n! ${label} 服务端容量不足（服务器繁忙），非 ${deploymentDefaults.brand.displayName} 系统故障。`;
     case 'stream_idle_stall':
-      return `${base}\n⚠️ ${label} 服务端响应中断（服务器可能繁忙或不稳定），非 ${deploymentDefaults.brand.displayName} 系统故障。`;
+      return `${base}\n! ${label} 服务端响应中断（服务器可能繁忙或不稳定），非 ${deploymentDefaults.brand.displayName} 系统故障。`;
     case 'turn_budget_exceeded': {
       // #1186: Derive actual timeout from error message instead of hardcoding 15m.
       // AcpTimeoutError format: "...did not respond within ${ms}ms"
       const budgetMatch = errorMsg.match(/within (\d+)ms/);
       const budgetMinutes = budgetMatch ? Math.round(Number(budgetMatch[1]) / 60_000) : '?';
-      return `${base}\n⚠️ 本轮对话时间预算用完（${budgetMinutes}分钟），agent 可能在执行复杂工具链。非故障，可重试。`;
+      return `${base}\n! 本轮对话时间预算用完（${budgetMinutes}分钟），agent 可能在执行复杂工具链。非故障，可重试。`;
     }
     case 'mcp_pollution':
-      return `${base}\n⚠️ ${label} 工具调用异常（MCP 服务端错误）。`;
+      return `${base}\n! ${label} 工具调用异常（MCP 服务端错误）。`;
     case 'credential_missing': {
       // Issue #1798: DSH resolved the route but could not find the referenced
       // credential. Say which route and which *name* is missing, and point at the
@@ -1918,7 +2087,7 @@ function toUserFacingError(providerName: string, errorCode: string, errorMsg: st
       const ref = found?.reference ? `「${found.reference}」` : '';
       return (
         `credential_missing: DSH 未能解析当前路由所需的凭据引用。\n` +
-        `⚠️ ${label} 当前选定路由${route}缺少凭据：原生配置声明的引用名称${ref}，` +
+        `! ${label} 当前选定路由${route}缺少凭据：原生配置声明的引用名称${ref}，` +
         '在原生凭据服务与启动环境中都未能解析到值。\n' +
         '这是凭据的**引用名称**，不是密钥正文——密钥本身可能保存在别处。\n' +
         '排查顺序：确认实际 launcher 与其设置的 DSH_HOME → 检查该 profile 及其后续 overlay 中的 provider 与 apiKeyEnv → ' +
@@ -1927,10 +2096,10 @@ function toUserFacingError(providerName: string, errorCode: string, errorMsg: st
       );
     }
     case 'init_failure':
-      return `${base}\n⚠️ ACP agent 启动失败（本地进程异常）。`;
+      return `${base}\n! ACP agent 启动失败（本地进程异常）。`;
     case 'prompt_failure':
       if (/Premature close|ECONNRESET|socket hang up/i.test(errorMsg)) {
-        return `${base}\n⚠️ ${label} 与服务端连接中断（Premature close），非 ${deploymentDefaults.brand.displayName} 系统故障。`;
+        return `${base}\n! ${label} 与服务端连接中断（Premature close），非 ${deploymentDefaults.brand.displayName} 系统故障。`;
       }
       return base;
     default:

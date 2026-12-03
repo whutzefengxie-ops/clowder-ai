@@ -7,7 +7,6 @@ import {
   SessionImplementationRegistry,
   sessionImplementationKey,
 } from './domains/cats/services/agents/session-contract/implementation-registry.js';
-import { resolveMemberSessionRef } from './domains/cats/services/agents/session-contract/plugin-agent-provider.js';
 import {
   RegisteredSessionAgentService,
   selectSessionAgentService,
@@ -23,6 +22,11 @@ import { createListenAssetSpeech } from './domains/messaging/outbound-media/spee
 import { createPublishingMessageStore } from './domains/messaging/publishing-message-store.js';
 import { createMessagingStores } from './domains/messaging/stores/factory.js';
 import { SubscriptionDrainScheduler } from './domains/messaging/subscription-drain-scheduler.js';
+import { kimiNativeMemberPreparation } from './domains/plugin/declared/agent-adapter-native/agent-adapter-kimi-native-grant.js';
+import {
+  kimiAdapter,
+  resolveRuntimeMemberSessionRef,
+} from './domains/plugin/declared/agent-adapter-official-clients.js';
 import { declaredAgentSessionProviders } from './domains/plugin/declared/declared-agent-session-providers.js';
 import { PLUGIN_HOST_ENTRIES, pluginHostRoot } from './domains/plugin/host-inventory/plugin-host-layout.js';
 import { createCollectiveWorkCalendarReader } from './domains/plugin/host-surface/collective-work-calendar.js';
@@ -47,7 +51,6 @@ import {
   catRegistry,
   createCatId,
   deploymentDefaults,
-  type EventMemoryRecord,
   type ILimbNode,
 } from '@cat-cafe/shared';
 import type { RedisClient } from '@cat-cafe/shared/utils';
@@ -61,13 +64,12 @@ import { resolveInvokeCapabilityRoot } from './config/capabilities/invoke-capabi
 import { migrateStartupCodexMcpConfig, regenerateStartupCliConfigs } from './config/capabilities/startup-cli-config.js';
 import { usesNativeToolConfiguration } from './config/cat-account-binding.js';
 import {
-  bootstrapDefaultCatCatalog,
   getCoCreatorConfig,
   getConfigSessionStrategy,
   getDefaultCatId,
   getRegisteredAcpConfig,
   isCatAvailable,
-  loadResolvedCatConfig,
+  loadRuntimeCatConfig,
   resolveRuntimeCatTemplatePath,
   toAllCatConfigs,
 } from './config/cat-config-loader.js';
@@ -222,7 +224,6 @@ import {
   createTurnExecutionStore,
   DeliveryCursorStore,
   getEventAuditLog,
-  KimiAgentService,
   MemoryGovernanceStore,
   OpenCodeAgentService,
 } from './domains/cats/services/index.js';
@@ -249,7 +250,6 @@ import { TranscriptWriter } from './domains/cats/services/session/TranscriptWrit
 import { createBacklogStore } from './domains/cats/services/stores/factories/BacklogStoreFactory.js';
 import { createFrustrationIssueStore } from './domains/cats/services/stores/factories/FrustrationIssueStoreFactory.js';
 import { createLabelStore } from './domains/cats/services/stores/factories/LabelStoreFactory.js';
-import { createMemoryStore } from './domains/cats/services/stores/factories/MemoryStoreFactory.js';
 import { createMessageStore } from './domains/cats/services/stores/factories/MessageStoreFactory.js';
 import { createProfileUpdateProposalStore } from './domains/cats/services/stores/factories/ProfileUpdateProposalStoreFactory.js';
 import { createProposalStore } from './domains/cats/services/stores/factories/ProposalStoreFactory.js';
@@ -302,7 +302,6 @@ import { HumanDispositionLedger } from './domains/human-disposition/HumanDisposi
 import { createDeferredPersonMemoryDailyTaskSpec } from './domains/memory/DeferredPersonMemoryDailyTaskSpec.js';
 import { EntityRegistryStore } from './domains/memory/EntityRegistry.js';
 import { EntityMemoryLifecycleService } from './domains/memory/entity/EntityMemoryLifecycleService.js';
-import { EntityMemoryLifecycleStore } from './domains/memory/entity/EntityMemoryLifecycleStore.js';
 import { sharedProactiveCandidateNudgeReceiptStore } from './domains/memory/entity-nudge-state.js';
 import { createEventMemoryCorrectionProposalStore } from './domains/memory/event/createEventMemoryCorrectionProposalStore.js';
 import { EventMemoryLifecycleService } from './domains/memory/event/EventMemoryLifecycleService.js';
@@ -326,15 +325,16 @@ import { RedisWriteOpportunityTerminalLedger } from './domains/memory/people/Red
 import { EvidenceStoreWorkspacePersonResolver } from './domains/memory/people/WorkspacePersonResolver.js';
 import { refreshCanonicalProfileIndex } from './domains/memory/private-collection-bindings.js';
 import { ProfileMemoryLifecycleService } from './domains/memory/profile/ProfileMemoryLifecycleService.js';
-import { ProfileMemoryLifecycleStore } from './domains/memory/profile/ProfileMemoryLifecycleStore.js';
 import { RedisDeferredPersonMemoryReceiptStore } from './domains/memory/RedisDeferredPersonMemoryReceiptStore.js';
 import { createTasteProposalWriter } from './domains/memory/taste/createTasteProposalWriter.js';
-import { TasteMemoryLifecycleService } from './domains/memory/taste/TasteMemoryLifecycleService.js';
 import { TasteMemoryLifecycleStore } from './domains/memory/taste/TasteMemoryLifecycleStore.js';
-import { TasteMemoryProjectionWriter } from './domains/memory/taste/TasteMemoryProjectionWriter.js';
-import { importTasteTakeawayCandidates } from './domains/memory/taste/TasteTakeawayCandidateImporter.js';
-import { tasteDocumentAnchor } from './domains/memory/taste/taste-memory-identity.js';
 import { createOwnerRoomNotifier, type OwnerRoomThreads } from './domains/messaging/owner-room/owner-room-notifier.js';
+import {
+  configuredNativeStorageHomes,
+  conversationStorageTempDir,
+  createConversationStorageSourceReader,
+} from './domains/plugin/host-surface/conversation-storage-sources.js';
+import { createTasteWriteProvider } from './domains/plugin/host-surface/memory/taste-write-provider.js';
 import { publicParticipantAvatar } from './domains/plugin/host-surface/public-participant-avatar.js';
 import { PortDiscoveryService } from './domains/preview/port-discovery.js';
 import { collectRuntimePorts } from './domains/preview/port-validator.js';
@@ -355,10 +355,10 @@ import { MessageQueueRuntimeConversationReturnGateway } from './domains/runtime-
 import { createRuntimeInteractionRuntime } from './domains/runtime-interaction/runtime-interaction-composition.js';
 import { appendServiceLog } from './domains/services/service-lifecycle.js';
 import { FileTasteRepository } from './domains/taste/services/TasteRepository.js';
-import { createVignetteWriter } from './domains/taste/services/writeVignette.js';
 import { createTasteProposalStore } from './domains/taste/stores/factories/TasteProposalStoreFactory.js';
 import { AgentPaneRegistry } from './domains/terminal/agent-pane-registry.js';
 import { TmuxGateway } from './domains/terminal/tmux-gateway.js';
+import { probeGitWorkTree } from './domains/workspace/git-worktree-probe.js';
 import { createApiServer } from './infrastructure/api-server.js';
 import { createDuckCapabilityPublicAdapter } from './infrastructure/capability-evolution/adapters/microduck-exploration/duck-capability-public-adapter.js';
 import {
@@ -559,7 +559,9 @@ import {
   pushRoutes,
   queueRoutes,
   quotaRoutes,
+  readEmbeddedIndexStatus,
   recallMetricsRoutes,
+  recordThreadSoftDelete,
   refAudioUploadRoutes,
   reflectRoutes,
   refluxRoutes,
@@ -624,6 +626,7 @@ import { threadMemberEffortRoutes } from './routes/thread-member-effort.js';
 import { threadMemberSpeedRoutes } from './routes/thread-member-speed.js';
 import { threadMemberStrategyRoutes } from './routes/thread-member-strategy.js';
 import { registerWaitTerminationRoutes } from './routes/wait-termination-routes.js';
+import { WORKSPACE_PREVIEW_DESCRIPTOR_HEADER } from './routes/workspace-content-preview-routes.js';
 import { ApiInstanceLease, type ApiInstanceLeaseInvalidation } from './services/ApiInstanceLease.js';
 import { resolveActiveProjectRoot } from './utils/active-project-root.js';
 import { createCliExecutionOwnerService } from './utils/cli-process-ownership.js';
@@ -735,7 +738,7 @@ async function initializeApi(
   await app.register(cors, {
     origin: resolveFrontendCorsOrigins(process.env, app.log),
     credentials: true,
-    exposedHeaders: [...API_CORS_EXPOSED_HEADERS],
+    exposedHeaders: [...API_CORS_EXPOSED_HEADERS, WORKSPACE_PREVIEW_DESCRIPTOR_HEADER],
     // Diagnostic correlation adds fixed headers to GETs; reuse their preflight during polling.
     maxAge: 600,
   });
@@ -797,11 +800,20 @@ async function initializeApi(
   app.get('/api/health', healthHandler);
 
   // F152: Readiness check — verifies dependencies are reachable.
-  // evidenceStoreRef is set after memoryServices init; handler runs at request time.
-  let evidenceStoreRef: { health(): Promise<boolean> } | null = null;
+  const { MemoryPluginHost } = await import('./domains/plugin/host-surface/memory/memory-plugin-host.js');
+  const { createEntityMemoryProvider } = await import('./domains/plugin/host-surface/memory/entity-memory-provider.js');
+  const { createEventMemoryProvider } = await import('./domains/plugin/host-surface/memory/event-memory-provider.js');
+  const { createProfileMemoryProvider } = await import(
+    './domains/plugin/host-surface/memory/profile-memory-provider.js'
+  );
+  const memoryProvider = new MemoryPluginHost(app.log);
+  const entityMemory = createEntityMemoryProvider(memoryProvider);
+  // The scheduler readiness probe is set before the server listens.
+  let checkSchedulerDb: (() => boolean) | undefined;
   async function checkReadiness(): Promise<{
     status: 'ready' | 'degraded';
     checks: Record<string, { ok: boolean; ms: number; error?: string }>;
+    memory: { status: 'ready' | 'unavailable' };
   }> {
     const checks: Record<string, { ok: boolean; ms: number; error?: string }> = {};
     if (redisClient) {
@@ -815,10 +827,10 @@ async function initializeApi(
     } else {
       checks.redis = { ok: true, ms: 0 };
     }
-    if (evidenceStoreRef) {
+    if (checkSchedulerDb) {
       const t0 = Date.now();
       try {
-        const ok = await evidenceStoreRef.health();
+        const ok = checkSchedulerDb();
         checks.sqlite = { ok, ms: Date.now() - t0, ...(ok ? {} : { error: 'SELECT 1 failed' }) };
       } catch (err) {
         checks.sqlite = { ok: false, ms: Date.now() - t0, error: String(err) };
@@ -826,7 +838,11 @@ async function initializeApi(
     }
     checks.sessionHooks = { ok: sessionHookAuthenticationReady(), ms: 0 };
     const allOk = Object.values(checks).every((c) => c.ok);
-    return { status: allOk ? 'ready' : 'degraded', checks };
+    return {
+      status: allOk ? 'ready' : 'degraded',
+      checks,
+      memory: { status: memoryProvider.isReady() ? 'ready' : 'unavailable' },
+    };
   }
   const readyHandler = async (_request: unknown, reply: FastifyReply) => {
     const result = await checkReadiness();
@@ -886,6 +902,10 @@ async function initializeApi(
   // Create shared service instances for MCP callback flow
   const redisUrl = process.env.REDIS_URL;
   const redis = redisUrl ? createRedisClient({ url: redisUrl }) : undefined;
+  const { redisMemoryThreadKvBacking, transientMemoryThreadKvBacking } = await import(
+    './domains/plugin/host-surface/memory/memory-thread-kv.js'
+  );
+  const memoryKvBacking = redis ? redisMemoryThreadKvBacking(redis) : transientMemoryThreadKvBacking();
   redisClient = redis ?? null;
 
   let apiInstanceLease: ApiInstanceLease | undefined;
@@ -1258,7 +1278,8 @@ async function initializeApi(
   // F221 Phase B: taste proposal store (InMemory now; Redis in Task 3)
   const tasteProposalStore = createTasteProposalStore(redis);
   const eventMemoryCorrectionProposalStore = createEventMemoryCorrectionProposalStore(redis);
-  const tasteRepository = new FileTasteRepository(findMonorepoRoot(process.cwd()));
+  const tasteProjectRoot = findMonorepoRoot(process.cwd());
+  const tasteRepository = new FileTasteRepository(tasteProjectRoot);
   const tasteApprovalCoordinator = {
     lock: new SessionMutex(),
     lockKey: () => tasteRepository.approvalLockKey(),
@@ -1440,7 +1461,6 @@ async function initializeApi(
   const backlogStore = createBacklogStore(redis);
   const workflowSopStore = createWorkflowSopStore(redis);
   const summaryStore = createSummaryStore(redis);
-  const memoryStore = createMemoryStore(redis);
   const taskProgressStore = createTaskProgressStore(redis);
   const draftStore = createDraftStore(redis);
   const readStateStore = createReadStateStore(redis);
@@ -1522,6 +1542,27 @@ async function initializeApi(
   const readDiagnostics = createSqliteReadDiagnostics({
     onSlowRead: (event) => app.log.warn({ module: 'sqlite-read', ...event }, 'Slow synchronous SQLite .all read'),
   });
+  const configuredEvidenceDbPath = process.env.EVIDENCE_DB ?? resolve(repoRoot, 'evidence.sqlite');
+  const evidenceDbPath = configuredEvidenceDbPath === ':memory:' ? ':memory:' : resolve(configuredEvidenceDbPath);
+  const { resolveMemoryDataLocations } = await import('./config/memory-data-locations.js');
+  const memoryData = resolveMemoryDataLocations({ sqlitePath: evidenceDbPath, dataDir: process.env.CAT_CAFE_DATA_DIR });
+  const { EventMemoryStore } = await import('./domains/memory/EventMemoryStore.js');
+  const hostEventMemory = new EventMemoryStore(memoryData.eventDbPath);
+  const eventMemoryStore = createEventMemoryProvider(memoryProvider, hostEventMemory);
+  app.addHook('onClose', async () => hostEventMemory.close());
+  const { openHostSchedulerDatabase } = await import('./infrastructure/scheduler/host-scheduler-database.js');
+  const schedulerDb = await openHostSchedulerDatabase(evidenceDbPath);
+  const { MemoryEventOutbox } = await import('./domains/memory/memory-event-outbox.js');
+  const memoryEventOutbox = new MemoryEventOutbox(schedulerDb, (error) =>
+    app.log.debug({ err: error }, '[memory] event delivery will retry'),
+  );
+  app.addHook('preClose', () => memoryEventOutbox.close());
+  checkSchedulerDb = () => schedulerDb.prepare('SELECT 1').pluck().get() === 1;
+  const detachSchedulerReadDiagnostics = readDiagnostics(schedulerDb);
+  app.addHook('onClose', async () => {
+    detachSchedulerReadDiagnostics();
+    schedulerDb.close();
+  });
   // Every store's degraded vector search, in this process or reported by a read worker.
   const { logVectorSearchDegradesTo } = await import('./domains/memory/vector-search-degrade-report.js');
   logVectorSearchDegradesTo(app.log);
@@ -1547,42 +1588,44 @@ async function initializeApi(
   app.log.info(
     `[api] F102: embed mode = ${resolvedEmbedMode} (EMBED_MODE=${process.env.EMBED_MODE ?? '(unset)'}, service.enabled=${embedSvcEnabled})`,
   );
+  const { createMemoryIndexSources } = await import('./domains/cats/services/session/memory/memory-index-sources.js');
+  const makeMemoryIndexSources = (assertActivation?: () => void) =>
+    createMemoryIndexSources({ messageStore, threadStore, ownerUserId: privateUserId, assertActivation });
+  const memoryIndexSources = makeMemoryIndexSources();
+  const {
+    createProjectIndexLifecycleProvider,
+    createSummaryWriter,
+    createThreadIndexWriter,
+    createThreadRecallWriter,
+    createVectorIndexWriter,
+  } = await import('./domains/plugin/host-surface/memory/project-index-lifecycle-provider.js');
+  const projectIndex = createProjectIndexLifecycleProvider(memoryProvider, privateUserId);
+  const publishedProjectRoot =
+    !process.env.DOCS_ROOT && existsSync(join(knowledgeRoot, '.git')) ? knowledgeRoot : undefined;
   const memoryServices = await createMemoryServices({
     type: 'sqlite',
     readDiagnostics,
-    sqlitePath: process.env.EVIDENCE_DB ?? resolve(repoRoot, 'evidence.sqlite'),
-    publishedProjectRoot: !process.env.DOCS_ROOT && existsSync(join(knowledgeRoot, '.git')) ? knowledgeRoot : undefined,
+    sqlitePath: evidenceDbPath,
+    projectIndex,
+    hostFallback: memoryProvider,
+    threadWriter: createThreadIndexWriter(memoryProvider, privateUserId),
+    recallWriter: createThreadRecallWriter(memoryProvider, privateUserId),
+    vectorWriter: createVectorIndexWriter(memoryProvider, privateUserId, () => memoryServices.store),
+    publishedProjectRoot,
     docsRoot,
     markersDir,
-    dataDir: process.env.CAT_CAFE_DATA_DIR,
+    dataLocations: memoryData,
     transcriptDataDir, // reuse the same resolved path as Writer/Reader (line 282)
     embed: { embedMode: resolvedEmbedMode },
     privateUserId,
-    // Phase E-2: message passage indexing — provide a callback that reads thread messages
-    messageListFn: (threadId: string, limit?: number) =>
-      messageStore.getThreadEvidenceProjection(threadId, limit ?? 2000, privateUserId),
-    // Phase E-1: thread summary indexing — provide a callback that lists all threads
-    threadListFn: async () => {
-      const threads = await threadStore.list('default-user');
-      return threads
-        .filter((t) => !t.projectPath.startsWith('games/'))
-        .map((t) => ({
-          id: t.id,
-          title: t.title,
-          participants: t.participants as string[],
-          threadMemory: t.threadMemory ? { summary: t.threadMemory.summary } : null,
-          lastActiveAt: t.lastActiveAt,
-          featureIds: t.backlogItemId ? [t.backlogItemId] : undefined,
-        }));
-    },
-    excludeThreadIdsFn: async () => {
-      const allThreads = await threadStore.list('default-user');
-      const excluded = new Set<string>();
-      for (const t of allThreads) {
-        if (t.projectPath.startsWith('games/')) excluded.add(t.id);
-      }
-      return excluded;
-    },
+    messageListFn: memoryIndexSources.listMessages,
+    threadListFn: memoryIndexSources.listThreads,
+  });
+  app.addHook('onClose', () => memoryServices.close());
+  const { ProfileMemoryLifecycleStore } = await import('./domains/memory/profile/ProfileMemoryLifecycleStore.js');
+  const profileMemory = createProfileMemoryProvider(memoryProvider, {
+    profile: new ProfileMemoryLifecycleStore({ db: memoryServices.store.getDb(), repository: profileRepository }),
+    evidence: memoryServices.store,
   });
   const { MessageSearchService } = await import('./domains/memory/MessageSearchService.js');
   const { MessageSearchAnswerPublicationStore } = await import(
@@ -1599,27 +1642,34 @@ async function initializeApi(
       ? (await import('./domains/memory/message-selected-read-fence.js')).redisSelectedSourceReadFence(redis)
       : undefined,
   });
+  const { createSearchAnswerWriter } = await import('./domains/plugin/host-surface/memory/search-answer-writer.js');
   const messageSearchAnswerService = new MessageSearchAnswerPublicationService(
-    new MessageSearchAnswerPublicationStore(memoryServices.store.getDb(), (work) =>
-      memoryServices.store.runExclusive(work),
+    new MessageSearchAnswerPublicationStore(
+      memoryServices.store.getDb(),
+      createSearchAnswerWriter(memoryProvider, memoryServices.store),
     ),
     messageSearchService,
     messageStore,
     threadStore,
   );
-  app.log.info(
-    { messageSearchAnswerRecovery: await messageSearchAnswerService.recoverPreparedResponses() },
-    'Existing search answer bindings reconciled',
-  );
+  const recoverSearchAnswers = () =>
+    messageSearchAnswerService
+      .recoverPreparedResponses()
+      .then((result) =>
+        app.log.info({ messageSearchAnswerRecovery: result }, 'Existing search answer bindings reconciled'),
+      )
+      .catch((error) => app.log.warn({ err: error }, 'Search answer binding recovery interrupted'));
+  memoryProvider.onSearchAnswerWriterReady(() => {
+    void recoverSearchAnswers();
+  });
+  app.addHook('onListen', async () => {
+    if (memoryProvider.canUseHostMemory()) await recoverSearchAnswers();
+  });
   const { registerMessageSearchAnswerRoute } = await import('./routes/message-search-answer-route.js');
   registerMessageSearchAnswerRoute(app, messageSearchAnswerService);
-  const profileMemoryLifecycleStore = new ProfileMemoryLifecycleStore({
-    db: memoryServices.store.getDb(),
-    repository: profileRepository,
-  });
   const profileMemorySourceReaders = { threadStore, messageStore };
   const profileMemoryLifecycleService = new ProfileMemoryLifecycleService({
-    store: profileMemoryLifecycleStore,
+    store: { ...profileMemory, lockKey: (owner, memoryId) => profileRepository.ownerActionLockKey(owner, memoryId) },
     coordinator: ownerMemoryActionCoordinator,
     targetLock: profileUpdateLock,
     invalidateDerived: async ({ ownerUserId }) => {
@@ -1634,50 +1684,52 @@ async function initializeApi(
   });
   const eventMemorySourceReaders = { threadStore, messageStore };
   const eventMemoryLifecycleService = new EventMemoryLifecycleService({
-    store: memoryServices.eventMemoryStore,
+    store: eventMemoryStore,
     coordinator: ownerMemoryActionCoordinator,
     sourceAvailable: async (event) =>
       (await readEventMemorySource(event, event.ownerUserId, eventMemorySourceReaders)).status === 'ready',
   });
-  const entityMemoryLifecycleStore = new EntityMemoryLifecycleStore(memoryServices.store.getDb());
   const entityMemorySourceReaders = { threadStore, messageStore };
   const entityMemoryLifecycleService = new EntityMemoryLifecycleService({
-    store: entityMemoryLifecycleStore,
+    store: entityMemory,
     coordinator: ownerMemoryActionCoordinator,
     sourceAvailable: async (entity) =>
       (await readEntityMemorySource(entity, privateUserId, entityMemorySourceReaders)).status === 'ready',
   });
   const tasteMemoryLifecycleStore = new TasteMemoryLifecycleStore(memoryServices.store.getDb());
-  const tasteMemoryLifecycleService = new TasteMemoryLifecycleService({
-    store: tasteMemoryLifecycleStore,
-    writer: new TasteMemoryProjectionWriter(tasteRepository),
-    coordinator: ownerMemoryActionCoordinator,
-    targetLock: tasteApprovalCoordinator.lock,
-    lockKey: tasteApprovalCoordinator.lockKey,
-    invalidateDerived: async ({ sourcePath }) => {
-      const anchor = tasteDocumentAnchor(sourcePath);
-      await memoryServices.evidenceStore.deleteByAnchor(anchor);
-      memoryServices.publishedDocuments?.markPending();
-      memoryServices.embeddingLifecycle.getVectorStore()?.delete(anchor);
-    },
-  });
-  const tasteProposalWriter = createTasteProposalWriter(async (proposal) => {
-    const result = await createVignetteWriter(tasteRepository)(proposal);
-    if (proposal.privacy === 'public') memoryServices.publishedDocuments?.markPending();
-    return result;
-  }, tasteMemoryLifecycleService);
-  const takeawayImport = await importTasteTakeawayCandidates({
-    repository: tasteRepository,
-    lifecycleStore: tasteMemoryLifecycleStore,
-    ownerUserId: privateUserId,
-  });
-  app.log.info(
+  const { TasteMemoryLifecycleService } = await import('./domains/memory/taste/TasteMemoryLifecycleService.js');
+  const { TasteMemoryProjectionWriter } = await import('./domains/memory/taste/TasteMemoryProjectionWriter.js');
+  const { tasteDocumentAnchor } = await import('./domains/memory/taste/taste-memory-identity.js');
+  const { createVignetteWriter } = await import('./domains/taste/services/writeVignette.js');
+  const writeHostTaste = createVignetteWriter(tasteRepository);
+  const tasteMemoryLifecycleService = createTasteWriteProvider(
+    memoryProvider,
+    ownerMemoryActionCoordinator,
+    tasteApprovalCoordinator,
     {
-      imported: takeawayImport.imported,
-      stale: takeawayImport.stale,
-      unavailableInputs: takeawayImport.unavailableInputs,
+      async approve(proposal) {
+        const result = await writeHostTaste(proposal);
+        if (proposal.privacy === 'public') memoryServices.publishedDocuments?.markPending();
+        return result;
+      },
+      lifecycle: new TasteMemoryLifecycleService({
+        store: tasteMemoryLifecycleStore,
+        writer: new TasteMemoryProjectionWriter(tasteRepository),
+        coordinator: ownerMemoryActionCoordinator,
+        targetLock: tasteApprovalCoordinator.lock,
+        lockKey: tasteApprovalCoordinator.lockKey,
+        invalidateDerived: async ({ sourcePath }) => {
+          const anchor = tasteDocumentAnchor(sourcePath);
+          await memoryServices.evidenceStore.deleteByAnchor(anchor);
+          memoryServices.publishedDocuments?.markPending();
+          memoryServices.embeddingLifecycle.getVectorStore()?.delete(anchor);
+        },
+      }),
     },
-    '[F321] Taste takeaway candidates reconciled',
+  );
+  const tasteProposalWriter = createTasteProposalWriter(
+    tasteMemoryLifecycleService.approveVignette,
+    tasteMemoryLifecycleService,
   );
   const { MemoryCueEpisodeStore } = await import('./domains/memory/cue/MemoryCueEpisodeStore.js');
   const { createProcessMemoryCueDrillSecret, MemoryCueDrillHandleService } = await import(
@@ -1685,13 +1737,20 @@ async function initializeApi(
   );
   const memoryCueEpisodeStore = new MemoryCueEpisodeStore(memoryServices.store.getDb());
   const { MatterMemoryService } = await import('./domains/memory/matters/MatterMemoryService.js');
+  const { createMatterCueReadProvider, createMatterRouteProvider, readMatterOpeningPrompt } = await import(
+    './routes/memory-matter-provider.js'
+  );
   const matterMemoryService = new MatterMemoryService({
     db: memoryServices.store.getDb(),
     messageStore,
     threadStore,
     runWrite: (operation) => memoryServices.store.runExclusive(operation),
-    onChanged: (ownerUserId) => socketManager?.emitToUser(ownerUserId, 'memory_matter_changed', {}),
   });
+  const matterRouteProvider = createMatterRouteProvider(memoryProvider, matterMemoryService);
+  const { projectMatter, readMatterReceipt, readMatterDrill } = createMatterCueReadProvider(
+    memoryProvider,
+    matterMemoryService,
+  );
   const { WorkPreparationOpportunityStore } = await import(
     './domains/memory/cue/preparation/WorkPreparationOpportunityStore.js'
   );
@@ -1713,7 +1772,6 @@ async function initializeApi(
     },
   };
   // F152: Wire evidence store into /ready probe
-  evidenceStoreRef = memoryServices.evidenceStore;
   app.log.info('[api] F102: SQLite memory services initialized');
   startupMilestone('memory-services-ready');
 
@@ -1735,9 +1793,13 @@ async function initializeApi(
   }
 
   // F152 Phase B: Expedition Bootstrap — state manager + service
-  const { IndexStateManager } = await import('./domains/memory/IndexStateManager.js');
+  const { createProjectIndexProvider } = await import('./domains/plugin/host-surface/memory/project-index-provider.js');
   const { ExpeditionBootstrapService } = await import('./domains/memory/ExpeditionBootstrapService.js');
-  const indexStateManager = new IndexStateManager(memoryServices.store.getDb());
+  const { IndexStateManager } = await import('./domains/memory/IndexStateManager.js');
+  const indexStateManager = createProjectIndexProvider(
+    memoryProvider,
+    new IndexStateManager(memoryServices.store.getDb()),
+  );
   const { execFileSync } = await import('node:child_process');
   const getFingerprint = (projectPath: string) => {
     try {
@@ -1803,35 +1865,49 @@ async function initializeApi(
     },
   });
 
-  // F102 D-2: Auto-rebuild evidence index on startup (AC-D4)
-  if (memoryServices.indexBuilder) {
-    const startMs = Date.now();
-    try {
-      const result = await memoryServices.indexBuilder.rebuild({
-        deferThreadIndexing: true,
-        deferDocumentEmbedding: true,
-        onProgress: (phase, percent) => {
-          app.log.info(
-            { phase, percent, elapsedMs: Date.now() - startMs },
-            '[api] F102: evidence index startup progress',
-          );
-        },
-      });
-      app.log.info(
-        `[api] F102: evidence index rebuilt — ${result.docsIndexed} indexed, ${result.docsSkipped} skipped (${Date.now() - startMs}ms)`,
-      );
-    } catch (err) {
-      app.log.warn(`[api] F102: evidence index rebuild failed (non-fatal): ${err}`);
+  let pendingEmbeddingActivation: { mode: 'shadow' | 'on'; rebuildLegacyModel?: string } | undefined =
+    resolvedEmbedMode === 'off' ? undefined : { mode: resolvedEmbedMode };
+  const startMemoryEmbedding = () => {
+    const pending = pendingEmbeddingActivation;
+    if (pending && (memoryProvider.canMaintainVectors() || memoryProvider.canUseHostMemory())) {
+      pendingEmbeddingActivation = undefined;
+      void memoryServices.embeddingLifecycle
+        .activate(pending.mode, { rebuildLegacyModel: pending.rebuildLegacyModel })
+        .then((result) => (result.ok ? memoryServices.embeddingLifecycle.catchUpAfterReady() : undefined))
+        .catch((error) => {
+          app.log.warn({ err: error }, '[memory] embedding startup catch-up failed');
+        });
     }
-  }
+  };
+  memoryProvider.onProjectIndexReady(() => {
+    void memoryServices.publishedDocuments?.stop();
+    startMemoryEmbedding();
+    void projectIndex({ kind: 'start' }).catch((error) => {
+      app.log.warn({ err: error }, '[memory] could not notify the project index activation');
+    });
+  });
 
   if (memoryServices.indexBuilder) {
+    const { indexBuilder, publishedDocuments } = memoryServices;
+    app.addHook('onListen', async () => {
+      if (!indexBuilder.canRebuildOnHost()) return;
+      try {
+        await indexBuilder.rebuild({ deferThreadIndexing: true, deferDocumentEmbedding: true });
+      } catch (error) {
+        app.log.warn({ err: error }, '[memory] Host project index startup failed');
+      }
+      if (indexBuilder.canRebuildOnHost()) {
+        startMemoryEmbedding();
+        publishedDocuments?.start(() =>
+          indexBuilder.canRebuildOnHost() ? indexBuilder.refreshHostPublication() : Promise.resolve(),
+        );
+      }
+    });
     const { registerThreadIndexCatchUp } = await import('./domains/memory/thread-index-startup.js');
     registerThreadIndexCatchUp(app, memoryServices.indexBuilder, () =>
       memoryServices.embeddingLifecycle.catchUpAfterReady(),
     );
   }
-  app.addHook('onClose', async () => memoryServices.embeddingLifecycle.deactivate());
 
   // F-4: Global knowledge rebuild (Skills + MEMORY.md → global_knowledge.sqlite)
   if (memoryServices.globalIndexBuilder) {
@@ -1848,72 +1924,55 @@ async function initializeApi(
     }
   }
 
-  if (memoryServices.publishedDocuments) {
-    const { IndexBuilder } = await import('./domains/memory/IndexBuilder.js');
-    const builder = memoryServices.indexBuilder;
-    if (builder instanceof IndexBuilder) {
-      memoryServices.publishedDocuments.start(async () => {
-        await builder.refreshPublishedDocuments(true);
-        // Reuse the coalesced accelerator and its current-source fence after lexical
-        // publication. Provider work and retries do not hold the source mutation queue.
-        void memoryServices.embeddingLifecycle.catchUpAfterReady().catch((error) => {
-          app.log.warn({ err: error }, '[memory] published document vector catch-up pending');
-        });
-      });
-      app.addHook('onClose', async () => memoryServices.publishedDocuments!.stop());
-    }
-  }
-
   // Phase E-2: Dirty-thread debounce — flush modified thread summaries every 30s
   const DIRTY_THREAD_FLUSH_INTERVAL_MS = 30_000;
-  if (memoryServices.indexBuilder) {
-    const { IndexBuilder } = await import('./domains/memory/IndexBuilder.js');
-    const ib = memoryServices.indexBuilder;
-    if (ib instanceof IndexBuilder) {
-      try {
-        const recallSuppressionRecovery = await ib.reconcileMessageRecallSuppressions(async (_threadId, messageId) =>
-          Boolean((await messageStore.getById(messageId))?.recall),
+  const ib = memoryServices.indexBuilder;
+  if (ib) {
+    try {
+      const recallSuppressionRecovery = await ib.reconcileMessageRecallSuppressions(async (_threadId, messageId) =>
+        Boolean((await messageStore.getById(messageId))?.recall),
+      );
+      if (recallSuppressionRecovery.retained > 0 || recallSuppressionRecovery.released > 0) {
+        app.log.info(
+          `[api] F264: reconciled recall index suppressions — ` +
+            `${recallSuppressionRecovery.retained} retained, ${recallSuppressionRecovery.released} released`,
         );
-        if (recallSuppressionRecovery.retained > 0 || recallSuppressionRecovery.released > 0) {
-          app.log.info(
-            `[api] F264: reconciled recall index suppressions — ` +
-              `${recallSuppressionRecovery.retained} retained, ${recallSuppressionRecovery.released} released`,
-          );
-        }
-      } catch (err) {
-        app.log.warn(`[api] F264: recall index suppression recovery failed (fail-closed): ${String(err)}`);
       }
-
-      // F102 KD-34: Wire append listener now that memoryServices is ready.
-      // This covers ALL 36 messageStore.append() call sites via the store itself,
-      // replacing the old HTTP onResponse hooks that only caught 2 routes.
-      appendListener = (msg) => {
-        if (msg.threadId) {
-          ib.markThreadDirty(msg.threadId);
-          // G-3c P1 fix (砚砚 review): accumulate delta from actual new message,
-          // not from rebuilt summary snapshot in flushDirtyThreads
-          ib.accumulateSummaryDelta(msg.threadId, msg.content);
-        }
-      };
-      // Queue publication/terminal CAS can change the scan domain without another append.
-      messageStore.onTimelineChanged = (msg) => {
-        ib.markThreadDirty(msg.threadId);
-        ib.accumulateSummaryDelta(msg.threadId, msg.content);
-      };
-
-      const dirtyFlushTimer = setInterval(async () => {
-        try {
-          const flushed = await ib.flushDirtyThreads();
-          if (flushed > 0) {
-            app.log.info(`[api] F102 E-2: flushed ${flushed} dirty thread(s) to evidence index`);
-          }
-        } catch {
-          // best-effort
-        }
-      }, DIRTY_THREAD_FLUSH_INTERVAL_MS);
-      dirtyFlushTimer.unref();
-      app.addHook('onClose', async () => clearInterval(dirtyFlushTimer));
+    } catch (err) {
+      app.log.warn(`[api] F264: recall index suppression recovery failed (fail-closed): ${String(err)}`);
     }
+
+    // F102 KD-34: Wire append listener now that memoryServices is ready.
+    // This covers ALL 36 messageStore.append() call sites via the store itself,
+    // replacing the old HTTP onResponse hooks that only caught 2 routes.
+    appendListener = (msg) => {
+      if (msg.threadId) {
+        ib.markThreadDirty(msg.threadId);
+        // G-3c P1 fix (砚砚 review): accumulate delta from actual new message,
+        // not from rebuilt summary snapshot in flushDirtyThreads
+        void ib.accumulateSummaryDelta(msg.threadId, msg.content).catch((error) => {
+          app.log.debug({ err: error }, '[memory] message indexing will catch up after handoff');
+        });
+      }
+    };
+    // Queue publication/terminal CAS can change the scan domain without another append.
+    messageStore.onTimelineChanged = (msg) => {
+      ib.markThreadDirty(msg.threadId);
+      ib.accumulateSummaryDelta(msg.threadId, msg.content);
+    };
+
+    const dirtyFlushTimer = setInterval(async () => {
+      try {
+        const flushed = await ib.flushDirtyThreads();
+        if (flushed > 0) {
+          app.log.info(`[api] F102 E-2: flushed ${flushed} dirty thread(s) to evidence index`);
+        }
+      } catch {
+        // best-effort
+      }
+    }, DIRTY_THREAD_FLUSH_INTERVAL_MS);
+    dirtyFlushTimer.unref();
+    app.addHook('onClose', async () => clearInterval(dirtyFlushTimer));
   }
 
   const priorTimelineListener = messageStore.onTimelineChanged;
@@ -1933,7 +1992,6 @@ async function initializeApi(
   const { createActorResolver } = await import('./infrastructure/scheduler/ActorResolver.js');
   const { getRoster } = await import('./config/cat-config-loader.js');
   const { loadDossierProfiles } = await import('@cat-cafe/shared/dossier');
-  const schedulerDb = memoryServices.store.getDb();
   const runLedger = new RunLedger(schedulerDb);
   const dossierProfiles = loadDossierProfiles(resolveActiveProjectRoot());
   const actorResolver = createActorResolver(getRoster, {
@@ -1965,32 +2023,101 @@ async function initializeApi(
   const schedulerDeliver = createDeliverFn({ messageStore, socketManager, persistedQueueDelivery });
   const { WorktreeNoticeService } = await import('./infrastructure/worktrees/WorktreeNoticeService.js');
   const { WorktreeNoticeStartGuard } = await import('./infrastructure/worktrees/WorktreeNoticeStartGuard.js');
-  const { managedWorktreeRepos } = await import('./infrastructure/worktrees/managed-worktree-repos.js');
-  const { createWorktreeRetentionFactory } = await import('./infrastructure/worktrees/plugin-worktree-retention.js');
+  const { deploymentWorktreeRepo, managedWorktreeRepos } = await import(
+    './infrastructure/worktrees/managed-worktree-repos.js'
+  );
+  const { createWorktreePolicyStore, createWorktreeRetentionFactory } = await import(
+    './infrastructure/worktrees/plugin-worktree-retention.js'
+  );
+  const { RedisPluginPrivateStorage } = await import('./domains/plugin/host-surface/plugin-private-storage.js');
+  const { createManagedTranscriptTrash } = await import('./domains/cats/services/stores/managed-transcript-trash.js');
+  const { createThreadStorageLifecycle } = await import('./domains/cats/services/stores/thread-storage-lifecycle.js');
+  const transcriptTrash = createManagedTranscriptTrash(transcriptDataDir, privateUserId);
+  const threadStorageLifecycle = redis
+    ? createThreadStorageLifecycle(threadStore, new RedisPluginPrivateStorage(redis, 'thread-storage-lifecycle:v1'), {
+        transcripts: transcriptTrash,
+        async guard(threadId, owner) {
+          const { getMultiMentionOrchestrator } = await import('./routes/callback-multi-mention-routes.js');
+          const guard = invocationTracker.guardDelete(threadId);
+          if (!guard.acquired) return undefined;
+          const [queued, running] = await Promise.all([
+            invocationQueue.listAllDurable(threadId),
+            invocationRecordStore.listRunningByThread(threadId, owner),
+          ]).catch((err: unknown) => {
+            guard.release();
+            throw err;
+          });
+          if (queued.length || running.length || getMultiMentionOrchestrator().hasActiveDispatches(threadId)) {
+            guard.release();
+            return undefined;
+          }
+          return guard.release;
+        },
+        onTrashed(thread, owner, operationId) {
+          recordThreadSoftDelete(
+            { socketManager: socketManager ?? undefined, guideSessionStore },
+            thread.id,
+            thread,
+            owner,
+            operationId,
+          );
+        },
+      })
+    : undefined;
+  const worktreePolicy = redis
+    ? createWorktreePolicyStore(new RedisPluginPrivateStorage(redis, 'worktree-governance:v1'))
+    : undefined;
+  let storageGovernanceEnabled = async (_capability: 'worktree-policy' | 'conversation-lifecycle') => false;
   const worktreeRepos = () => managedWorktreeRepos(privateUserId, repoRoot);
   const quarantineUserId =
     process.env.CAT_CAFE_WORKTREE_QUARANTINE_USER_ID?.trim() === privateUserId ? privateUserId : undefined;
-  const readWorktreeOwnerState = async (threadId: string, userId: string, repo: string) => {
+  const readWorktreeOwnerState = async (threadId: string, userId: string, repo: string, worktreePath?: string) => {
     if (userId !== privateUserId || !(await worktreeRepos()).includes(repo)) return null;
     const thread = await threadStore.get(threadId);
     if (!thread || thread.deletedAt || thread.createdBy !== userId) return null;
-    const [tasks, queued, runs] = await Promise.all([
+    const [tasks, queued, runs, active, deleted] = await Promise.all([
       taskStore.listByThread(threadId),
       invocationQueue.listAllDurable(threadId),
       invocationRecordStore.listRunningByThread(threadId, userId),
+      worktreePath ? threadStore.list(userId) : [],
+      worktreePath ? threadStore.listDeleted(userId) : [],
     ]);
     const working =
       tasks.some((task) => task.status !== 'done') ||
       queued.length > 0 ||
       runs.length > 0 ||
       invocationTracker.getActiveSlots(threadId).length > 0;
-    return { owned: true, pinned: thread.pinned ?? false, working };
+    const pathKey = (path: string) => (process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path));
+    const references = [...active, ...deleted].flatMap((other) =>
+      other.id === threadId ? [] : (other.threadMetadata?.worktrees ?? []),
+    );
+    let shared = worktreePath ? references.some((path) => pathKey(path) === pathKey(worktreePath)) : false;
+    if (worktreePath && !shared && references.length && process.platform === 'win32') {
+      const { realpath } = await import('node:fs/promises');
+      const paths = [...new Set([worktreePath, ...references])];
+      const [target, ...candidates] = await Promise.all(
+        paths.map((path) => realpath(path).then(pathKey, () => pathKey(path))),
+      );
+      shared = candidates.includes(target);
+    }
+    return { owned: true, pinned: thread.pinned ?? false, working, lastActiveAt: thread.lastActiveAt, shared };
   };
   const worktreeNotices = new WorktreeNoticeService({
     ownerUserId: privateUserId,
     quarantineUserId,
     repoRoots: worktreeRepos,
+    deploymentRepo: () => deploymentWorktreeRepo(repoRoot),
     readOwnerState: readWorktreeOwnerState,
+    isolationPolicy: async () => {
+      const policy = await worktreePolicy?.get(privateUserId);
+      if (policy?.revision == null) return undefined;
+      const active = await storageGovernanceEnabled('worktree-policy');
+      if (!active) return undefined;
+      return {
+        ...policy.value,
+        revision: policy.revision,
+      };
+    },
     repoRoot,
     scriptRoot: runtimeEntrypointRoot,
     getThread: async (id) => threadStore.get(id),
@@ -2037,12 +2164,8 @@ async function initializeApi(
   // so registry population must precede auto-dream bootstrap as well as AgentRouter construction.
   try {
     const templatePath = resolveRuntimeCatTemplatePath();
-    const catConfig = bootstrapDefaultCatCatalog(templatePath);
-    registerCatalogSnapshot(
-      toAllCatConfigs(catConfig),
-      () => loadResolvedCatConfig(templatePath, { persistMigrations: false }),
-      templatePath,
-    );
+    const catConfig = loadRuntimeCatConfig(templatePath);
+    registerCatalogSnapshot(toAllCatConfigs(catConfig), () => loadRuntimeCatConfig(templatePath), templatePath);
     app.log.info(`[api] CatRegistry initialized: ${catRegistry.getAllIds().join(', ')}`);
   } catch (err) {
     app.log.error(`[api] Failed to load cat catalog — .cat-cafe/cat-catalog.json is required: ${String(err)}`);
@@ -2269,6 +2392,7 @@ async function initializeApi(
 
   // ── F149 Phase C: ACP process pool registry (variantId → AcpProcessPool) ──
   const acpPoolRegistry: AcpPoolRegistry = new Map();
+  const declaredAcpPools = new Set<AcpPoolRegistry>();
   const sessionContractSettings = readSessionContractSettings(process.env);
   for (const warning of sessionContractSettings.warnings) app.log.warn(warning);
   const sessionImplementations = new SessionImplementationRegistry();
@@ -2299,8 +2423,8 @@ async function initializeApi(
             const service = await selectSessionAgentService<
               AgentService | undefined | Promise<AgentService | undefined>
             >(
-              resolveMemberSessionRef(
-                config.agentProvider,
+              resolveRuntimeMemberSessionRef(
+                config,
                 sessionContractSettings.bindings.get(id),
                 config.carrier === 'acp' ? getRegisteredAcpConfig(id, projectRoot)?.agentProvider : undefined,
               ),
@@ -2318,7 +2442,15 @@ async function initializeApi(
                     catId,
                     ref: sessionRef,
                     registry: sessionImplementations,
-                    metadata: { provider: config.provider ?? 'acp', model: getCatModel(id) },
+                    metadata: {
+                      provider: config.clientId === 'kimi' ? 'kimi' : (config.provider ?? 'acp'),
+                      model: getCatModel(id),
+                    },
+                    ...(config.clientId === 'kimi' &&
+                    config.carrier !== 'acp' &&
+                    sessionImplementationKey(sessionRef) === sessionImplementationKey(kimiAdapter)
+                      ? kimiNativeMemberPreparation(catId)
+                      : {}),
                     log: app.log,
                   });
                 registeredSessionServices.set(id, registered);
@@ -2374,12 +2506,20 @@ async function initializeApi(
                     // ── Provider-specific CLI paths (non-ACP) ──
                     case 'anthropic': {
                       if (config.carrier === 'sdk') {
-                        service = new ClaudeSdkAgentService({ catId });
+                        service = new ClaudeSdkAgentService({
+                          catId,
+                          projectOutput: (...args) => agentAccessClaudeOutput(...args),
+                        });
                       } else {
                         const { createClaudeAgentServiceForCanary } = await import(
                           './domains/cats/services/agents/providers/claude-carrier-factory.js'
                         );
-                        service = createClaudeAgentServiceForCanary(catId);
+                        service = createClaudeAgentServiceForCanary(
+                          catId,
+                          process.env,
+                          (...args) => agentAccessClaudeOutput(...args),
+                          (...args) => agentAccessClaudeBatch(...args),
+                        );
                       }
                       break;
                     }
@@ -2391,20 +2531,21 @@ async function initializeApi(
                         appServerHostPool,
                         carrierMode: config.carrier === 'app_server' ? 'app_server' : 'exec_json',
                         nativeRealtimeCompanionEnabled,
+                        planLaunch: (input) => agentAccessCodexExecLaunch(input),
+                        planAppServerThread: (input) => agentAccessCodexAppServerThread(input),
+                        planAppServerTurn: (input) => agentAccessCodexAppServerTurn(input),
+                        loadNotificationProjection: () => agentAccessCodexAppServerNotifications(),
                       });
                       break;
                     }
                     case 'google':
                       try {
-                        service = createGoogleAgentService(catId, config.agyProfile);
+                        service = createGoogleAgentService(catId, config.agyProfile, () => agentAccessAgyOutput());
                       } catch (error) {
                         if (!(error instanceof AgentServiceUnavailableError)) throw error;
                         agentRegistry.markUnavailable(id, error.reason);
                         return;
                       }
-                      break;
-                    case 'kimi':
-                      service = new KimiAgentService({ catId });
                       break;
                     case 'antigravity':
                       agentRegistry.markUnavailable(id, {
@@ -2414,13 +2555,24 @@ async function initializeApi(
                       });
                       return;
                     case 'opencode':
-                      service = new OpenCodeAgentService({ catId });
+                      // Deferred lambdas: the planners are created later in startup than
+                      // this registry sync runs, exactly like the Kimi case above.
+                      service = new OpenCodeAgentService({
+                        catId,
+                        planLaunch: (input) => agentAccessOpenCodeLaunch(input),
+                        planFinalizer: (input) => agentAccessOpenCodeFinalizer(input),
+                      });
                       break;
                     case 'catagent': {
                       const { CatAgentService } = await import(
                         './domains/cats/services/agents/providers/catagent/CatAgentService.js'
                       );
-                      service = new CatAgentService({ catId, projectRoot: findMonorepoRoot(), catConfig: config });
+                      service = new CatAgentService({
+                        catId,
+                        projectRoot: findMonorepoRoot(),
+                        catConfig: config,
+                        projectOutput: (...args) => agentAccessCatAgentOutput(...args),
+                      });
                       break;
                     }
                     case 'a2a': {
@@ -2433,7 +2585,11 @@ async function initializeApi(
                         app.log.warn(`[api] A2A cat "${id}" missing ${envKey} env var. It will not be routable.`);
                         return;
                       }
-                      service = new A2AAgentService({ catId, config: { url: a2aUrl } });
+                      service = new A2AAgentService({
+                        catId,
+                        config: { url: a2aUrl },
+                        runTurn: (input, submit) => agentAccessA2ARunner(input, submit),
+                      });
                       break;
                     }
                     default:
@@ -2471,7 +2627,15 @@ async function initializeApi(
       // before the first message — also bypasses Windows NTFS junction
       // issues that resolve by the time the user actually interacts (#802).
       const registeredCatIds = Object.keys(configs).filter((id) => agentRegistry.has(id));
-      if (warmPrompts) await warmL0Cache(registeredCatIds, app.log);
+      if (warmPrompts) {
+        const { captureInvocationL0Input } = await import(
+          './domains/cats/services/agents/providers/l0-input-capture.js'
+        );
+        const openingCapsule = await profileMemory.readOpeningCapsule(privateUserId);
+        await warmL0Cache(registeredCatIds, app.log, privateUserId, (catId, userId) =>
+          captureInvocationL0Input({ catId, catConfig: catRegistry.getOrThrow(catId).config, userId, openingCapsule }),
+        );
+      }
     });
   await syncAgentRegistry(catRegistry.getAllConfigs());
 
@@ -2481,10 +2645,12 @@ async function initializeApi(
       const { registerLunaCuration } = await import('./luna-curation-setup.js');
       await registerLunaCuration({
         app,
+        readOpeningCapsule: profileMemory.readOpeningCapsule,
         db: memoryServices.store.getDb(),
         runExclusive: (fn) => memoryServices.store.runExclusive(fn),
         projectRoot: resolveActiveProjectRoot(),
         ownerUserId: privateUserId,
+        summaryWriter: createSummaryWriter(memoryProvider, privateUserId, memoryServices.store),
         householdTimeZone: getCoCreatorConfig().timeZone ?? 'UTC',
         agentRegistry,
         taskRunner: taskRunnerV2,
@@ -2495,20 +2661,21 @@ async function initializeApi(
           const service = memoryServices.embeddingLifecycle.getService();
           const vectors = memoryServices.embeddingLifecycle.getVectorStore();
           if (!service?.isReady() || !vectors) return;
-          const { captureVectorSource, commitVectorSource } = await import('./domains/memory/vector-source-binding.js');
+          const { captureVectorSource } = await import('./domains/memory/vector-source-binding.js');
+          const { commitStoreVectors } = await import('./domains/memory/commit-store-vectors.js');
           const source = captureVectorSource(memoryServices.store.getDb(), 'documents', anchor);
           if (!source || source.text !== text) return;
           const model = structuredClone(service.getModelInfo());
           const [vector] = await service.embed([text]);
-          await memoryServices.store.runExclusive(() => {
-            if (
-              memoryServices.embeddingLifecycle.getService() !== service ||
-              memoryServices.embeddingLifecycle.getVectorStore() !== vectors ||
-              JSON.stringify(service.getModelInfo()) !== JSON.stringify(model)
-            )
-              return;
-            commitVectorSource(memoryServices.store.getDb(), vectors, source, vector, model);
-          });
+          await commitStoreVectors(
+            memoryServices.store,
+            model,
+            [{ source, vector, target: vectors }],
+            () =>
+              memoryServices.embeddingLifecycle.getService() === service &&
+              memoryServices.embeddingLifecycle.getVectorStore() === vectors &&
+              JSON.stringify(service.getModelInfo()) === JSON.stringify(model),
+          );
         },
       });
     } catch (error) {
@@ -2857,6 +3024,7 @@ async function initializeApi(
   const { createMemoryCueRuntime } = await import('./domains/memory/cue/createMemoryCueRuntime.js');
   const { createThreadRecallSource } = await import('./domains/memory/curation/create-thread-recall-runtime.js');
   const threadOverviewSource = createThreadRecallSource({
+    readOpeningCapsule: profileMemory.readOpeningCapsule,
     db: memoryServices.store.getDb(),
     projectRoot: resolveActiveProjectRoot(),
     ownerUserId: privateUserId,
@@ -2875,7 +3043,8 @@ async function initializeApi(
         epochs: contextEpochStore,
       }),
     },
-    matterMemoryService,
+    matterDiscovery: matterMemoryService,
+    readMatterDrill,
     ...(memoryServices.catalog && memoryServices.collectionStores
       ? {
           contextProjectDiscovery: {
@@ -2901,7 +3070,7 @@ async function initializeApi(
     handles: memoryCueHandles,
     evidenceStore: memoryServices.evidenceStore,
     messageStore,
-    eventStore: memoryServices.eventMemoryStore,
+    eventStore: eventMemoryStore,
     entityRegistry: new EntityRegistryStore(memoryServices.store.getDb()),
     ...(personMemoryRecallService ? { personRecall: personMemoryRecallService } : {}),
     tasteRepository,
@@ -2983,8 +3152,9 @@ async function initializeApi(
             owner.userId === userId,
         )
       )
-        return;
-      await cliExecutionOwnerService.terminateExact({ ...ref, executionId: ref.parentInvocationId, userId });
+        return false;
+      const result = await cliExecutionOwnerService.terminateExact({ ...ref, executionId: ref.parentInvocationId, userId });
+      return result.complete && (result.signaled > 0 || result.stopped);
     },
     onExecutionReleased: (threadId) => {
       queueProcessor.requestDrain(threadId);
@@ -3001,6 +3171,7 @@ async function initializeApi(
         ownerUserId: privateUserId,
         projectRoot: resolveActiveProjectRoot(),
         agents: agentRegistry,
+        sessionImplementations,
         threads: threadStore,
         messages: messageStore,
         readMessageTargets,
@@ -3012,6 +3183,10 @@ async function initializeApi(
     : undefined;
   // F337: a turn a machine sleep cut off is told apart from a provider failure and continued after the lid opens.
   const hostSleepEvidence = createHostSleepEvidenceReader();
+  // Bound after plugin operations exist; lazy closure reads it per invocation.
+  let collectiveThreadBindings:
+    | import('./domains/plugin/host-surface/collective-thread-bindings.js').CollectiveThreadBindingReader
+    | undefined;
   // F337: set when the API's own SIGTERM arrives (often after its providers already died; see the probe below).
   const runtimeStop = { begun: false };
   // The launcher signals provider children before the API, so the stop record (written before any
@@ -3054,7 +3229,18 @@ async function initializeApi(
     messageSearchAnswerService,
     ownedWaitStatusReader,
     resolveTrustedImagePath: async (hmrId) => trustedImagePathResolver(hmrId),
-    resolveInvocationPluginMcpView: () => pluginRuntime.supervisor.resolveMemberMcpView(),
+    resolveInvocationPluginMcpView: async (context) => {
+      const view = await pluginRuntime.supervisor.resolveMemberMcpView();
+      if (!view || !context) return view;
+      // Thread-scoped plugins (Collective) must prove the current binding. A
+      // missing/unreadable projection stays absent, which narrows exposure.
+      const bindings = await collectiveThreadBindings?.read({
+        ownerUserId: context.userId,
+        catId: context.catId,
+        threadId: context.threadId,
+      });
+      return bindings ? { ...view, threadBindings: bindings } : view;
+    },
 
     agentRegistry,
     registry,
@@ -3084,6 +3270,7 @@ async function initializeApi(
     ...(agentPaneRegistry ? { agentPaneRegistry } : {}),
     packStore,
     evidenceStore: memoryServices.evidenceStore,
+    persistRecallEvents: async (...args) => memoryEventOutbox.enqueue({ kind: 'recall', arguments: args }),
     ...(proactiveMemoryNudgeService ? { proactiveMemoryNudgeService } : {}),
     ...(humanDispositionFeedbackContextService ? { humanDispositionFeedbackContextService } : {}),
     ...(toolUsageCounter ? { toolUsageCounter } : {}),
@@ -3112,11 +3299,12 @@ async function initializeApi(
     ),
     contextSourceAdmission: memoryCueRuntime.contextSourceAdmission,
     memoryCuePromptService: memoryCueRuntime.promptService,
-    matterMemoryService,
+    matterOpeningPrompt: (caller) => readMatterOpeningPrompt(memoryProvider, caller, matterMemoryService),
     profileCueOpportunitySource: memoryCueRuntime.profileOpportunitySource,
     eventCueOpportunitySource: memoryCueRuntime.eventOpportunitySource,
     threadOverviewOpportunitySource: memoryCueRuntime.threadOverviewOpportunitySource,
     profileRepository,
+    readOpeningCapsule: profileMemory.readOpeningCapsule,
     ...(writeOpportunityTerminalLedger ? { writeOpportunityTerminalLedger } : {}),
     ...(writeOpportunityDeliveryStore ? { writeOpportunityDeliveryStore } : {}),
   });
@@ -3524,9 +3712,10 @@ async function initializeApi(
       queueProcessor.hasActiveQueueProducer(threadId, userId, catId, executionId),
     reapStalePrestartReservations: (now) => queueProcessor.reapStalePrestartReservations(now),
     listRunningRecords: () => invocationRecordStore.listRunningForRecovery(),
-    reconcileZombie: (zombie) =>
+    reconcileZombie: (zombie, canConvergeQueue) =>
       reconcileZombies([zombie], {
         invocationRecordStore,
+        canConvergeQueue,
         taskProgressStore,
         ...(ballCustodyIngest ? { ballCustody: ballCustodyIngest } : {}),
         log: app.log,
@@ -3568,64 +3757,30 @@ async function initializeApi(
     invocationQueue,
     sessionContinuationCoordinator,
     holdBallCancelDeps: { dynamicTaskStore, taskRunner: taskRunnerV2, messageStore, socketManager },
-    // F192 Phase G AC-G12 / F227 归一: magic word → Event Memory (single truth
-    // source) + a lightweight episode ref for F192's a2 projection.
-    onMagicWordDetected: (
+    // Admit the committed message coordinates before trying the memory writer.
+    onMagicWordDetected: async (
       hits: Array<{ word: string }>,
       threadId: string,
       catId: string | null,
       messageId: string,
       ownerUserId: string,
-      messageExcerpt?: string,
     ) => {
       for (const hit of hits) {
-        // 1) Write the full event FIRST. LL-048 / 砚砚: user-visible data — never
-        //    silently swallow. On failure, dead-letter for replay (最终不丢);
-        //    must not block message processing.
-        const record: EventMemoryRecord = {
-          type: hit.word,
-          trigger: 'human_brake',
-          cat: catId ?? 'unknown',
-          threadId,
-          messageId,
-          timestamp: Date.now(),
-          summary: messageExcerpt ?? hit.word,
-          cognitiveTransition: 'user_brake',
-          relatedHarness: null,
-          confidence: 'high',
-        };
-        let eventId: string;
-        try {
-          const marked = memoryServices.eventMemoryStore.markEvent(record, ownerUserId);
-          if (marked.suppressed) continue;
-          eventId = marked.event.eventId;
-        } catch (err) {
-          // P1-3 (砚砚): dead-letter so the event is recoverable, not lost.
-          try {
-            memoryServices.eventMemoryStore.appendDeadLetter(record, ownerUserId, String(err));
-          } catch (dlErr) {
-            app.log.error({ dlErr, threadId, word: hit.word }, '[F227] dead-letter append ALSO failed');
-          }
-          app.log.error(
-            { err, threadId, word: hit.word },
-            '[F227] Event Memory write failed — dead-lettered for replay',
-          );
-          continue; // no orphan episode ref without a backing event
-        }
-        // 2) Episode ref = projection convenience for F192 a2 (secondary, best-effort).
-        try {
-          appendMagicWordRefToEpisode(taskOutcomeStore, {
-            eventId,
-            word: hit.word,
+        memoryEventOutbox.enqueue({
+          kind: 'magic_word',
+          owner: ownerUserId,
+          event: {
+            type: hit.word,
+            trigger: 'human_brake',
+            cat: catId ?? 'unknown',
             threadId,
-            catId: catId ?? 'unknown',
-          });
-        } catch (err) {
-          app.log.error(
-            { err, threadId, eventId },
-            '[F227] episode magic_word_ref append failed (event already persisted)',
-          );
-        }
+            messageId,
+            timestamp: Date.now(),
+            cognitiveTransition: 'user_brake',
+            relatedHarness: null,
+            confidence: 'high',
+          },
+        });
       }
     },
   };
@@ -3656,6 +3811,7 @@ async function initializeApi(
     controlReceipts: () => contentControlReceipts,
     threadStore,
     invocationQueue,
+    ordinaryTaskHandoffs,
     queueProcessor,
     invocationTracker,
     resolveCarrierCapability: (catId) => router.freshnessCarrierCapability(catId),
@@ -3708,9 +3864,29 @@ async function initializeApi(
     | import('./domains/collaborative-content/asset-canon/member-service.js').MemberCanonService
     | undefined;
   await app.register(catsRoutes, {
+    readOpeningCapsule: profileMemory.readOpeningCapsule,
     ...(redis ? { connectionCheckRedis: redis } : {}),
     resolvePluginMcpView: () => pluginRuntime.supervisor.resolveMemberMcpView(),
     memberAssets: () => memberCanonService,
+    agentRoleRead: (...args) => agentRoleRead(...args),
+    agentRoleWrite: (...args) => agentRoleWrite(...args),
+    nativeRuntimeDiscovery: (...args) => readLegacyNativeRuntimes(...args),
+    agentAccessDetection: (...args) => readAgentAccessDetection(...args),
+    readDshAdapterDesktop: (...args) => readDshAdapterDesktop(...args),
+    dshDesktopOnboardingOwned: () => dshDesktopOnboardingOwned(),
+    readAdapterModelCatalog: (...args) => pluginRuntime.agentAdapters.modelCatalog(...args),
+    runDshConnection: (config, cwd, preferences) => agentAccessDshConnection(config, cwd, preferences),
+    runtimeCatalog: {
+      modelCatalogGeneration: (kind) => agentAccessModelCatalogGeneration(kind),
+      discoverModelCatalog: (target) => agentAccessModelCatalog(target),
+    },
+    async resolveDshMemberConnectionClient() {
+      const { AGENT_ACCESS_PLUGIN_ID } = await import('@clowder-ai/agent-contract');
+      const instance = (await pluginRuntime.inventoryStore.readCurrentAuthority(AGENT_ACCESS_PLUGIN_ID))?.instance;
+      if (instance?.activationState === 'enabled' && instance.runtimeState === 'healthy') {
+        return (config) => new AgentAccessAcpRuntimeClient(config, agentAccessAcpProcess);
+      }
+    },
     addressedPlugins: () => router.addressedPlugins,
     resolveContextCapacitySnapshot: (catId) => router.contextCapacitySnapshot(catId),
     resolveCarrierCapability: (catId) => router.freshnessCarrierCapability(catId),
@@ -3731,10 +3907,10 @@ async function initializeApi(
       return reply.code(403).send({ error: 'Diagnostics disabled' });
     }
     const pools: Record<string, unknown> = {};
-    for (const [variantId, pool] of acpPoolRegistry) {
-      pools[variantId] = pool.getMetrics();
+    for (const registry of [acpPoolRegistry, ...declaredAcpPools]) {
+      for (const [variantId, pool] of registry) pools[variantId] = pool.getMetrics();
     }
-    return { pools, poolCount: acpPoolRegistry.size };
+    return { pools, poolCount: Object.keys(pools).length };
   });
 
   await app.register(quotaRoutes, {
@@ -3798,29 +3974,34 @@ async function initializeApi(
       lifecycle: tasteMemoryLifecycleStore,
       sourceReaders: { proposalStore: tasteProposalStore, threadStore, messageStore },
     },
-    eventSources: { store: memoryServices.eventMemoryStore, sourceReaders: eventMemorySourceReaders },
+    eventSources: { store: eventMemoryStore, sourceReaders: eventMemorySourceReaders },
   };
   await app.register(recallMetricsRoutes, {
     evidenceDb: memoryServices.store.getDb(),
+    readAnchors: memoryProvider.readRecallAnchors.bind(memoryProvider),
+    refreshAnchors: memoryProvider.refreshRecallAnchors.bind(memoryProvider),
     messageStore,
     threadStore,
     ...(personMemoryStore ? { personMemoryStore } : {}),
     cueSourceReader: memoryCueRuntime.sourceReader,
-    profileMemoryStore: profileMemoryLifecycleStore,
+    profileMemoryStore: profileMemory,
     ...recallOwnerMessageSources,
+    readDocumentCandidate: (anchor, userId) => memoryProvider.readRecallCandidate(anchor, userId),
   });
   const { memoryCueInvocationReadRoutes } = await import('./routes/memory-cue-invocation-read.js');
   const { memoryMatterRoutes } = await import('./routes/memory-matter-routes.js');
-  await app.register(memoryMatterRoutes, { service: matterMemoryService });
+  await app.register(memoryMatterRoutes, { provider: matterRouteProvider });
+  const readInvocationCues = memoryProvider.readInvocationCues.bind(memoryProvider);
   await app.register(memoryCueInvocationReadRoutes, {
-    matterMemoryService,
+    readMatterReceipt,
+    readInvocationCues,
     evidenceDb: memoryServices.store.getDb(),
     threadStore,
     invocationRecordStore,
     turnExecutionStore,
   });
   const { memoryCueSourceSummaryRoutes } = await import('./routes/memory-cue-source-summary.js');
-  await app.register(memoryCueSourceSummaryRoutes, { evidenceDb: memoryServices.store.getDb(), matterMemoryService });
+  await app.register(memoryCueSourceSummaryRoutes, { evidenceDb: memoryServices.store.getDb(), projectMatter });
   const { tasteObservatoryRoutes } = await import('./routes/taste-observatory.js');
   await app.register(tasteObservatoryRoutes, {
     evidenceDb: memoryServices.store.getDb(),
@@ -3842,11 +4023,22 @@ async function initializeApi(
     tasteMemoryLifecycleStore,
   );
   const { tasteBrowseRoutes } = await import('./routes/taste-browse.js');
+  const { createTasteBrowseProvider } = await import('./domains/plugin/host-surface/memory/taste-browse-provider.js');
+  const tasteBrowse = createTasteBrowseProvider(memoryProvider, {
+    repository: tasteRepository,
+    lifecycle: tasteMemoryLifecycleStore,
+  });
   await app.register(tasteBrowseRoutes, {
     ownerUserId: privateUserId,
-    tasteRepository,
+    browse: tasteBrowse,
+    readPublicationSource: async () => {
+      if (!memoryProvider.isReady() && !memoryProvider.canUseHostMemory()) throw new Error('Memory plugin unavailable');
+      const workTree = await probeGitWorkTree(tasteProjectRoot);
+      if (workTree === 'not-git') return 'no_git';
+      if (workTree !== 'git') throw new Error('Taste Git worktree unavailable');
+      return (await tasteRepository.publishedSnapshot()) ? 'published' : 'not_published';
+    },
     proposalStore: tasteProposalStore,
-    lifecycleStore: tasteMemoryLifecycleStore,
     lifecycleService: tasteMemoryLifecycleService,
     threadStore,
     messageStore,
@@ -3865,15 +4057,14 @@ async function initializeApi(
   });
   await app.register(entityMemoryOwnerRoutes, {
     ownerUserId: privateUserId,
-    store: entityMemoryLifecycleStore,
+    store: entityMemory,
     lifecycle: entityMemoryLifecycleService,
     proposalStore: entityProposalStore,
     sourceReaders: entityMemorySourceReaders,
   });
   await app.register(profileMemoryOwnerRoutes, {
-    evidenceDb: memoryServices.store.getDb(),
     ownerUserId: privateUserId,
-    store: profileMemoryLifecycleStore,
+    store: profileMemory,
     lifecycle: profileMemoryLifecycleService,
     proposalStore: profileUpdateProposalStore,
     sourceReaders: profileMemorySourceReaders,
@@ -4099,6 +4290,30 @@ async function initializeApi(
   const { TaskOutcomeEpisodeStore } = await import('./infrastructure/harness-eval/task-outcome/task-outcome-store.js');
   const taskOutcomeDbPath = process.env.TASK_OUTCOME_DB ?? resolve(repoRoot, 'task-outcome-episodes.sqlite');
   const taskOutcomeStore = new TaskOutcomeEpisodeStore(taskOutcomeDbPath);
+  memoryEventOutbox.start(async (intent) => {
+    if (intent.kind === 'recall') return memoryProvider.persistRecallEvents(...intent.arguments);
+    const { event, owner } = intent;
+    const message = await messageStore.getById(event.messageId);
+    if (
+      !message ||
+      message.threadId !== event.threadId ||
+      message.userId !== owner ||
+      message.deletedAt ||
+      message._tombstone ||
+      message.recall
+    )
+      return;
+    const summary = message.content.length > 200 ? `${message.content.slice(0, 200)}…` : message.content;
+    const marked = await eventMemoryStore.markEvent({ ...event, summary }, owner);
+    if (!marked.suppressed) {
+      appendMagicWordRefToEpisode(taskOutcomeStore, {
+        eventId: marked.event.eventId,
+        word: event.type,
+        threadId: event.threadId,
+        catId: event.cat,
+      });
+    }
+  });
 
   // F192 Phase H 收尾 PR-2 (砚砚 R1 P1 + Q5): capability-wakeup generator wires a real
   // CapabilityWakeupTrialProviderImpl with all 4 required ports (sessionStore /
@@ -4816,6 +5031,7 @@ async function initializeApi(
   const watcherPanelLedger = redis ? new RedisWatcherPanelLedger(redis) : new InMemoryWatcherPanelLedger();
   const { WatcherPanelRunner } = await import('./domains/concierge/watcher/panel/watcher-panel-runner.js');
   const watcherPanel = new WatcherPanelRunner({
+    readOpeningCapsule: profileMemory.readOpeningCapsule,
     userId: privateUserId,
     configs: conciergeConfigStoreShared,
     labels: labelStore,
@@ -5251,7 +5467,7 @@ async function initializeApi(
         }
       : {}),
     memoryCueDeps,
-    matterMemoryService,
+    matterRouteProvider,
     skillConsumptionDeps: {
       receipts: skillConsumptionReceipts,
       ...(requestReviewUseReceipts ? { requestReviewReceipts: requestReviewUseReceipts } : {}),
@@ -5268,6 +5484,7 @@ async function initializeApi(
       : {}),
     approvalIngress,
     profileRepository,
+    profileMemory,
     profileReadEvidenceDb: memoryServices.store.getDb(),
     agentRegistry,
     router,
@@ -5387,10 +5604,14 @@ async function initializeApi(
 
   await app.register(threadsRoutes, {
     threadStore,
+    archiveAvailable: async (userId) =>
+      userId === privateUserId &&
+      Boolean(threadStorageLifecycle) &&
+      (await storageGovernanceEnabled('conversation-lifecycle')),
+    ...(threadStorageLifecycle ? { threadStorageLifecycle, threadStorageLifecycleOwner: privateUserId } : {}),
     presenceSource: sidebarPresenceSource,
     messageStore,
     taskStore,
-    memoryStore,
     sessionChainStore,
     transcriptWriter,
     artifactWorkLineage: artifactWorkLineageHolder,
@@ -5463,6 +5684,10 @@ async function initializeApi(
   });
   // F231 Phase C: profile-update approve/reject (user-auth; locked critical section in service)
   registerProfileUpdateDecisionRoutes(app, {
+    approveCapsule: profileMemory.approveCapsule,
+    approveCorpus: profileMemory.approveCorpus,
+    approvePrimer: profileMemory.approvePrimer,
+    hostMemory: memoryProvider,
     store: profileUpdateProposalStore,
     lock: profileUpdateLock,
     repository: profileRepository,
@@ -5573,7 +5798,66 @@ async function initializeApi(
     {};
   const collectiveArtifactOwnerHolder: import('./domains/plugin/host-surface/collective-artifact-owner.js').CollectiveArtifactOwnerHolder =
     {};
+  const [codexV2, claudeV2, { createOpenCodeV2CanaryTransport }] = await Promise.all([
+    import('./domains/plugin/declared/agent-adapter-native/agent-adapter-codex-v2-canary.js'),
+    import('./domains/plugin/declared/agent-adapter-native/agent-adapter-claude-v2-canary.js'),
+    import('./domains/plugin/declared/agent-adapter-native/agent-adapter-opencode-v2-canary.js'),
+  ]);
+  const resolveCodexV2Transport = codexV2.createCodexV2CanaryTransport();
+  const cliRawArchiveDir = resolve(process.env.CLI_RAW_ARCHIVE_DIR ?? './data/cli-raw-archive');
+  const resolveClaudeV2Transport = claudeV2.createClaudeV2CanaryTransport(
+    [
+      'sha512-XJPSTnyDDEtLcdSkMgtWcVmb/haiS4urW2iwy4nE9HV0DAN6nHsYSkRHKL3ARLYk2nZPNu8k98ApNzK6vFgTdA==',
+      'sha512-cEaK6AtsX5jLbdq3CDcw6gd5464+Tai9unlk0l/5F88Cwcr97pOa47ZkeBzb92olJGCpWzHib7PKQk/g+KpcWQ==',
+      claudeV2.claudeV2NativeReadArchiveDigest,
+    ],
+    [
+      transcriptDataDir,
+      cliRawArchiveDir,
+      LOG_DIR_PATH,
+      resolve(process.env.AUDIT_LOG_DIR ?? './data/audit-logs'),
+      getDefaultUploadDir(process.env.UPLOAD_DIR),
+      evidenceDbPath,
+      memoryData.eventDbPath,
+      memoryData.globalDbPath,
+    ].filter((path): path is string => Boolean(path && path !== ':memory:')),
+  );
+  const resolveOpenCodeV2Transport = createOpenCodeV2CanaryTransport();
   const pluginRuntime = cloudConversations.createRuntime({
+    resolveAgentAdapterV2Transport: (...args) =>
+      resolveCodexV2Transport(...args) ?? resolveClaudeV2Transport(...args) ?? resolveOpenCodeV2Transport(...args),
+    memory: {
+      provider: memoryProvider,
+      evidenceDbPath,
+      kvBacking: memoryKvBacking,
+      data: {
+        ...memoryData,
+        tasteProjectRoot,
+        tasteOwnerUserId: privateUserId,
+        tastePublisherName: `${deploymentDefaults.brand.name} Taste Publisher`,
+        projectIndex: {
+          docsRoot,
+          ownerUserId: privateUserId,
+          publishedRoot: publishedProjectRoot,
+          transcriptDataDir,
+          excludes: memoryServices.projectIndexExcludes,
+          onIndexed: () => {
+            void memoryServices.embeddingLifecycle.catchUpAfterReady().catch((error) => {
+              app.log.warn({ err: error }, '[memory] published document vector catch-up pending');
+            });
+          },
+        },
+      },
+      ephemeral: process.env.MEMORY_STORE === '1',
+      onMatterChanged: (ownerUserId) => socketManager?.emitToUser(ownerUserId, 'memory_matter_changed', {}),
+      indexSources: makeMemoryIndexSources,
+      getSearchEmbedding: () =>
+        memoryServices.embeddingLifecycle.getMode() === 'on'
+          ? memoryServices.embeddingLifecycle.getService()
+          : undefined,
+    },
+    agentSessionImplementations: sessionImplementations,
+    ...(invocationRecordStore instanceof RedisInvocationRecordStore ? { invocationRecordStore } : {}),
     agentSessionProviders: (packages, configuration) =>
       declaredAgentSessionProviders({
         configuration,
@@ -5582,10 +5866,11 @@ async function initializeApi(
         packages,
         registry: sessionImplementations,
         services: registeredSessionServices,
-        createProvider: (declaration, { catId }) =>
+        poolDiagnostics: declaredAcpPools,
+        createProvider: (declaration, { catId, poolRegistry }) =>
           createRefreshingAcpSessionProvider({
             catId,
-            scope: acpPoolRegistry,
+            scope: poolRegistry,
             revision: () => sessionConfigurationRevision,
             createService: () => {
               const config = catRegistry.getAllConfigs()[catId];
@@ -5596,7 +5881,10 @@ async function initializeApi(
                 config,
                 effectiveModel: getCatModel(catId),
                 acpConfig: declaration.acp,
-                poolRegistry: acpPoolRegistry,
+                selectSessionModel: (session, model) => agentAccessAcpModelSelection(session, model),
+                createClient: (config, transport) =>
+                  new AgentAccessAcpRuntimeClient(config, agentAccessAcpProcess, transport),
+                poolRegistry,
                 log: app.log,
               });
             },
@@ -5806,7 +6094,38 @@ async function initializeApi(
       scriptRoot: runtimeEntrypointRoot,
       repoRoots: worktreeRepos,
       readOwnerState: readWorktreeOwnerState,
+      ...(worktreePolicy ? { policy: worktreePolicy, policyUserId: privateUserId } : {}),
     }),
+    conversationStorage: createConversationStorageSourceReader({
+      ownerUserId: privateUserId,
+      threads: threadStore,
+      messages: messageStore,
+      sessions: sessionChainStore,
+      transcriptDir: transcriptDataDir,
+      transcriptQuarantineDir: transcriptTrash.quarantineRoot,
+      ...(threadStorageLifecycle ? { retainedTranscriptPath: threadStorageLifecycle.retainedTranscriptPath } : {}),
+      uploadDir: getDefaultUploadDir(process.env.UPLOAD_DIR),
+      connectorMediaDir: getDefaultConnectorMediaDir(process.env.CONNECTOR_MEDIA_DIR),
+      dataDir: process.env.CAT_CAFE_DATA_DIR ?? join(resolveActiveProjectRoot(), '.cat-cafe'),
+      ...(process.env.CAT_CAFE_DESKTOP_STARTUP_ID && process.env.CAT_CAFE_RUNTIME_ROOT
+        ? { installationDir: join(process.env.CAT_CAFE_RUNTIME_ROOT, 'desktop-dist') }
+        : {}),
+      workspaceRoot: resolveActiveProjectRoot(),
+      logDir: LOG_DIR_PATH,
+      nativeHomes: configuredNativeStorageHomes(),
+      nativeHistoryRoot: join(homedir(), 'native-history'),
+      databasePaths: [
+        process.env.EVIDENCE_DB ?? resolve(repoRoot, 'evidence.sqlite'),
+        process.env.GLOBAL_KNOWLEDGE_DB ??
+          join(
+            process.env.CAT_CAFE_DATA_DIR ?? join(resolveActiveProjectRoot(), '.cat-cafe'),
+            'global_knowledge.sqlite',
+          ),
+      ],
+      cliArchiveDir: cliRawArchiveDir,
+      tempDir: conversationStorageTempDir(),
+    }),
+    ...(threadStorageLifecycle ? { threadStorageLifecycle } : {}),
     runtimeInfo: () => ({
       version: runtimeDeploymentRevision ?? 'unknown',
       platform: platform(),
@@ -5826,6 +6145,19 @@ async function initializeApi(
       },
     },
   });
+  storageGovernanceEnabled = async (capability) => {
+    const authority = await pluginRuntime.inventoryStore
+      .readCurrentAuthority('official.storage-governance')
+      .catch(() => undefined);
+    return Boolean(
+      authority?.instance.lifecycleState === 'installed' &&
+        authority.instance.activationState === 'enabled' &&
+        authority.instance.configReadiness === 'ready' &&
+        authority.packageRecord?.manifest?.contributions?.some(
+          (item) => item.type === 'webhook' && item.id === `storage-governance.${capability}`,
+        ),
+    );
+  };
   if (pluginRuntime.sharedExtension) {
     const { pluginSharedExtensionRoutes } = await import('./routes/plugin/plugin-shared-extension-routes.js');
     await app.register(pluginSharedExtensionRoutes, { service: pluginRuntime.sharedExtension });
@@ -5847,7 +6179,9 @@ async function initializeApi(
     const failures = results.filter((result) => result.status === 'rejected').map((result) => result.reason);
     if (failures.length) throw new AggregateError(failures, 'Initial plugin shutdown failed');
   });
-  const { OFFICIAL_BUNDLED_MANIFESTS } = await import('./domains/plugin/official-catalog.js');
+  const { OFFICIAL_BUNDLED_CATALOG_ENTRIES, OFFICIAL_BUNDLED_MANIFESTS } = await import(
+    './domains/plugin/official-catalog.js'
+  );
   const { createHostOfficialPluginCatalog } = await import('./domains/plugin/manager/host-official-catalog.js');
   const { GitMarketplaceRepository } = await import(
     './domains/plugin/manager/marketplace/git-marketplace-repository.js'
@@ -5948,6 +6282,10 @@ async function initializeApi(
     configuration: pluginManagerRuntime.configuration,
     invocation: pluginRuntime.supervisor,
   });
+  const { createCollectiveThreadBindingReader } = await import(
+    './domains/plugin/host-surface/collective-thread-bindings.js'
+  );
+  collectiveThreadBindings = createCollectiveThreadBindingReader(installedPluginOperations);
   const { createCollectiveAccountabilitySource } = await import(
     './routes/companion-collective-accountability-source.js'
   );
@@ -5997,6 +6335,7 @@ async function initializeApi(
     registry,
     threadStore,
     sources: { messageStore },
+    readCollectiveThreadBindings: (input) => collectiveThreadBindings?.read(input),
     apiBaseUrl: `http://127.0.0.1:${PORT}`,
     deploymentId: sharedMcpDeploymentId(`http://127.0.0.1:${PORT}`),
   });
@@ -6023,6 +6362,7 @@ async function initializeApi(
     runtime: pluginRuntime,
     managerRuntime: pluginManagerRuntime,
     catalog: pluginManagerCatalog,
+    bundledDefaults: OFFICIAL_BUNDLED_CATALOG_ENTRIES.filter((entry) => entry.catalogId === 'agent-access'),
     onFailure: (pluginId, error) => app.log.warn({ pluginId, err: error }, '[api] Initial plugin setup pending'),
   })
     .then((prepared) => prepared.activate())
@@ -6034,11 +6374,101 @@ async function initializeApi(
   const { pluginManagerUploadRoutes, registerPluginManagerRoutes } = await import('./routes/plugin-manager-routes.js');
   const { registerPluginMarketplaceRoutes } = await import('./routes/plugin-marketplace-routes.js');
   const { registerAgentClientLibraryRoutes } = await import('./routes/agent-client-library-routes.js');
+  const { createAgentAccessClaudeOutput } = await import('./domains/plugin/agent-access/claude.js');
+  const agentAccessClaudeOutput = createAgentAccessClaudeOutput(pluginRuntime.inventoryStore, pluginRuntime.supervisor);
+  const { createAgentAccessClaudeBatch } = await import('./domains/plugin/agent-access/claude-batch.js');
+  const agentAccessClaudeBatch = createAgentAccessClaudeBatch(pluginRuntime.inventoryStore, pluginRuntime.supervisor);
+  const { createAgentAccessCatAgentOutput } = await import('./domains/plugin/agent-access/catagent.js');
+  const { createAgentAccessAgyOutput } = await import('./domains/plugin/agent-access/agy.js');
+  const agentAccessAgyOutput = createAgentAccessAgyOutput(pluginRuntime.inventoryStore, pluginRuntime.supervisor);
+  const agentAccessCatAgentOutput = createAgentAccessCatAgentOutput(
+    pluginRuntime.inventoryStore,
+    pluginRuntime.supervisor,
+  );
+  const { createAgentAccessAcpModelSelection } = await import('./domains/plugin/agent-access/acp.js');
+  const { createAgentAccessAcpProcess } = await import('./domains/plugin/agent-access/acp-process.js');
+  const { AgentAccessAcpRuntimeClient } = await import('./domains/plugin/agent-access/acp-runtime-client.js');
+  const agentAccessAcpProcess = createAgentAccessAcpProcess(pluginRuntime.inventoryStore, pluginRuntime.supervisor);
+  const agentAccessAcpModelSelection = createAgentAccessAcpModelSelection(
+    pluginRuntime.inventoryStore,
+    pluginRuntime.supervisor,
+  );
+  const { createAgentAccessOpenCodeLaunchPlanner, createAgentAccessOpenCodeFinalizerPlanner } = await import(
+    './domains/plugin/agent-access/opencode.js'
+  );
+  const agentAccessOpenCodeLaunch = createAgentAccessOpenCodeLaunchPlanner(
+    pluginRuntime.inventoryStore,
+    pluginRuntime.supervisor,
+  );
+  const agentAccessOpenCodeFinalizer = createAgentAccessOpenCodeFinalizerPlanner(
+    pluginRuntime.inventoryStore,
+    pluginRuntime.supervisor,
+  );
+  const { createAgentAccessCodexExecLaunchPlanner } = await import('./domains/plugin/agent-access/codex.js');
+  const agentAccessCodexExecLaunch = createAgentAccessCodexExecLaunchPlanner(
+    pluginRuntime.inventoryStore,
+    pluginRuntime.supervisor,
+  );
+  const {
+    createAgentAccessCodexAppServerNotificationProjection,
+    createAgentAccessCodexAppServerThreadPlanner,
+    createAgentAccessCodexAppServerTurnPlanner,
+  } = await import('./domains/plugin/agent-access/codex-appserver.js');
+  const agentAccessCodexAppServerThread = createAgentAccessCodexAppServerThreadPlanner(
+    pluginRuntime.inventoryStore,
+    pluginRuntime.supervisor,
+  );
+  const agentAccessCodexAppServerTurn = createAgentAccessCodexAppServerTurnPlanner(
+    pluginRuntime.inventoryStore,
+    pluginRuntime.supervisor,
+  );
+  const agentAccessCodexAppServerNotifications = createAgentAccessCodexAppServerNotificationProjection(
+    pluginRuntime.inventoryStore,
+    pluginRuntime.supervisor,
+  );
+  const { createAgentAccessModelCatalogDiscovery, createAgentAccessModelCatalogGeneration } = await import(
+    './domains/plugin/agent-access/model-catalog.js'
+  );
+  const agentAccessModelCatalogGeneration = createAgentAccessModelCatalogGeneration(
+    pluginRuntime.inventoryStore,
+    pluginRuntime.agentAdaptersV2,
+  );
+  const agentAccessModelCatalog = createAgentAccessModelCatalogDiscovery(
+    pluginRuntime.inventoryStore,
+    pluginRuntime.supervisor,
+    pluginRuntime.agentAdaptersV2,
+  );
+  const { createAgentAccessA2ARunner } = await import('./domains/plugin/agent-access/a2a.js');
+  const agentAccessA2ARunner = createAgentAccessA2ARunner(pluginRuntime.inventoryStore, pluginRuntime.supervisor);
+  const { createAgentAccessDshConnectionTest } = await import('./domains/plugin/agent-access/dsh.js');
+  const agentAccessDshConnection = createAgentAccessDshConnectionTest(
+    pluginRuntime.inventoryStore,
+    pluginRuntime.supervisor,
+  );
+  const { createAgentRoleRead, createAgentRoleWrite, registerAgentAccessRoutes } = await import(
+    './routes/agent-access-routes.js'
+  );
+  const agentRoleRead = createAgentRoleRead(pluginRuntime.inventoryStore, pluginRuntime.supervisor);
+  const agentRoleWrite = createAgentRoleWrite(pluginRuntime.inventoryStore, pluginRuntime.supervisor, (command) =>
+    dshDesktopOnboardingOwned(command),
+  );
+  const {
+    readLegacyNativeRuntimes,
+    readDetection: readAgentAccessDetection,
+    readDshAdapterDesktop,
+    dshDesktopOnboardingOwned,
+  } = registerAgentAccessRoutes(app, {
+    inventory: pluginRuntime.inventoryStore,
+    runtime: pluginRuntime.supervisor,
+    agentAdapters: pluginRuntime.agentAdapters,
+  });
   registerAgentClientLibraryRoutes(app, {
     inventory: pluginRuntime.inventoryStore,
     packages: pluginRuntime.packages,
     registry: sessionImplementations,
+    agentAdaptersV2: pluginRuntime.agentAdaptersV2,
     configuration: pluginRuntime.configuration,
+    runtime: pluginRuntime.supervisor,
   });
   registerPluginMarketplaceRoutes(app, marketplaceSources);
   const { PluginManagerBindings } = await import('./domains/plugin/manager/plugin-manager-bindings.js');
@@ -6841,7 +7271,7 @@ async function initializeApi(
   let custodyOpportunityRuntime: InstanceType<typeof CustodyOpportunityRuntime> | null = null;
   try {
     custodyOpportunityRuntime = new CustodyOpportunityRuntime({
-      cohorts: new CustodyOpportunityCohortStore(memoryServices.store.getDb()),
+      cohorts: new CustodyOpportunityCohortStore(schedulerDb),
       messages: messageStore,
       tasks: taskStore,
       policyVersion: await custodyRecognitionPolicyVersion(repoRoot),
@@ -6925,24 +7355,20 @@ async function initializeApi(
   // F260 Phase A: entity proposal approve/reject (user-auth; one-shot pending→settled)
   registerEntityProposalDecisionRoutes(app, {
     store: entityProposalStore,
-    upsertEntities: (entities, context) => {
-      if (!memoryServices.evidenceStore.upsertEntities) {
-        throw new Error('F260: evidenceStore.upsertEntities not available — entity registration blocked');
-      }
-      return memoryServices.evidenceStore.upsertEntities(entities, context);
-    },
+    upsertEntities: (entities, context) =>
+      memoryServices.store.publishEntityApproval({
+        operation: 'entities',
+        entities,
+        context: context ?? { source: 'system' },
+      }),
     inspectEntityConflict: (incoming, viewerUserId) => {
       if (!memoryServices.evidenceStore.inspectEntityConflict) {
         throw new Error('F260: evidenceStore.inspectEntityConflict not available — conflict preview blocked');
       }
       return memoryServices.evidenceStore.inspectEntityConflict(incoming, viewerUserId);
     },
-    resolveEntityConflict: (incoming, resolution, context) => {
-      if (!memoryServices.evidenceStore.resolveEntityConflict) {
-        throw new Error('F260: evidenceStore.resolveEntityConflict not available — conflict resolution blocked');
-      }
-      return memoryServices.evidenceStore.resolveEntityConflict(incoming, resolution, context);
-    },
+    resolveEntityConflict: (incoming, resolution, context) =>
+      memoryServices.store.publishEntityApproval({ operation: 'resolve-entity', incoming, resolution, context }),
     socketManager,
   });
   // F260 Phase A: entity proposal callback route (cat-auth; cats reach it via cat_cafe_remember target entity)
@@ -6982,7 +7408,7 @@ async function initializeApi(
   });
   await app.register(callbackProposeEventMemoryCorrectionRoutes, {
     registry,
-    eventMemoryStore: memoryServices.eventMemoryStore,
+    eventMemoryStore,
     proposalStore: eventMemoryCorrectionProposalStore,
     approvalIngress,
     sourceReaders: eventMemorySourceReaders,
@@ -7102,6 +7528,8 @@ async function initializeApi(
   await app.register(tasksRoutes, {
     ordinaryTaskHandoffs,
     messageStore,
+    invocationQueue,
+    queueProcessor,
     taskStore,
     threadStore,
     socketManager,
@@ -7183,7 +7611,7 @@ async function initializeApi(
   const { buildCatIdentityAliases } = await import('./domains/story/content-sanitizer.js');
   const exportStore = new StoryExportStore(annotationDataDir); // shares data/stories/ root
   // Build identity alias map from breeds config for Class D redaction coverage
-  const exportCatConfig = bootstrapDefaultCatCatalog();
+  const exportCatConfig = loadRuntimeCatConfig();
   const catIdentityAliases = buildCatIdentityAliases(
     exportCatConfig.breeds.map((b) => ({
       catId: b.catId,
@@ -7290,6 +7718,7 @@ async function initializeApi(
   await app.register(projectsBootstrapRoutes, {
     stateManager: indexStateManager,
     bootstrapService: expeditionBootstrapService,
+    isMemoryReady: () => memoryProvider.canUseHostMemory() || memoryProvider.isReady(),
     socketManager: socketManager!,
     getFingerprint,
   });
@@ -7303,13 +7732,18 @@ async function initializeApi(
   await app.register(rulesRoutes);
   await app.register(promptInjectionRoutes);
   await app.register(promptInjectionManifestRoutes);
-  await app.register(promptInjectionPreviewRoutes);
+  await app.register(promptInjectionPreviewRoutes, { readOpeningCapsule: profileMemory.readOpeningCapsule });
   await app.register(servicesRoutes, {
     lifecycle: {
       autoStartEnabled: true,
       onServiceReady: async ({ service, operator, reason, configuredModel }) => {
         if (service.id !== 'embedding-model' || !memoryServices.indexBuilder) return;
         const activationMode = resolvedEmbedMode === 'shadow' ? 'shadow' : 'on';
+        if (!memoryProvider.canMaintainVectors() && !memoryProvider.canUseHostMemory()) {
+          pendingEmbeddingActivation = { mode: activationMode, rebuildLegacyModel: configuredModel };
+          return;
+        }
+        pendingEmbeddingActivation = undefined;
         const activation = await memoryServices.embeddingLifecycle.activate(activationMode, {
           rebuildLegacyModel: configuredModel,
         });
@@ -7345,6 +7779,7 @@ async function initializeApi(
       },
       onServiceUnavailable: ({ service, operator, reason }) => {
         if (service.id !== 'embedding-model') return;
+        pendingEmbeddingActivation = undefined;
         memoryServices.embeddingLifecycle.deactivate({ retainLegacy: true });
         appendServiceLog(service.id, `[${reason}] memory embedding dependencies deactivated\n`);
         app.log.info(
@@ -7355,7 +7790,17 @@ async function initializeApi(
     },
   });
   await app.register(featureDocDetailRoutes);
-  await app.register(accountsRoutes);
+  const { createAgentAccessCodexLoginDriver } = await import('./domains/plugin/agent-access/codex-login.js');
+  const { createAccountAdapterQuotaDispatch } = await import('./routes/accounts-kimi-quota.js');
+  await app.register(accountsRoutes, {
+    agentRoleWrite,
+    loginDriver: createAgentAccessCodexLoginDriver(pluginRuntime.inventoryStore, pluginRuntime.supervisor),
+    kimiQuotaDispatch: createAccountAdapterQuotaDispatch(
+      process.env.CAT_CAFE_DATA_DIR ?? join(homedir(), '.cat-cafe'),
+      'kimi',
+      pluginRuntime.agentAdapters.quota,
+    ),
+  });
   await app.register(claudeRescueRoutes);
   await app.register(auditRoutes, { threadStore });
   await app.register(capabilitiesRoutes, {
@@ -7449,7 +7894,20 @@ async function initializeApi(
   await app.register((await import('./routes/skills-drift.js')).skillsDriftRoutes);
   await app.register((await import('./routes/mcp-drift.js')).mcpDriftRoutes);
   await app.register((await import('./routes/drift.js')).unifiedDriftRoutes);
-  await app.register(memoryRoutes, { memoryStore, threadStore });
+  const { createMemoryRouteProvider } = await import('./routes/memory-route-provider.js');
+  const { ThreadKvOperations } = await import('@clowder-ai/plugin-memory-contract/thread-kv');
+  const { memoryKey } = await import('./domains/cats/services/stores/redis-keys/memory-keys.js');
+  const hostThreadMemory = new ThreadKvOperations({
+    get: (threadRef, key) => memoryKvBacking.get(memoryKey(threadRef), key),
+    list: (threadRef) => memoryKvBacking.list(memoryKey(threadRef)),
+    compareAndSet: (threadRef, expected, input) => memoryKvBacking.compareAndSet(memoryKey(threadRef), expected, input),
+    delete: (threadRef, key) => memoryKvBacking.delete(memoryKey(threadRef), key),
+  });
+  await app.register(memoryRoutes, {
+    memoryStore: createMemoryRouteProvider(memoryProvider, hostThreadMemory),
+    threadStore,
+    deploymentOwnerUserId: privateUserId,
+  });
 
   const resolveLocalCodexReader = (catId: string) => {
     const catConfig = catRegistry.tryGet(catId)?.config;
@@ -7473,7 +7931,21 @@ async function initializeApi(
       cwd: projectRoot,
     };
   };
-  const inspectLocalSession = async (catId: string, sessionId: string) => {
+  const captureLocalImportBinding = async (input: { catId: CatId; threadId: string; userId: string }) => {
+    const { captureImportedSessionBinding } = await import(
+      './domains/cats/services/agents/invocation/import-execution-boundary.js'
+    );
+    return captureImportedSessionBinding(router.getStrategyDeps().invocationDeps, {
+      ...input,
+      service: agentRegistry.get(input.catId),
+    });
+  };
+
+  const inspectLocalSession = async (
+    catId: string,
+    sessionId: string,
+    owner: { userId: string; threadId?: string },
+  ) => {
     const catConfig = catRegistry.tryGet(catId)?.config;
     if (!catConfig?.cli || catId === 'gpt-pro' || catConfig.provider === 'openai-chatgpt-pro')
       throw new Error('This member does not use a local command-line tool');
@@ -7492,6 +7964,36 @@ async function initializeApi(
       const metadata = await inspectClaudeLocalSession(sessionId);
       const { realpath } = await import('node:fs/promises');
       return { ...metadata, projectPath: await realpath(metadata.projectPath) };
+    }
+    if (
+      process.platform === 'win32' &&
+      catConfig.agentProvider === 'plugin:local.agent-codex-app-server-candidate/codex-app-server'
+    ) {
+      const [{ resolveCodexV2F322Gateway }, { inspectCodexV2LegacyLocalSession }] = await Promise.all([
+        import('./domains/plugin/declared/agent-adapter-native/agent-adapter-codex-v2-f322.js'),
+        import('./domains/plugin/declared/agent-adapter-native/agent-adapter-codex-v2-import.js'),
+      ]);
+      if (owner.threadId) {
+        const binding = await captureLocalImportBinding({
+          catId: catConfig.id,
+          userId: owner.userId,
+          threadId: owner.threadId,
+        });
+        return inspectCodexV2LegacyLocalSession(resolveCodexV2F322Gateway(binding, sessionId), sessionId);
+      }
+      const [{ resolveDefaultThreadWorkspace }, { freezeExecutionAccountBinding }] = await Promise.all([
+        import('./domains/cats/services/agents/invocation/default-thread-workspace.js'),
+        import('./domains/cats/services/agents/invocation/execution-account-binding.js'),
+      ]);
+      const workspace = await resolveDefaultThreadWorkspace();
+      if (!workspace.ok) throw new Error('Default workspace unavailable');
+      const frozen = freezeExecutionAccountBinding({
+        catId,
+        catConfig,
+        workspace: { workingDirectory: workspace.path, usesDefaultWorkspace: true },
+      });
+      const binding = { ...frozen, implementation: agentRegistry.get(catId).implementationSnapshot?.() };
+      return inspectCodexV2LegacyLocalSession(resolveCodexV2F322Gateway(binding, sessionId), sessionId);
     }
     const { service, ...configuration } = resolveLocalCodexReader(catId);
     if (!service.inspectLocalSession) throw new Error('This Codex member cannot inspect native sessions');
@@ -7532,14 +8034,33 @@ async function initializeApi(
   // Session chain (F24)
   await app.register(sessionChainRoutes, {
     inspectLocalSession,
-    resolveImportExecutionBoundary: async (input) => {
-      const { captureImportedSessionBoundary } = await import(
-        './domains/cats/services/agents/invocation/import-execution-boundary.js'
+    resolveImportExecutionBoundary: async (input, metadata) => {
+      const binding = await captureLocalImportBinding(input);
+      if (
+        process.platform === 'win32' &&
+        metadata.clientId === 'openai' &&
+        binding.catConfig?.agentProvider === 'plugin:local.agent-codex-app-server-candidate/codex-app-server'
+      ) {
+        const authority = await pluginRuntime.inventoryStore.readCurrentAuthority(codexV2.codexV2CanaryPluginId);
+        const digest = authority?.instance.packageDigest;
+        if (
+          authority?.instance.lifecycleState !== 'installed' ||
+          authority.instance.activationState !== 'enabled' ||
+          authority.instance.configReadiness !== 'ready' ||
+          (digest !== codexV2.codexV2ImportArchiveDigest && digest !== codexV2.codexV2OAuthArchiveDigest) ||
+          authority.packageRecord?.packageDigest !== digest
+        )
+          throw new Error('Update the Codex adapter before importing history');
+        const { prepareCodexV2F322Import } = await import(
+          './domains/plugin/declared/agent-adapter-native/agent-adapter-codex-v2-f322.js'
+        );
+        return prepareCodexV2F322Import(binding, metadata, () => agentRegistry.get(input.catId).implementationSnapshot?.());
+      }
+      if (process.platform !== 'win32' || metadata.clientId !== 'anthropic') return binding.hostExecutionBoundary;
+      const { prepareClaudeV2LocalImport } = await import(
+        './domains/plugin/declared/agent-adapter-native/agent-adapter-claude-v2-import.js'
       );
-      return captureImportedSessionBoundary(router.getStrategyDeps().invocationDeps, {
-        ...input,
-        service: agentRegistry.get(input.catId),
-      });
+      return prepareClaudeV2LocalImport(binding, metadata, () => agentRegistry.get(input.catId).implementationSnapshot?.());
     },
     listLocalSessions,
     sessionChainStore,
@@ -7557,6 +8078,7 @@ async function initializeApi(
   });
   const { nativeSessionControlRoutes } = await import('./routes/native-session-control-routes.js');
   await app.register(nativeSessionControlRoutes, {
+    readOpeningCapsule: profileMemory.readOpeningCapsule,
     enabled: process.env.CAT_CAFE_DEPLOYMENT_ID === 'alpha',
     sessionChainStore,
     threadStore,
@@ -7695,6 +8217,11 @@ async function initializeApi(
     publishedOwnerUserId: privateUserId,
     evidenceStore: memoryServices.evidenceStore,
     messageSearchService,
+    readIndexStatus: () =>
+      memoryProvider.canUseHostMemory()
+        ? Promise.resolve(readEmbeddedIndexStatus(memoryServices.evidenceStore))
+        : memoryProvider.readIndexStatus(memoryServices.store.getVectorGenerationTables().generationId, privateUserId),
+    isProjectIndexAvailable: () => memoryProvider.canUseHostMemory() || memoryProvider.hasProjectIndexWriter(),
     getEmbeddingService: () => memoryServices.embeddingLifecycle.getService(),
     getEmbeddingGenerationStatus: () => memoryServices.embeddingLifecycle.getGenerationStatus(),
     indexBuilder: memoryServices.indexBuilder,
@@ -7705,7 +8232,7 @@ async function initializeApi(
   });
   // F227: Event Memory query route (GET /api/memory/events)
   await app.register(eventsRoutes, {
-    eventMemoryStore: memoryServices.eventMemoryStore,
+    eventMemoryStore,
     readEvidenceDb: memoryServices.store.getDb(),
     lifecycleService: eventMemoryLifecycleService,
     correctionProposalStore: eventMemoryCorrectionProposalStore,
@@ -7800,20 +8327,29 @@ async function initializeApi(
       ownerUserId: privateUserId,
       catalog: memoryServices.catalog,
       stores: libraryStores,
-      searchSources: { tasteRepository, messageSearchService },
-      brakeSources: { eventMemoryStore: memoryServices.eventMemoryStore, threadStore, messageStore },
+      searchSources: {
+        tasteBrowse,
+        messageSearchService,
+        searchProjectDocuments: (input, userId, signal) => memoryProvider.searchDocuments(input, userId, signal),
+      },
+      brakeSources: { eventMemoryStore, threadStore, messageStore },
       recallSources: {
         ...recallOwnerMessageSources,
+        readDocumentCandidate: (anchor) => memoryProvider.readRecallCandidate(anchor, privateUserId),
+        readInvocationCues,
         threadStore,
         messageStore,
         invocationRecordStore,
         turnExecutionStore,
         ...(personMemoryStore ? { personMemoryStore } : {}),
         cueSourceReader: memoryCueRuntime.sourceReader,
-        profileMemoryStore: profileMemoryLifecycleStore,
+        profileMemoryStore: profileMemory,
       },
       evidenceDb: memoryServices.store.getDb(),
       markerQueue: memoryServices.markerQueue,
+      readRecallStats: (input) => memoryProvider.readRecallStats(input, privateUserId),
+      readRecallTimeline: (input) => memoryProvider.readRecallTimeline(input, privateUserId),
+      readRecallEvent: (input) => memoryProvider.readRecallEvent(input, privateUserId),
       repoRoot,
       docsRoot,
     });
@@ -7831,7 +8367,7 @@ async function initializeApi(
       // F188 Phase F AC-F9: pass redis for tool-usage-metrics endpoint (砚砚 review P1-2)
       ...(redisClient ? { redis: redisClient } : {}),
       // AC-H1 P1 R3: runtime exclude updates for parent IndexBuilder
-      indexBuilder: memoryServices.indexBuilder as import('./domains/memory/IndexBuilder.js').IndexBuilder | undefined,
+      indexBuilder: memoryServices.indexBuilder,
       parentRoot: docsRoot,
     });
   }

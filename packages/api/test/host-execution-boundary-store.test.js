@@ -74,6 +74,33 @@ for (const backend of ['memory', 'redis']) {
     assert.deepEqual((await store.get(record.id)).hostExecutionBoundary, boundary);
   });
 
+  test(`${backend}: imported origin publishes only for the current owner and native ID`, options, async (t) => {
+    const store = create(t);
+    const record = await store.create(input);
+    await store.bindHostExecutionBoundary(record.id, undefined, boundary);
+    await store.bindCliSessionId(record.id, 'native-1');
+    const externalImport = {
+      cliSessionId: 'native-1',
+      clientId: 'openai',
+      firstPrompt: 'Synthetic imported history',
+      projectPath: '/imported-project',
+      lastActivityAt: 1,
+      importedAt: 2,
+    };
+
+    assert.equal(await store.bindHostExecutionBoundary(record.id, 'native-2', boundary, externalImport), null);
+    assert.equal((await store.get(record.id)).externalImport, undefined);
+    const ready = await store.bindHostExecutionBoundary(record.id, 'native-1', boundary, externalImport);
+    assert.deepEqual(ready.externalImport, externalImport);
+    assert.equal(ready.workingDirectory, '/imported-project');
+    await store.create(input);
+    assert.equal(
+      await store.bindHostExecutionBoundary(record.id, 'native-1', boundary, { ...externalImport, importedAt: 3 }),
+      null,
+    );
+    assert.deepEqual((await store.get(record.id)).externalImport, externalImport);
+  });
+
   test(`${backend}: one-shot scoped executions cannot acquire an ordinary resume binding`, options, async (t) => {
     const store = create(t);
     const record = await store.create({

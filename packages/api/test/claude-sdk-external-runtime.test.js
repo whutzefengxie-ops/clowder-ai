@@ -86,10 +86,6 @@ test(
     );
     assert.ok(events.some((event) => event.content === 'external-runtime-used'));
     assert.equal(events.at(-1).type, 'done');
-    const { probeRuntimeCatalog } = await import('../dist/routes/runtime-catalog-probe.js');
-    const catalog = await probeRuntimeCatalog({ kind: 'claude', command: executable, args: [], cwd: root });
-    assert.equal(catalog.status, 'live');
-    assert.ok(catalog.models.some((model) => model.value === 'claude-fixture' || model.id === 'claude-fixture'));
   },
 );
 

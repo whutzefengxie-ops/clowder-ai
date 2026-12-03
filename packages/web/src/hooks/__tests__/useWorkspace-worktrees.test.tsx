@@ -134,6 +134,32 @@ describe('useWorkspace worktree refresh', () => {
     expect(treeAndFileCalls.some((url) => url.includes('worktreeId=230809_cat-cafe'))).toBe(true);
   });
 
+  it('distinguishes a failed subtree read from a successful empty directory', async () => {
+    let workspace!: ReturnType<typeof useWorkspace>;
+    function SubtreeHost() {
+      workspace = useWorkspace({ loadRoots: false, loadContent: false });
+      return React.createElement('div');
+    }
+    await act(async () => root.render(React.createElement(SubtreeHost)));
+    await act(async () => {
+      apiFetchMock.mockResolvedValueOnce(Response.json({ tree: [{ name: 'deep', path: 'deep', type: 'directory' }] }));
+      await workspace.fetchTree();
+    });
+    await act(async () => {
+      apiFetchMock.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+      await expect(workspace.fetchSubtree('deep')).resolves.toBe(false);
+      apiFetchMock.mockRejectedValueOnce(new Error('Timed out'));
+      await expect(workspace.fetchSubtree('deep')).resolves.toBe(false);
+    });
+    expect(workspace.error).toBeNull();
+    expect(workspace.tree[0]?.children).toBeUndefined();
+    await act(async () => {
+      apiFetchMock.mockResolvedValueOnce(Response.json({ tree: [] }));
+      await expect(workspace.fetchSubtree('deep')).resolves.toBe(true);
+    });
+    expect(workspace.tree[0]?.children).toEqual([]);
+  });
+
   it('recognizes a discovered durable owner without weakening its read coordinate', async () => {
     const rootIdentity = `f063_root_v1_${'a'.repeat(64)}`;
     useChatStore.setState({ workspaceWorktreeId: rootIdentity });
@@ -167,6 +193,85 @@ describe('useWorkspace worktree refresh', () => {
     expect(useChatStore.getState().workspaceWorktreeId).toBe(rootIdentity);
     expect(useChatStore.getState().workspaceOpenFilePath).toBe('docs/study.md');
     expect(useChatStore.getState().workspaceOpenTabs).toEqual(['docs/study.md']);
+  });
+
+  it('offers the listed conversation project after the restored root returns 404', async () => {
+    const oldId = `f063_root_v1_${'a'.repeat(64)}`;
+    const currentId = `f063_root_v1_${'b'.repeat(64)}`;
+    const projectPath = 'E:\\fixture\\project';
+    const project = {
+      id: '230809_project',
+      rootIdentity: currentId,
+      root: projectPath,
+      resolvedRoot: projectPath,
+      branch: 'exported',
+      head: 'nogit',
+    };
+    useChatStore.setState({ workspaceWorktreeId: oldId });
+    apiFetchMock.mockImplementation(async (url) => {
+      if (String(url).startsWith('/api/workspace/worktrees'))
+        return new Response(JSON.stringify({ worktrees: [project] }));
+      if (String(url).includes(oldId)) return new Response(null, { status: 404 });
+      if (String(url).includes(project.id))
+        return new Response(JSON.stringify({ tree: [{ name: 'sample.xlsx', path: 'sample.xlsx', type: 'file' }] }));
+      throw new Error('Unexpected request');
+    });
+    function ProjectFiles() {
+      const workspace = useWorkspace({ projectPath });
+      return React.createElement('div', null, workspace.projectRootRecovery?.id ?? workspace.tree[0]?.name);
+    }
+    await act(async () => root.render(React.createElement(ProjectFiles)));
+    await flushEffects();
+
+    expect(container.textContent).toBe(project.id);
+    expect(useChatStore.getState().workspaceWorktreeId).toBe(oldId);
+    expect(useChatStore.getState().workspaceOpenTabs).toEqual(['docs/study.md']);
+    expect(apiFetchMock.mock.calls[0][0]).toBe(
+      '/api/workspace/worktrees?' + new URLSearchParams({ repoRoot: projectPath }),
+    );
+    expect(apiFetchMock.mock.calls.some(([url]) => String(url).includes(project.id))).toBe(false);
+
+    act(() => useChatStore.getState().setWorkspaceWorktreeId(project.id));
+    await flushEffects();
+    expect(container.textContent).toBe('sample.xlsx');
+    expect(useChatStore.getState().workspaceOpenFilePath).toBeNull();
+    expect(useChatStore.getState().workspaceOpenTabs).toEqual([]);
+  });
+
+  it.each([
+    ['no exact project path', ['E:\\fixture\\another-project']],
+    ['ambiguous project path', ['E:\\fixture\\project', 'E:\\fixture\\project']],
+  ] as const)('keeps the prior file and root when recovery has %s', async (_scenario, roots) => {
+    const oldId = `f063_root_v1_${'a'.repeat(64)}`;
+    useChatStore.setState({ workspaceWorktreeId: oldId });
+    const worktrees = roots.map((root, index) => ({
+      id: `project-${index}`,
+      rootIdentity: `f063_root_v1_${String(index).repeat(64)}`,
+      root,
+      resolvedRoot: root,
+      branch: 'exported',
+      head: 'nogit',
+    }));
+    apiFetchMock.mockImplementation(async (url) =>
+      String(url).startsWith('/api/workspace/worktrees')
+        ? new Response(JSON.stringify({ worktrees }))
+        : new Response(null, { status: 404 }),
+    );
+    function ProjectFiles() {
+      const workspace = useWorkspace({ projectPath: 'E:\\fixture\\project' });
+      return React.createElement('div', null, workspace.projectRootRecovery?.id ?? 'no recovery');
+    }
+    await act(async () => root.render(React.createElement(ProjectFiles)));
+    await flushEffects();
+
+    expect(container.textContent).toBe('no recovery');
+    expect(useChatStore.getState().workspaceWorktreeId).toBe(oldId);
+    expect(useChatStore.getState().workspaceOpenFilePath).toBe('docs/study.md');
+    expect(useChatStore.getState().workspaceOpenTabs).toEqual(['docs/study.md']);
+    const treeCalls = apiFetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/workspace/tree'));
+    expect(treeCalls.map(([url]) => String(url))).toEqual([
+      '/api/workspace/tree?' + new URLSearchParams({ worktreeId: oldId, depth: '3' }),
+    ]);
   });
 
   it('automatically selects the worktree matching the current project when there is no current selection', async () => {

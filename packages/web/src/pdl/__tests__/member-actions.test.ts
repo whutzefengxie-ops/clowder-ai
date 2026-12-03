@@ -5,12 +5,12 @@ import { primeCoCreatorConfigCache } from '@/hooks/useCoCreatorConfig';
 import { apiFetch } from '@/utils/api-client';
 import {
   createNativeMember,
+  detectNativeMembers,
   type MemberSaveUpdate,
   pickMemberTemplate,
   readMemberClientSettings,
   readMemberRuntimeModels,
   readMemberSettings,
-  readNativeMembers,
   removeMember,
   runMemberProviderSetup,
   saveMember,
@@ -76,11 +76,21 @@ const template = {
 let writes: { path: string; body: Record<string, unknown> }[], rejectWrite: boolean;
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(refreshCatsNow).mockResolvedValue({ cats, fromApi: true });
   sessionStorage.clear();
   writes = [];
   rejectWrite = false;
   vi.mocked(apiFetch).mockImplementation(async (path, init) => {
     const url = String(path);
+    if (url === '/api/agent-access/v1/detect') return Response.json({ readiness: { state: 'ready' }, candidates: [] });
+    if (url === '/api/agent-access/v1/clients')
+      return Response.json({
+        clients: [
+          { id: 'openai', label: 'Codex' },
+          { id: 'google', label: 'Google / AGY Native' },
+          { id: 'acp', label: 'ACP Client' },
+        ],
+      });
     if (init?.method && init.method !== 'GET') {
       const body = JSON.parse(String(init.body));
       writes.push({ path: url, body });
@@ -94,7 +104,6 @@ beforeEach(() => {
     if (url === '/api/cats') return Response.json({ cats });
     if (url === '/api/cat-templates') return Response.json({ templates: [template] });
     if (url === '/api/config/session-strategy') return Response.json({ cats: [] });
-    if (url === '/api/cats/native-runtimes') return Response.json({ runtimes: [] });
     if (url === '/api/agent-providers') return Response.json({ libraries: [] });
     if (url === '/api/config')
       return Response.json({
@@ -152,11 +161,12 @@ it('projects actual strategy capability and native launch choices without turnin
           },
         ],
       });
-    if (path === '/api/cats/native-runtimes')
+    if (path === '/api/agent-access/v1/detect')
       return Response.json({
-        runtimes: [
+        readiness: { state: 'ready' },
+        candidates: [
           {
-            id: 'dsh',
+            id: 'dsh-desktop',
             label: 'DSH',
             clientId: 'acp',
             installed: true,
@@ -175,12 +185,95 @@ it('projects actual strategy capability and native launch choices without turnin
     form: { strategy: 'hybrid', maxCompressions: '3', revision: 'strategy-4', executionStatus: { status: 'degraded' } },
   });
   expect(value.runtimes.find((runtime) => runtime.id === 'dsh')).toMatchObject({
+    discoveredId: 'dsh-desktop',
     readiness: { status: 'unknown' },
     form: {
       configurationSource: 'native_tool',
       acpCommand: '/tools/dsh',
       acpStartupArgs: '--profile "work profile" acp',
     },
+  });
+});
+
+it('reads the current member catalog when opening settings, including externally added DSH members', async () => {
+  vi.mocked(refreshCatsNow).mockResolvedValueOnce({
+    fromApi: true,
+    cats: [
+      ...cats,
+      {
+        ...cats[0],
+        id: 'new-dsh',
+        clientId: 'acp',
+        carrier: 'acp',
+        acp: {
+          command: 'G:\\DeepSeek Harness\\resources\\runtime\\cli\\bin\\dsh.cmd',
+          startupArgs: ['--profile', 'acp'],
+        },
+      },
+    ],
+  });
+  const settings = await readMemberSettings();
+  expect(refreshCatsNow).toHaveBeenCalledOnce();
+  expect(settings.dshMembers).toEqual(['new-dsh']);
+});
+
+it.each([
+  { provider: 'plugin:other/tool', command: 'C:/DSH/resources/runtime/cli/bin/dsh.cmd', canSave: true },
+  { provider: 'plugin:official.agent-dsh/dsh', command: '/custom/desktop/dsh.cmd', canSave: false },
+])('edits and reopens the saved model using its own provider ($provider)', async ({ provider, command, canSave }) => {
+  const cat = {
+    ...cats[0],
+    clientId: 'acp',
+    carrier: 'acp' as const,
+    configurationSource: 'native_tool' as const,
+    accountRef: '',
+    agentProvider: provider,
+    acp: { command, startupArgs: ['--profile', 'acp'] },
+    defaultModel: 'old-model',
+  };
+  const newModel = 'new-model';
+  const native = {
+    id: 'dsh',
+    label: 'DSH Desktop',
+    clientId: 'acp',
+    installed: true,
+    dshDesktop: true,
+    models: [],
+    acp: { command, startupArgs: cat.acp.startupArgs },
+  };
+  let stored = cat;
+  const base = vi.mocked(apiFetch).getMockImplementation()!;
+  vi.mocked(apiFetch).mockImplementation(async (path, init) => {
+    if (path === '/api/agent-access/v1/detect')
+      return Response.json({ readiness: { state: 'ready' }, candidates: [native] });
+    if (path === '/api/cats/' + cat.id && init?.method === 'PATCH') {
+      const body = JSON.parse(String(init.body));
+      writes.push({ path, body });
+      stored = { ...stored, ...body, configurationRevision: 'rev-2' };
+      return Response.json({ cat: stored });
+    }
+    return base(path, init);
+  });
+  vi.mocked(refreshCatsNow).mockImplementation(async () => ({ cats: [stored], fromApi: true }));
+  const submit = saveMember({ ...initialState(cat), defaultModel: newModel }, cat, cat.configurationRevision);
+  if (canSave) {
+    await expect(submit).resolves.toMatchObject({ agentProvider: provider, defaultModel: newModel });
+    expect(writes.map(({ body }) => body)).toEqual([
+      { defaultModel: newModel, expectedRevision: cat.configurationRevision },
+    ]);
+    expect(vi.mocked(apiFetch).mock.calls.some(([path]) => path.endsWith('/detect'))).toBe(false);
+  } else {
+    await expect(submit).rejects.toThrow('未找到可用的 DSH Desktop');
+    expect(writes).toEqual([]);
+    expect(vi.mocked(apiFetch).mock.calls.filter(([path]) => path.endsWith('/detect'))).toHaveLength(1);
+  }
+  expect(vi.mocked(apiFetch).mock.calls.some(([path]) => path.includes('/dsh-setup/'))).toBe(false);
+  const reopened = await readMemberSettings();
+  expect(reopened.dshMembers).toEqual(canSave ? [] : [cat.id]);
+  expect(initialState((await refreshCatsNow()).cats[0])).toMatchObject({
+    defaultModel: canSave ? newModel : cat.defaultModel,
+    acpAgentProvider: provider,
+    acpCommand: command,
   });
 });
 
@@ -232,6 +325,22 @@ it('saves strategy intent through its owner, validates thresholds once and retur
   await expect(saveMemberStrategy('codex', form)).rejects.toThrow('strategy owner refused');
 });
 
+it('uses the active adapter display labels while preserving the saved ACP route', async () => {
+  const savedModel = ' ["previous", "retired"] ';
+  const catalog = {
+    status: 'configured',
+    models: [],
+    selectedModel: savedModel,
+    selectedModelLabel: 'retired · previous',
+  };
+  vi.mocked(apiFetch).mockResolvedValueOnce(Response.json({ providers: [], modelCatalog: catalog }));
+  const input = { runtimeId: 'plugin:official.agent-dsh/dsh', dshDesktop: true, savedModel };
+  expect(await readMemberRuntimeModels(JSON.stringify(input))).toEqual(catalog);
+  expect(vi.mocked(apiFetch).mock.calls.at(-1)?.[1]?.body).toBe(
+    JSON.stringify({ runtimeId: input.runtimeId, savedModel }),
+  );
+});
+
 it('reads Desktop model choices without opening an ACP session', async () => {
   vi.mocked(apiFetch).mockResolvedValueOnce(
     Response.json({
@@ -252,6 +361,7 @@ it('reads Desktop model choices without opening an ACP session', async () => {
   expect(apiFetch).toHaveBeenCalledExactlyOnceWith(
     '/api/cats/dsh-setup/inspect',
     expect.objectContaining({ method: 'POST', body: '{"runtimeId":"dsh:installed"}' }),
+    { mutationTimeoutMs: 90_000 },
   );
   vi.mocked(apiFetch).mockResolvedValueOnce(
     Response.json({ error: 'dsh_setup_auth_refresh_required' }, { status: 422 }),
@@ -271,10 +381,15 @@ it('keeps DSH inspect and test explicit and quotes the prepared launch using the
   vi.mocked(apiFetch).mockResolvedValueOnce(
     Response.json({ status: 'live', models: [{ value: 'owner-model', label: 'Owner model' }] }),
   );
-  expect(await readMemberRuntimeModels('{"runtimeId":"dsh","catId":"codex","model":"owner-model"}')).toMatchObject({
+  expect(await readMemberRuntimeModels('{"runtimeId":"codex","catId":"codex","model":"owner-model"}')).toMatchObject({
     status: 'live',
     models: [{ value: 'owner-model' }],
   });
+  expect(apiFetch).toHaveBeenLastCalledWith(
+    '/api/cats/runtime-models',
+    expect.objectContaining({ method: 'POST' }),
+    undefined,
+  );
   vi.mocked(apiFetch).mockResolvedValueOnce(
     Response.json({ id: 'owner-receipt', command: 'dsh', startupArgs: ['--profile', 'work profile', 'acp'] }),
   );
@@ -287,6 +402,7 @@ it('keeps DSH inspect and test explicit and quotes the prepared launch using the
   expect(apiFetch).toHaveBeenLastCalledWith(
     '/api/cats/dsh-setup/test',
     expect.objectContaining({ method: 'POST', body: '{"id":"owner-receipt"}' }),
+    undefined,
   );
   vi.mocked(apiFetch).mockResolvedValueOnce(
     Response.json({ error: 'dsh_setup_profile_required', profiles: ['work'] }, { status: 409 }),
@@ -295,6 +411,24 @@ it('keeps DSH inspect and test explicit and quotes the prepared launch using the
     message: 'dsh_setup_profile_required',
     profiles: ['work'],
   });
+});
+
+it.each([
+  ['inspect', '{"runtimeId":"dsh","sourceProfile":"work"}', { revision: 'owner-revision' }],
+  ['prepare', '{"revision":"owner-revision"}', { id: 'owner-receipt', command: 'dsh', startupArgs: [] }],
+] as const)('can retry a manual DSH %s after the waiting request aborts', async (op, body, receipt) => {
+  vi.mocked(apiFetch)
+    .mockRejectedValueOnce(new DOMException('Aborted', 'AbortError'))
+    .mockResolvedValueOnce(Response.json(receipt));
+
+  await expect(runMemberProviderSetup(op, body)).rejects.toMatchObject({ name: 'AbortError' });
+  await expect(runMemberProviderSetup(op, body)).resolves.toMatchObject(receipt);
+  const request = [
+    `/api/cats/dsh-setup/${op}`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body },
+    { mutationTimeoutMs: 90_000 },
+  ];
+  expect(vi.mocked(apiFetch).mock.calls).toEqual([request, request]);
 });
 
 it('uses native readiness and preserves the original create body and idempotency key after a lost reply', async () => {
@@ -318,19 +452,20 @@ it('uses native readiness and preserves the original create body and idempotency
   ];
   let attempts = 0;
   vi.mocked(apiFetch).mockImplementation(async (path, init) => {
+    if (path === '/api/agent-access/v1/detect')
+      return Response.json({ readiness: { state: 'ready' }, candidates: runtimes });
     if (init?.method === 'POST') {
       attempts++;
       return attempts === 1
         ? Response.json({ error: 'reply uncertain' }, { status: 503 })
         : Response.json({ cat: { ...cats[0], id: 'native-codex' } });
     }
-    if (String(path).startsWith('/api/cats/native-runtimes')) return Response.json({ runtimes });
     if (path === '/api/accounts') return Response.json({ providers: profiles, projectPath: '/test/project' });
     if (path === '/api/cat-templates') return Response.json({ templates: [template] });
     if (path === '/api/cats') return Response.json({ cats: [] });
     throw new Error(String(path));
   });
-  const partners = await readNativeMembers('journey-member-settings', true);
+  const partners = (await detectNativeMembers('journey-member-settings', true)).candidates;
   expect(partners.find((partner) => partner.runtime.id === 'claude')).toMatchObject({
     selected: false,
     selectable: false,
@@ -340,8 +475,11 @@ it('uses native readiness and preserves the original create body and idempotency
   expect(partner.form.accountRef).toBe('');
   await expect(createNativeMember(partner, 'journey-member-settings')).rejects.toThrow('reply uncertain');
   expect(await createNativeMember(partner, 'journey-member-settings')).toMatchObject({ id: 'native-codex' });
-  const calls = vi.mocked(apiFetch).mock.calls.filter(([, init]) => init?.method === 'POST');
+  const calls = vi
+    .mocked(apiFetch)
+    .mock.calls.filter(([path, init]) => path === '/api/cats' && init?.method === 'POST');
   expect(calls[1]).toEqual(calls[0]);
+  expect(calls[1][2]).toEqual({ mutationTimeoutMs: 90_000 });
   expect(calls[1][1]?.headers).toMatchObject({
     'Idempotency-Key': `onboarding:journey-member-settings:cat:${partner.creationRequestKey}`,
   });
@@ -352,6 +490,37 @@ it('uses native readiness and preserves the original create body and idempotency
   });
   expect(JSON.parse(String(calls[1][1]?.body)).accountRef).toBeUndefined();
   expect(refreshCatsNow).toHaveBeenCalledOnce();
+});
+
+it('reads agent-access readiness and reports an unavailable detection route', async () => {
+  const readiness = { state: 'disabled' as const, action: 'enable' as const };
+  vi.mocked(apiFetch).mockImplementation(async (path, init) => {
+    if (path === '/api/agent-access/v1/detect' && init?.method === 'POST')
+      return Response.json({ readiness, candidates: [] });
+    throw new Error(String(path));
+  });
+  expect(await detectNativeMembers('journey', true)).toEqual({ readiness, candidates: [], partialFailures: [] });
+  expect(vi.mocked(apiFetch).mock.calls[0][0]).toBe('/api/agent-access/v1/detect');
+  expect(JSON.parse(String(vi.mocked(apiFetch).mock.calls[0][1]?.body))).toEqual({ refresh: true });
+
+  vi.mocked(apiFetch).mockImplementation(async (path) => {
+    if (path === '/api/agent-access/v1/detect') return Response.json({ error: 'missing' }, { status: 404 });
+    throw new Error(String(path));
+  });
+  expect(await detectNativeMembers('journey', false)).toEqual({
+    readiness: { state: 'failed', action: 'retry', reason: 'HTTP 404' },
+    candidates: [],
+    partialFailures: [],
+  });
+
+  vi.mocked(apiFetch).mockImplementation(async (path) => {
+    if (path === '/api/agent-access/v1/detect') return Response.json({ error: 'boom' }, { status: 500 });
+    throw new Error(String(path));
+  });
+  expect(await detectNativeMembers('journey', true)).toMatchObject({
+    readiness: { state: 'failed' },
+    candidates: [],
+  });
 });
 
 it('reads and saves only the library configuration key with the actual plugin lifecycle revision', async () => {
@@ -433,9 +602,10 @@ it('derives account options from real account families and exposes only actual c
 it('creates the probed AGY member with its chosen model and effort and the current project as a restricted workspace', async () => {
   const read = vi.mocked(apiFetch).getMockImplementation()!;
   vi.mocked(apiFetch).mockImplementation(async (path, init) =>
-    path === '/api/cats/native-runtimes'
+    path === '/api/agent-access/v1/detect'
       ? Response.json({
-          runtimes: [
+          readiness: { state: 'ready' },
+          candidates: [
             {
               id: 'agy-native',
               label: 'AGY Native',
@@ -451,7 +621,7 @@ it('creates the probed AGY member with its chosen model and effort and the curre
         ? Response.json({ cats: [] })
         : read(path, init),
   );
-  const partners = await readNativeMembers('journey', false),
+  const partners = (await detectNativeMembers('journey', false)).candidates,
     partner = partners[0];
   expect(partner.selectable).toBe(true);
   expect(partner.form.defaultModel).toBe('');
@@ -481,6 +651,124 @@ it('writes member changes with revision and account-derived service tier, withou
   writes = [];
   await expect(saveMember(form, cat, 'old')).rejects.toThrow('runtime.readError');
   expect(writes).toEqual([]);
+});
+
+it('selects only managed Google AGY OAuth for the exact adapter and reads the saved Owner binding back', async () => {
+  const ref = 'plugin:official.agent-agy/agy';
+  const managed = {
+    ...profiles[0],
+    id: 'agy-managed',
+    clientId: 'google',
+    builtin: false,
+    agy: { storage: 'cli_file' },
+    agyLoginStatus: 'ready',
+  };
+  const native = { ...managed, id: 'agy-native', syntheticNative: true };
+  const wrongClient = { ...managed, id: 'agy-wrong-client', clientId: 'openai' };
+  const wrongAuth = { ...managed, id: 'agy-key', authType: 'api_key' };
+  const google = { ...profiles[0], id: 'google-native', clientId: 'google' };
+  const original = vi.mocked(apiFetch).getMockImplementation();
+  if (!original) throw new Error('Missing Owner fixture');
+  vi.mocked(apiFetch).mockImplementation((url, init) =>
+    String(url) === '/api/accounts'
+      ? Promise.resolve(
+          Response.json({
+            providers: [...profiles, managed, native, wrongClient, wrongAuth, google],
+            projectPath: '/test/project',
+          }),
+        )
+      : original(url, init),
+  );
+  const meta = await readMemberSettings();
+  const client = meta.clients.find((row) => row.id === 'acp');
+  expect(client).toHaveProperty(['accountsByAgentProvider', ref], [managed.id]);
+  expect(client?.accounts).toContain(google.id);
+  expect(client?.accounts).not.toContain(managed.id);
+  expect(meta.clients.find((row) => row.id === 'google')?.accounts).toContain(managed.id);
+  const form = {
+    ...initialState(cats[0]),
+    catId: 'agy-fixture',
+    clientId: 'acp' as const,
+    carrier: 'acp' as const,
+    configurationSource: 'managed_account' as const,
+    acpAgentProvider: ref,
+    acpCommand: 'plugin-agent',
+    acpStartupArgs: '',
+    accountRef: managed.id,
+  };
+  await expect(
+    saveMember({ ...form, acpAgentProvider: ref + '-other' }, cats[0], cats[0].configurationRevision),
+  ).rejects.toThrow('runtime.readError');
+  await expect(saveMember({ ...form, accountRef: google.id }, cats[0], cats[0].configurationRevision)).rejects.toThrow(
+    'runtime.readError',
+  );
+  expect(writes).toHaveLength(0);
+  const saved = await saveMember(form, null, undefined);
+  expect(writes.at(-1)?.body).toMatchObject({
+    clientId: 'acp',
+    carrier: 'acp',
+    configurationSource: 'managed_account',
+    agentProvider: ref,
+    accountRef: managed.id,
+    acp: { command: 'plugin-agent', startupArgs: [] },
+  });
+  expect(initialState(saved)).toMatchObject({
+    clientId: 'acp',
+    carrier: 'acp',
+    configurationSource: 'managed_account',
+    acpAgentProvider: ref,
+    accountRef: managed.id,
+  });
+});
+
+it.each([
+  ['plugin:official.agent-opencode/opencode', 'opencode'],
+  ['plugin:official.agent-opencode/other', 'acp'],
+  ['plugin:acme/agent', 'acp'],
+])('projects and saves the exact plugin runtime %s as %s', async (ref, clientId) => {
+  const base = vi.mocked(apiFetch).getMockImplementation()!;
+  vi.mocked(apiFetch).mockImplementation((path, init) =>
+    path === '/api/agent-providers'
+      ? Promise.resolve(Response.json({ libraries: [{ clients: [{ ref, name: 'Plugin client', available: true }] }] }))
+      : base(path, init),
+  );
+
+  const settings = await readMemberSettings();
+  const runtime = settings.runtimes.find((candidate) => candidate.id === ref);
+  expect(runtime).toMatchObject({ clientId, acp: { agentProvider: ref } });
+  expect(runtime?.form).toMatchObject({ clientId, carrier: 'acp', acpAgentProvider: ref });
+  const saved = await saveMember(
+    { ...initialState(cats[0]), ...runtime?.form, catId: 'plugin-acp-member' },
+    null,
+    undefined,
+  );
+  expect(writes.at(-1)?.body).toMatchObject({
+    catId: 'plugin-acp-member',
+    clientId,
+    carrier: 'acp',
+    agentProvider: ref,
+    acp: { command: 'plugin-agent', startupArgs: [] },
+  });
+  expect(initialState(saved)).toMatchObject({ clientId, carrier: 'acp', acpAgentProvider: ref });
+});
+
+it('reads an old declared ACP binding and rebinds it to a new agentProvider', async () => {
+  const cat = {
+    ...cats[0],
+    clientId: 'acp' as const,
+    carrier: 'acp' as const,
+    agentProvider: 'plugin:old/agent',
+    acp: { agentProvider: 'plugin:old/agent', command: 'plugin-agent', startupArgs: [] },
+    configurationRevision: 'rev-old',
+  };
+  const form = initialState(cat);
+  expect(form.acpAgentProvider).toBe('plugin:old/agent');
+  form.acpAgentProvider = 'plugin:new/agent';
+  await saveMember(form, cat, 'rev-old');
+  expect(writes.at(-1)?.body).toMatchObject({
+    agentProvider: 'plugin:new/agent',
+    expectedRevision: 'rev-old',
+  });
 });
 
 it('does not advance the member revision when client settings fail, and does not rewrite the member for client-only changes', async () => {
@@ -592,4 +880,51 @@ it('uses the co-creator receipt and preserves the owner secondary color without 
   expect(primeCoCreatorConfigCache).toHaveBeenCalledWith(owner);
   await setMemberAvailable(cats[0], false);
   expect(writes[1]).toEqual({ path: '/api/cats/codex', body: { available: false, expectedRevision: 'rev-1' } });
+});
+
+it.each([
+  { action: 'an unrelated edit', next: {}, expected: { nickname: 'Claude Read' } },
+  { action: 'explicitly allow Read', next: { executionApproval: 'auto' }, expected: { executionApproval: 'auto' } },
+  {
+    action: 'revoke native Read',
+    saved: 'auto',
+    next: { executionApproval: 'ask_user' },
+    expected: { executionApproval: 'ask_user' },
+  },
+  { action: 'change carriers', next: { carrier: 'cli' }, expected: { carrier: 'cli', agentProvider: null } },
+] as const)('saves a standalone Claude SDK role when asked to $action', async (scenario) => {
+  const agentProvider = 'plugin:local.agent-claude-code-sdk-candidate/claude-sdk';
+  const cat = {
+    ...cats[0],
+    clientId: 'anthropic' as const,
+    carrier: 'sdk' as const,
+    agentProvider,
+    configurationSource: 'managed_account' as const,
+    accountRef: 'api-one',
+    accountBindingMode: 'override' as const,
+    defaultModel: 'claude-sonnet-4-5',
+    mcpSupport: false,
+    ...('saved' in scenario ? { executionApproval: scenario.saved } : {}),
+  };
+  let stored: typeof cat = cat;
+  const path = '/api/cats/' + cat.id;
+  const base = vi.mocked(apiFetch).getMockImplementation()!;
+  vi.mocked(apiFetch).mockImplementation(async (url, init) => {
+    if (url === path && init?.method === 'PATCH') {
+      const body = JSON.parse(String(init.body));
+      writes.push({ path, body });
+      stored = { ...stored, ...body, configurationRevision: 'rev-2' };
+      return Response.json({ cat: stored });
+    }
+    return base(url, init);
+  });
+  vi.mocked(refreshCatsNow).mockImplementation(async () => ({ cats: [stored], fromApi: true }));
+  const draft = {
+    ...initialState(cat),
+    ...scenario.next,
+    ...(scenario.action === 'an unrelated edit' ? { nickname: 'Claude Read' } : {}),
+  };
+  await saveMember(draft, cat, cat.configurationRevision);
+  expect(writes).toEqual([{ path, body: { ...scenario.expected, expectedRevision: cat.configurationRevision } }]);
+  expect(stored.agentProvider).toBe(scenario.action === 'change carriers' ? null : agentProvider);
 });

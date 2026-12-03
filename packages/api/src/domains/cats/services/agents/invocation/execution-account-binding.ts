@@ -19,22 +19,37 @@ import {
   validateRuntimeProviderBinding,
 } from '../../../../../config/account-resolver.js';
 import { AccountStoreVerdictError } from '../../../../../config/account-store-format.js';
+import { resolveAgyFileAccountOwner } from '../../../../../config/agy-quota-identity.js';
 import { resolveBoundAccountRefForCat } from '../../../../../config/cat-account-binding.js';
+import { getRegisteredAcpConfig } from '../../../../../config/cat-config-loader.js';
 import { resolveCatRuntimeAccount } from '../../../../../config/cat-runtime-account.js';
 import { nativeClaudeQuotaSourceKnown } from '../../../../../config/claude-quota-source.js';
-import { claudeExecutionAccountSnapshot } from '../../../../../config/claude-token-account.js';
+import {
+  assertClaudeAdapterAccount,
+  claudeExecutionAccountSnapshot,
+} from '../../../../../config/claude-token-account.js';
 import {
   type CodexAccountLaunchDescriptor,
   resolveCodexAccountLaunch,
 } from '../../../../../config/codex-account-launch.js';
 import { type CodexLaunchPolicy, captureCodexLaunchPolicy } from '../../../../../config/codex-cli.js';
 import { codexExecutionAccountSnapshot } from '../../../../../config/codex-execution-account.js';
+import { isKimiManagedOAuthDirectory } from '../../../../../config/kimi-managed-oauth.js';
 import { resolveActiveProjectRoot } from '../../../../../utils/active-project-root.js';
+import {
+  agyAdapterRef,
+  claudeAdapterRef,
+  codexAdapterRef,
+  kimiAdapter,
+  kimiAdapterRef,
+  resolveRuntimeMemberSessionRef,
+} from '../../../../plugin/declared/agent-adapter-official-clients.js';
 import type { AgentService, AgentServiceOptions } from '../../types.js';
 import {
   captureMemberExecutionPreferences,
   type MemberExecutionPreferences,
 } from '../providers/member-execution-preferences.js';
+import { resolveSavedAgentProvider } from '../session-contract/plugin-agent-provider.js';
 import { captureExecutionEnvironment } from './execution-environment.js';
 import type { FrozenExecutionWorkspace } from './execution-workspace.js';
 
@@ -84,6 +99,7 @@ export interface FrozenExecutionBinding {
   readonly resolvedAccount: RuntimeProviderProfile | null;
   readonly codexAccountLaunch?: CodexAccountLaunchDescriptor;
   readonly executionAccount?: ExecutionAccountSnapshot;
+  readonly registeredAcpLaunch?: AgentServiceOptions['registeredAcpLaunch'];
 }
 
 function memberPersonaDigest(profile: RoleProfile): string {
@@ -157,6 +173,11 @@ export function freezeExecutionAccountBinding(input: {
     : undefined;
   const provider = catConfig?.clientId;
   const client = provider ? resolveBuiltinClientForProvider(provider) : null;
+  const agyAdapter = provider === 'acp' && catConfig?.carrier === 'acp' && catConfig.agentProvider === agyAdapterRef;
+  const codexAdapter =
+    provider === 'acp' && catConfig?.carrier === 'acp' && catConfig.agentProvider === codexAdapterRef;
+  const claudeAdapter =
+    provider === 'acp' && catConfig?.carrier === 'acp' && catConfig.agentProvider === claudeAdapterRef;
   const projectRoot = resolveActiveProjectRoot(process.cwd());
   const effectiveAccountRef = resolveBoundAccountRefForCat(projectRoot, input.catId, catConfig);
   let account: RuntimeProviderProfile | null = null;
@@ -188,9 +209,14 @@ export function freezeExecutionAccountBinding(input: {
       throw new Error('selected native account is unavailable');
     if (effectiveAccountRef && (client || provider === 'acp') && !account)
       throw new Error(`bound account "${effectiveAccountRef}" not found`);
+    if (claudeAdapter && account) assertClaudeAdapterAccount(account);
     const error =
       provider && account
-        ? validateRuntimeProviderBinding(provider, account, input.model ?? catConfig?.defaultModel)
+        ? validateRuntimeProviderBinding(
+            claudeAdapter ? 'anthropic' : provider,
+            account,
+            input.model ?? catConfig?.defaultModel,
+          )
         : null;
     if (error) throw new Error(error);
   } catch (error) {
@@ -208,22 +234,48 @@ export function freezeExecutionAccountBinding(input: {
     throw new Error(
       `account "${account.id}" is configured as api_key but has no API key set — add the key in Hub > account settings`,
     );
+  const nativeKimi = catConfig?.clientId === 'kimi' && resolveRuntimeMemberSessionRef(catConfig) === kimiAdapter;
+  if (nativeKimi && account?.syntheticNative && account.authType === 'oauth' && !effectiveAccountRef) account = null;
   const resolvedAccount = account ? deepFreeze(structuredClone(account)) : null;
-  if (resolvedAccount?.agy && (catConfig?.agyProfile?.carrier !== 'native' || catConfig.carrier === 'acp'))
+  const kimiHome = resolvedAccount?.client === 'kimi' ? resolvedAccount.envVars?.KIMI_CODE_HOME : undefined;
+  if (kimiHome && isKimiManagedOAuthDirectory(kimiHome) && catConfig?.agentProvider !== kimiAdapterRef && !nativeKimi)
+    throw new Error('受管 Kimi OAuth 私有目录只用于独立 Kimi 插件。');
+  if (
+    agyAdapter &&
+    (!resolvedAccount?.agy || resolvedAccount.client !== 'google' || resolvedAccount.authType !== 'oauth')
+  )
+    throw new Error('AGY 插件需要受管 AGY OAuth 账号。');
+  if (
+    !agyAdapter &&
+    resolvedAccount?.agy &&
+    (catConfig?.agyProfile?.carrier !== 'native' || catConfig.carrier === 'acp')
+  )
     throw new Error('F320 AGY 文件登录目前用于 Native；ACP 请继续使用其独立官方登录');
-  const accountEnv = captureExecutionEnvironment(catConfig, resolvedAccount, input.model);
+  const accountEnv = captureExecutionEnvironment(
+    catConfig,
+    claudeAdapter && resolvedAccount?.claude ? null : resolvedAccount,
+    input.model,
+  );
   const codexAccountLaunch =
-    provider === 'openai' && resolvedAccount
-      ? resolveCodexAccountLaunch(resolvedAccount, { cwd: input.workspace.workingProjectRoot })
+    resolvedAccount && (provider === 'openai' || (codexAdapter && resolvedAccount.client === 'openai'))
+      ? resolveCodexAccountLaunch(resolvedAccount, {
+          cwd: input.workspace.workingProjectRoot ?? (codexAdapter ? input.workspace.workingDirectory : undefined),
+          ...(codexAdapter ? { authMode: resolvedAccount.authType } : {}),
+        })
       : undefined;
   let executionAccount =
     resolvedAccount && codexAccountLaunch
       ? codexExecutionAccountSnapshot(resolvedAccount, codexAccountLaunch)
-      : provider === 'anthropic' && resolvedAccount
+      : (provider === 'anthropic' || claudeAdapter) && resolvedAccount
         ? claudeExecutionAccountSnapshot(resolvedAccount)
         : resolvedAccount
           ? providerProfileAccountSnapshot(provider!, resolvedAccount)
           : undefined;
+  if (agyAdapter && resolvedAccount?.agy && executionAccount) {
+    const owner = resolveAgyFileAccountOwner(resolvedAccount, resolvedAccount.agy.credentialHome);
+    if (!owner?.snapshot.credentialVersion) throw new Error('受管 AGY OAuth 账号未登录。');
+    executionAccount = owner.snapshot;
+  }
   if (
     provider === 'anthropic' &&
     !resolvedAccount?.claude &&
@@ -238,10 +290,33 @@ export function freezeExecutionAccountBinding(input: {
   if (selection?.expectedRevision !== undefined && selection.expectedRevision !== executionAccount?.accountRevision)
     throw new Error('selected execution account revision changed');
   const projectedProfiles = catConfig ? deepFreeze(projectMemberProfiles(catConfig)) : undefined;
+  const acp =
+    catConfig?.carrier === 'acp'
+      ? getRegisteredAcpConfig(input.catId, projectRoot, { persistMigrations: false })
+      : undefined;
+  const savedAcpRef = resolveSavedAgentProvider(catConfig?.agentProvider, acp?.agentProvider);
+  const registeredAcpLaunch =
+    acp && savedAcpRef?.startsWith('plugin:')
+      ? deepFreeze({
+          projectRoot,
+          config: structuredClone(acp),
+          environment: catConfig?.env,
+          ...(provider === 'google' &&
+          savedAcpRef === agyAdapterRef &&
+          catConfig?.agyProfile?.enabled &&
+          catConfig.agyProfile.carrier === 'acp' &&
+          resolvedAccount?.client === 'google' &&
+          resolvedAccount.authType === 'oauth' &&
+          !resolvedAccount.agy &&
+          !Object.keys(resolvedAccount.envVars ?? {}).length
+            ? { agyProfile: structuredClone(catConfig.agyProfile), executionApproval: catConfig.executionApproval }
+            : {}),
+        })
+      : undefined;
   return Object.freeze({
     catConfig,
     ...(input.providerOptions ? { providerOptions: deepFreeze(input.providerOptions) } : {}),
-    ...(provider === 'openai' ? { codexLaunchPolicy: captureCodexLaunchPolicy() } : {}),
+    ...(provider === 'openai' || codexAdapter ? { codexLaunchPolicy: captureCodexLaunchPolicy() } : {}),
     ...(catConfig
       ? { executionPreferences: captureMemberExecutionPreferences(input.catId, catConfig, input.model) }
       : {}),
@@ -255,5 +330,6 @@ export function freezeExecutionAccountBinding(input: {
     ...(Object.keys(accountEnv).length > 0 ? { accountEnv: deepFreeze(accountEnv) } : {}),
     ...(codexAccountLaunch ? { codexAccountLaunch } : {}),
     ...(executionAccount ? { executionAccount } : {}),
+    ...(registeredAcpLaunch ? { registeredAcpLaunch } : {}),
   });
 }

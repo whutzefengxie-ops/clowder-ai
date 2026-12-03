@@ -42,6 +42,7 @@ async function exerciseLateExit(t, bridged, failedWrite) {
     return auth;
   };
   let client, child;
+  let carrierStarts = 0;
   let signalChild;
   let childExit;
   const signals = [];
@@ -55,6 +56,7 @@ async function exerciseLateExit(t, bridged, failedWrite) {
         args: [providerFixture, '--state-dir', stateDir],
         cwd: stateDir,
         spawnFn(command, args, options) {
+          carrierStarts++;
           if (child) return spawn(command, args, { ...options, windowsHide: true });
           child = spawn(command, args, { ...options, windowsHide: true });
           const write = child.stdin.write.bind(child.stdin);
@@ -234,6 +236,9 @@ async function exerciseLateExit(t, bridged, failedWrite) {
   assert.equal((await f.invocationRecords.get(old.parentInvocationId)).status, 'running');
   assert.equal(processor.hasProcessingSlotReservation(f.home.id, 'codex', old.parentInvocationId), true);
   assert.equal(child.exitCode, null);
+  const replyKey = lifecycleResponseIdempotencyKey(old.invocationId);
+  const originalReply = await f.messages.getByIdempotencyKey('native-user', f.home.id, replyKey);
+  assert.ok(originalReply);
   let writeAttempts = 0;
   if (failedWrite) {
     const store = failedWrite === 'commitLifecycleResponseTerminal' ? f.messages : f.turns;
@@ -257,11 +262,11 @@ async function exerciseLateExit(t, bridged, failedWrite) {
   assert.ok(ended.providerTeardownAt >= exitRequestedAt);
   assert.equal((await f.invocationRecords.get(old.parentInvocationId)).status, 'canceled');
   assert.equal(processor.hasProcessingSlotReservation(f.home.id, 'codex', old.parentInvocationId), false);
-  const reply = await f.messages.getByIdempotencyKey(
-    'native-user',
-    f.home.id,
-    lifecycleResponseIdempotencyKey(old.invocationId),
-  );
+  const reply = await f.messages.getByIdempotencyKey('native-user', f.home.id, replyKey);
+  assert.equal(reply.id, originalReply.id);
+  assert.equal(ended.providerTeardownEvidence?.execution.invocationId, old.invocationId);
+  assert.equal((await f.turns.listResponsePending()).some((turn) => turn.invocationId === old.invocationId), false);
+  assert.equal(carrierStarts, 1);
   assert.equal(reply.lifecycle.status, 'canceled');
   assert.equal(reply.lifecycle.reason, 'user_cancel');
   assert.equal(reply.content, '');

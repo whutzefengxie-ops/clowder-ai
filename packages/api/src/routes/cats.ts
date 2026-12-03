@@ -1,13 +1,21 @@
 import type { RedisClient } from '@cat-cafe/shared/utils';
+import { projectRoleCard } from '@clowder-ai/agent-access/roles/role-card';
 import { auditL0Budget } from '../domains/cats/services/context/l0-budget-audit.js';
 import type { MemberCanonService } from '../domains/collaborative-content/asset-canon/member-service.js';
 import { withTargetAliasMutation } from '../domains/plugin/manager/addressing/target-alias-mutation.js';
+import {
+  AgentProviderUnavailable,
+  type AgentRoleRead,
+  type AgentRoleWrite,
+  type registerAgentAccessRoutes,
+} from './agent-access-routes.js';
 import { registerDshSetupRoutes } from './dsh-setup-route.js';
+import type { RunDshConnection } from './dsh-setup-service.js';
 import { registerMemberCanonResponse } from './member-canon-response.js';
-import { registerDshMemberConnectionChecks } from './member-connection-check.js';
+import { type ResolveDshMemberConnectionClient, registerDshMemberConnectionChecks } from './member-connection-check.js';
 import { dshLauncherProfileState, InvalidDshProfile } from './native-dsh-profile.js';
 import { discoverNativeRuntimesWithReadiness } from './native-runtimes.js';
-import { registerRuntimeCatalogRoute } from './runtime-catalog-route.js';
+import { type RuntimeCatalogRouteOptions, registerRuntimeCatalogRoute } from './runtime-catalog-route.js';
 /**
  * Cats API Routes
  * GET /api/cats - 获取所有猫猫信息
@@ -63,26 +71,26 @@ import {
   removeDeletedCatFromBlockedMcps,
 } from '../config/capabilities/capability-orchestrator.js';
 import { resolveBoundAccountRefForCat } from '../config/cat-account-binding.js';
-import { bootstrapCatCatalog } from '../config/cat-catalog-store.js';
 import {
   getAcpConfig,
   getDefaultCatId,
   getRegisteredAcpConfig,
   getRoster,
   loadCatConfig,
-  loadResolvedCatConfig,
+  loadRuntimeCatConfig,
   readResolvedTemplateSource,
   resolveCatCarrier,
   toAllCatConfigs,
 } from '../config/cat-config-loader.js';
 import { getCatModel } from '../config/cat-models.js';
 import { reconcileCatRegistry } from '../config/cat-registry-reconciliation.js';
+import { assertClaudeAdapterAccount } from '../config/claude-token-account.js';
+import { assertNativeCodexAccountReady } from '../config/codex-account-binding.js';
 import { configEventBus, createChangeSetId } from '../config/config-event-bus.js';
 import { getConfiguredMemberWindowSetting, resolveContextCapacity } from '../config/context-capacity.js';
 import { readLocalAccountSelection } from '../config/local-account-selection.js';
 import {
   assertMemberConfigurationRevision,
-  MemberConfigurationConflict,
   MemberConfigurationRevisionRequired,
   memberConfigurationRevision,
   updateMemberWithRevision,
@@ -95,6 +103,7 @@ import { getResolvedCats } from '../config/resolved-cats.js';
 import {
   createRuntimeCat,
   deleteRuntimeCat,
+  type RuntimeCatUpdate,
   readRuntimeAccountMembers,
   readRuntimeCatCatalog,
   withRuntimeCatMutationLock,
@@ -106,6 +115,11 @@ import {
   setRuntimeOverride,
 } from '../config/session-strategy-overrides.js';
 import type { InvocationCapacitySnapshot } from '../domains/cats/services/agents/invocation/invocation-capacity-snapshot.js';
+import {
+  agyAdapterRef,
+  claudeAdapterRef,
+  codexAdapterRef,
+} from '../domains/plugin/declared/agent-adapter-official-clients.js';
 import { resolveActiveProjectRoot } from '../utils/active-project-root.js';
 import { saveSpan } from '../utils/member-save-diagnostics.js';
 import { findMonorepoRoot } from '../utils/monorepo-root.js';
@@ -505,8 +519,7 @@ function buildCatResponseMetadataResolver(projectRoot: string) {
   let roster: Record<string, RosterEntry> = {};
   try {
     const templatePath = resolveProjectTemplatePath(projectRoot);
-    bootstrapCatCatalog(projectRoot, templatePath);
-    roster = getRoster(loadResolvedCatConfig(templatePath));
+    roster = getRoster(loadRuntimeCatConfig(templatePath));
   } catch {
     roster = {};
   }
@@ -706,8 +719,20 @@ async function validateAccountBindingOrThrow(
   accountRef?: string | null,
   defaultModel?: string | null,
   providerName?: string | null,
-  options?: { legacyCompat?: boolean; nativeTool?: boolean },
+  options?: { legacyCompat?: boolean; nativeTool?: boolean; agentProvider?: string | null },
 ): Promise<void> {
+  const agyAdapter = client === 'acp' && options?.agentProvider === agyAdapterRef;
+  if (agyAdapter) {
+    client = 'google';
+    if (!accountRef?.trim()) throw new Error('请为 AGY 插件成员选择受管 AGY OAuth 账号。');
+  }
+  const codexAdapter = client === 'acp' && options?.agentProvider === codexAdapterRef;
+  const claudeAdapter = client === 'acp' && options?.agentProvider === claudeAdapterRef;
+  if (claudeAdapter) client = 'anthropic';
+  if (codexAdapter) {
+    client = 'openai';
+    if (!accountRef?.trim()) throw new Error('请为 Codex 插件成员选择 Codex 账号。');
+  }
   if (options?.nativeTool) {
     if (!catClientSupportsNativeTool(client))
       throw new Error('此客户端暂不支持本机工具模式，请使用指定服务账号或受支持的 ACP 适配器');
@@ -726,8 +751,13 @@ async function validateAccountBindingOrThrow(
   if (!runtimeProfile) {
     throw new Error(`provider "${trimmedAccountRef}" not found`);
   }
+  if (agyAdapter && (runtimeProfile.client !== 'google' || runtimeProfile.authType !== 'oauth' || !runtimeProfile.agy))
+    throw new Error('请为 AGY 插件成员选择受管 AGY OAuth 账号。');
+  if (codexAdapter && runtimeProfile.client !== 'openai') throw new Error('请为 Codex 插件成员选择 Codex 账号。');
+  if (claudeAdapter) assertClaudeAdapterAccount(runtimeProfile);
   if (
     options?.nativeTool &&
+    !(claudeAdapter && runtimeProfile.claude) &&
     runtimeProfile.authType === 'oauth' &&
     trimmedAccountRef !== builtinAccountIdForClient(client)
   ) {
@@ -746,6 +776,7 @@ async function validateAccountBindingOrThrow(
   if (compatibilityError) {
     throw new Error(compatibilityError);
   }
+  if (codexAdapter) assertNativeCodexAccountReady(projectRoot, runtimeProfile);
   const modelFormatError = validateModelFormatForProvider(client, defaultModel, runtimeProfile.authType, providerName, {
     ...options,
     accountModels: runtimeProfile.models,
@@ -787,6 +818,7 @@ async function toCatResponse(
   resolveEffectiveAccountRef: (cat: CatConfig) => Promise<string | undefined>,
   resolveContextCapacitySnapshot?: (catId: CatId) => InvocationCapacitySnapshot | undefined,
   resolveCarrierCapability?: (catId: CatId) => FreshnessCarrierCapability | undefined,
+  cards?: Awaited<ReturnType<AgentRoleRead>>,
 ) {
   return saveSpan(
     'response.member',
@@ -801,34 +833,21 @@ async function toCatResponse(
         builtinCloudIdentityCandidate({ cat: persistedIdentityCat, accountRef: effectiveAccountRef, acp: acpConfig }),
       );
       const identityProfile = loadDossierProfiles(findMonorepoRoot()).get(cat.id);
+      const revision = memberConfigurationRevision(projectRoot, cat.id);
+      const projected = cards?.get(cat.id);
+      const exactProjection = projected?.configurationRevision === revision ? projected : undefined;
+      const { effectiveProfile, ...profile } = exactProjection ?? {};
       return {
-        id: cat.id,
-        name: cat.name,
-        displayName: cat.displayName,
-        nickname: cat.nickname,
-        // Preserve the identity asset selected by onboarding/manual editing.
-        // Omitting this field makes every refreshed native member fall back to
-        // the gray default avatar even though the catalog contains the asset.
+        ...projectRoleCard(cat, metadata.roster, revision),
+        ...(effectiveProfile ? profile : exactProjection ? { client: exactProjection.client } : undefined),
         avatar: resolveNativeAvatar(cat.clientId, cat.avatar, acpConfig),
-        ...(cat.banner ? { banner: cat.banner } : {}),
-        color: cat.color,
-        mentionPatterns: cat.mentionPatterns,
-        breedId: cat.breedId,
-        relationshipKey: cat.relationshipKey,
         accountRef: effectiveAccountRef,
-        accountBindingMode: cat.accountBindingMode,
-        configurationSource: cat.configurationSource,
         // Only the non-secret Desktop HOME binding is needed by the member draft.
         ...(cat.env?.DSH_HOME ? { env: { DSH_HOME: cat.env.DSH_HOME } } : {}),
-        agentProvider: cat.agentProvider,
-        configurationRevision: memberConfigurationRevision(projectRoot, cat.id),
-        clientId: cat.clientId,
-        defaultModel: cat.defaultModel,
         isDefaultResponder: cat.id === getDefaultCatId(),
         messageDeliveryCapabilities: {
           guideReply: supportsActiveInvocationGuidance(carrierCapability),
         },
-        carrier: cat.carrier,
         cli: cat.cli,
         contextWindow: getConfiguredMemberWindowSetting(cat),
         // #1208 Items 4+6: resolved context window info + client capability for Hub display.
@@ -860,9 +879,6 @@ async function toCatResponse(
               }
             : capabilityInfo;
         })(),
-        roleDescription: cat.roleDescription,
-        personality: cat.personality,
-        identitySources: cat.identitySources,
         identityProfile: identityProfile
           ? {
               entityId: identityProfile.entityId,
@@ -870,32 +886,11 @@ async function toCatResponse(
               l0RoutingNote: identityProfile.l0RoutingNote,
             }
           : null,
-        teamStrengths: cat.teamStrengths,
-        caution: cat.caution,
-        restrictions: cat.restrictions ? [...cat.restrictions] : [],
-        strengths: cat.strengths,
-        sessionChain: cat.sessionChain,
-        voiceConfig: cat.voiceConfig,
         commandArgs: cat.commandArgs,
         cliConfigArgs: cat.cliConfigArgs,
-        provider: cat.provider,
-        variantLabel: cat.variantLabel ?? undefined,
-        isDefaultVariant: cat.isDefaultVariant ?? undefined,
-        breedDisplayName: cat.breedDisplayName ?? undefined,
-        executionApproval: cat.executionApproval,
-        mcpSupport: cat.mcpSupport,
         ...(acpConfig ? { acp: acpConfig } : {}),
         ...(cat.agyProfile ? { agyProfile: publicAgyProfile(cat.agyProfile) } : {}),
         ...(identityProtection ? { identityProtection } : {}),
-        roster: metadata.roster
-          ? {
-              family: metadata.roster.family,
-              roles: [...metadata.roster.roles],
-              lead: metadata.roster.lead,
-              available: metadata.roster.available,
-              evaluation: metadata.roster.evaluation,
-            }
-          : null,
       };
     },
     { catId: cat.id },
@@ -904,7 +899,7 @@ async function toCatResponse(
 
 function getManagedCatalogIds(projectRoot: string): Set<string> {
   try {
-    return new Set(Object.keys(toAllCatConfigs(loadResolvedCatConfig(resolveProjectTemplatePath(projectRoot)))));
+    return new Set(Object.keys(toAllCatConfigs(loadRuntimeCatConfig(resolveProjectTemplatePath(projectRoot)))));
   } catch {
     return new Set();
   }
@@ -968,6 +963,7 @@ async function cleanupBlockedMcpForAllProjects(projectRoot: string, deletedCatId
 
 interface CatsRoutesOptions {
   connectionCheckRedis?: RedisClient;
+  readOpeningCapsule?: import('../domains/cats/services/agents/providers/l0-input-capture.js').OpeningCapsuleReader;
   resolvePluginMcpView?: () => Promise<
     import('../config/capabilities/invocation-plugin-mcp-view.js').InvocationPluginMcpView | undefined
   >;
@@ -977,8 +973,17 @@ interface CatsRoutesOptions {
     | undefined;
   onCatalogChanged?: (cats: Record<string, CatConfig>) => Promise<void> | void;
   resolveContextCapacitySnapshot?: (catId: CatId) => InvocationCapacitySnapshot | undefined;
-  nativeRuntimeDiscovery?: typeof discoverNativeRuntimesWithReadiness;
+  agentRoleRead?: AgentRoleRead;
+  agentRoleWrite?: AgentRoleWrite;
+  runDshConnection?: RunDshConnection;
+  resolveDshMemberConnectionClient?: ResolveDshMemberConnectionClient;
+  nativeRuntimeDiscovery?: ReturnType<typeof registerAgentAccessRoutes>['readLegacyNativeRuntimes'];
+  agentAccessDetection?: ReturnType<typeof registerAgentAccessRoutes>['readDetection'];
+  readAdapterModelCatalog?: import('./dsh-setup-route.js').DshSetupRouteOptions['readAdapterModelCatalog'];
+  readDshAdapterDesktop?: ReturnType<typeof registerAgentAccessRoutes>['readDshAdapterDesktop'];
+  dshDesktopOnboardingOwned?: () => Promise<boolean>;
   resolveCarrierCapability?: (catId: CatId) => FreshnessCarrierCapability | undefined;
+  runtimeCatalog?: RuntimeCatalogRouteOptions;
 }
 
 export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opts) => {
@@ -986,24 +991,42 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
     const userId = resolveHeaderUserId(request);
     if (!userId) return reply.code(401).send({ error: 'Identity required' });
     try {
-      return await auditL0Budget({ projectRoot: resolveProjectRoot(), userId });
+      return await auditL0Budget({
+        projectRoot: resolveProjectRoot(),
+        userId,
+        readOpeningCapsule: opts.readOpeningCapsule,
+      });
     } catch {
       // Sources can contain private member data. Do not put errors or prompt bytes in the response.
       return reply.code(503).send({ error: 'L0 budget audit unavailable' });
     }
   });
   if (opts.memberAssets) registerMemberCanonResponse(app, opts.memberAssets);
-  registerRuntimeCatalogRoute(app);
-  registerDshSetupRoutes(app);
+  registerRuntimeCatalogRoute(app, opts.runtimeCatalog);
+  registerDshSetupRoutes(app, {
+    runConnection: opts.runDshConnection,
+    readDetection: opts.agentAccessDetection,
+    readDshAdapterDesktop: opts.readDshAdapterDesktop,
+    dshDesktopOnboardingOwned: opts.dshDesktopOnboardingOwned,
+    readAdapterModelCatalog: opts.readAdapterModelCatalog,
+    ...(opts.resolveDshMemberConnectionClient
+      ? { isAvailable: async () => Boolean(await opts.resolveDshMemberConnectionClient?.()) }
+      : {}),
+  });
   registerDshMemberConnectionChecks(app, {
     redis: opts.connectionCheckRedis,
     resolvePluginMcpView: opts.resolvePluginMcpView,
+    resolveClient: opts.resolveDshMemberConnectionClient,
   });
   app.get('/api/cats/native-runtimes', async (request, reply) => {
-    if (!resolveHeaderUserId(request)) return reply.code(401).send({ error: '需要登录后检查本机工具' });
+    const operator = resolveHeaderUserId(request);
+    if (!operator) return reply.code(401).send({ error: '需要登录后检查本机工具' });
     return (opts.nativeRuntimeDiscovery ?? discoverNativeRuntimesWithReadiness)(
       resolveProjectRoot(),
       (request.query as { refresh?: string }).refresh === '1',
+      request,
+      reply,
+      operator,
     );
   });
   // GET /api/cat-templates - 获取角色模板（纯灵魂层，不含 client/model 绑定）
@@ -1051,10 +1074,12 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
   });
 
   // GET /api/cats - 获取所有猫猫配置
-  app.get('/api/cats', async () => {
+  app.get('/api/cats', async (request, reply) => {
     const projectRoot = resolveProjectRoot();
     const resolveMetadata = buildCatResponseMetadataResolver(projectRoot);
     const resolveEffectiveAccountRef = buildEffectiveAccountRefResolver();
+    const operator = resolveHeaderUserId(request);
+    const cards = operator ? await opts.agentRoleRead?.(request, reply, operator) : undefined;
     return {
       cats: await Promise.all(
         Object.values(getResolvedCats(projectRoot)).map((cat) =>
@@ -1065,6 +1090,7 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
             resolveEffectiveAccountRef,
             opts.resolveContextCapacitySnapshot,
             opts.resolveCarrierCapability,
+            cards,
           ),
         ),
       ),
@@ -1145,6 +1171,7 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
         });
       }
       let replayed = false;
+
       if (!receipt && (managedIdsBefore.has(body.catId) || catRegistry.tryGet(body.catId)))
         return reply.code(409).send({
           code: 'member_creation_conflict',
@@ -1176,18 +1203,31 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
       const accountRef = resolveAccountRef(body);
       try {
         const createRuntimeCatSerialized = async (input: Parameters<typeof createRuntimeCat>[1]) => {
-          const result = await withRuntimeCatMutationLock(projectRoot, () =>
-            createOwnedRuntimeCat(projectRoot, { ...input, agentProvider: body.agentProvider }, receipt, () => {
-              if (
-                body.configurationSource === 'native_tool' &&
-                'acp' in body &&
-                body.acp &&
-                dshLauncherProfileState(body.acp.command, body.acp.startupArgs, projectRoot, body.env?.DSH_HOME) ===
-                  'acp_profile_invalid'
-              )
-                throw new InvalidDshProfile('DSH 的现有 ACP profile 无效，请先在客户端修复配置。');
-            }),
-          );
+          const normalized = { ...input, agentProvider: body.agentProvider };
+          const validateNew = () => {
+            if (
+              body.configurationSource === 'native_tool' &&
+              'acp' in body &&
+              body.acp &&
+              dshLauncherProfileState(body.acp.command, body.acp.startupArgs, projectRoot, body.env?.DSH_HOME) ===
+                'acp_profile_invalid'
+            )
+              throw new InvalidDshProfile('DSH 的现有 ACP profile 无效，请先在客户端修复配置。');
+          };
+          const writeRole = opts.agentRoleWrite;
+          const result = writeRole
+            ? await (async () => {
+                const result = await writeRole(request, reply, operator, {
+                  kind: 'create',
+                  input: normalized,
+                  receipt,
+                });
+                if (result.status !== 'committed') throw new Error('Agent plugin did not create the requested role');
+                return { id: result.catId, replayed: result.replayed === true };
+              })()
+            : await withRuntimeCatMutationLock(projectRoot, () =>
+                createOwnedRuntimeCat(projectRoot, normalized, receipt, validateNew),
+              );
           body.catId = result.id;
           replayed = result.replayed;
           managedIdsBefore.delete(result.id);
@@ -1208,7 +1248,7 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
           accountRef,
           body.defaultModel,
           providerNameForValidation,
-          { nativeTool: body.configurationSource === 'native_tool' },
+          { nativeTool: body.configurationSource === 'native_tool', agentProvider: body.agentProvider },
         );
         validateServiceTierMutationOrThrow(
           projectRoot,
@@ -1367,7 +1407,11 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
           return reply.code(409).send({ code: 'member_creation_conflict', error: message });
         if (err instanceof InvalidDshProfile)
           return reply.code(400).send({ code: 'acp_profile_invalid', error: message });
-        reply.status(400);
+        if (err instanceof AgentProviderUnavailable)
+          return reply.code(409).send({ code: 'agent_provider_unavailable', error: message });
+        reply.status(
+          err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number' ? err.statusCode : 400,
+        );
         return { error: message };
       }
 
@@ -1611,7 +1655,9 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
         body.defaultModel !== undefined ||
         targetAccountRef !== undefined ||
         body.accountBindingMode !== undefined ||
-        body.provider !== undefined;
+        body.provider !== undefined ||
+        ((body.agentProvider === codexAdapterRef || body.agentProvider === agyAdapterRef) &&
+          body.agentProvider !== currentCat.agentProvider);
 
       if (providerConfigTouched && !restoringBuiltinCloudIdentity) {
         try {
@@ -1638,7 +1684,11 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
             effectiveAccountRef,
             effectiveDefaultModel,
             effectiveProviderName,
-            { legacyCompat, nativeTool },
+            {
+              legacyCompat,
+              nativeTool,
+              agentProvider: body.agentProvider === undefined ? currentCat.agentProvider : body.agentProvider,
+            },
           );
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -1658,7 +1708,9 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
         );
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        reply.status(400);
+        reply.status(
+          err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number' ? err.statusCode : 400,
+        );
         return { error: message };
       }
 
@@ -1777,7 +1829,7 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
           return base as unknown as CliConfig;
         })();
 
-        await updateMemberWithRevision(projectRoot, request.params.id, body.expectedRevision, {
+        const patch: RuntimeCatUpdate = {
           ...(agyProfilePatch !== undefined ? { agyProfile: agyProfilePatch } : {}),
           ...(body.breedId !== undefined ? { breedId: body.breedId } : {}),
           ...(body.name !== undefined ? { name: body.name } : {}),
@@ -1867,7 +1919,18 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
                 ),
               }
             : {}),
-        });
+        };
+        if (opts.agentRoleWrite) {
+          if (body.expectedRevision === undefined) throw new MemberConfigurationRevisionRequired();
+          await opts.agentRoleWrite(request, reply, operator, {
+            kind: 'update',
+            catId: request.params.id,
+            expectedRevision: body.expectedRevision,
+            patch,
+          });
+        } else {
+          await updateMemberWithRevision(projectRoot, request.params.id, body.expectedRevision, patch);
+        }
         const resolved = await reconcileCatRegistry(projectRoot, managedIdsBefore);
         await configEventBus.emitChangeAsync({
           source: 'cat-config',
@@ -1890,7 +1953,9 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
         };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        if (err instanceof MemberConfigurationConflict || err instanceof MemberConfigurationRevisionRequired) {
+        if (err instanceof AgentProviderUnavailable)
+          return reply.code(409).send({ code: 'agent_provider_unavailable', error: message });
+        if (err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number') {
           reply.status(err.statusCode);
         } else if (/not found/i.test(message)) {
           reply.status(404);
@@ -1933,7 +1998,14 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
         const overrideRevision = getRuntimeOverrideRevision(request.params.id);
         await deleteRuntimeOverride(request.params.id, overrideRevision);
         try {
-          deleteRuntimeCat(projectRoot, request.params.id);
+          if (opts.agentRoleWrite) {
+            if (parsed.data.expectedRevision === undefined) throw new MemberConfigurationRevisionRequired();
+            await opts.agentRoleWrite(request, reply, operator, {
+              kind: 'delete',
+              catId: request.params.id,
+              expectedRevision: parsed.data.expectedRevision,
+            });
+          } else deleteRuntimeCat(projectRoot, request.params.id);
         } catch (err) {
           if (overrideBackup) await setRuntimeOverride(request.params.id, overrideBackup, 'none');
           throw err;
@@ -1954,7 +2026,7 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
       return { deleted: true, id: request.params.id, updatedBy: operator };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      if (err instanceof MemberConfigurationConflict || err instanceof MemberConfigurationRevisionRequired) {
+      if (err instanceof Error && 'statusCode' in err && typeof err.statusCode === 'number') {
         reply.status(err.statusCode);
       } else if (/not found/i.test(message)) {
         reply.status(404);

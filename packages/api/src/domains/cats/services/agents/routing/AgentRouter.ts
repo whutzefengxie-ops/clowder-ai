@@ -54,6 +54,7 @@ import { DeliveryCursorStore } from '../../stores/ports/DeliveryCursorStore.js';
 import type { IDraftStore } from '../../stores/ports/DraftStore.js';
 import type { IMessageStore } from '../../stores/ports/MessageStore.js';
 import type { ISessionChainStore } from '../../stores/ports/SessionChainStore.js';
+import type { StoreReadOptions } from '../../stores/ports/StoreReadOptions.js';
 import type { ITaskStore } from '../../stores/ports/TaskStore.js';
 import type { IThreadStore, ThreadRoutingPolicyV1 } from '../../stores/ports/ThreadStore.js';
 import { DEFAULT_THREAD_ID } from '../../stores/ports/ThreadStore.js';
@@ -525,6 +526,7 @@ export interface AgentRouterOptions {
   toolUsageCounter?: import('../../tool-usage/ToolUsageCounter.js').ToolUsageCounter;
   /** F188 Phase F AC-F10: Tool event log (append-only sequence) */
   toolEventLog?: import('../../tool-usage/ToolEventLog.js').ToolEventLog;
+  persistRecallEvents?: import('../../../../memory/recall-correlation-hook.js').PersistRecallEvents;
   /** F188 Phase F AC-F10 (AS-4): Skill load event log */
   skillLoadEventLog?: import('../../tool-usage/SkillLoadEventLog.js').SkillLoadEventLog;
   /** F155 B-4: Independent guide session store */
@@ -565,13 +567,14 @@ export interface AgentRouterOptions {
   personMemoryProposalStatusContextResolver?: import('../../../../memory/people/PersonMemoryProposalStatusContextResolver.js').PersonMemoryProposalStatusContextResolver;
   /** F287: invocation-bound Cue Plane adapter. */
   memoryCuePromptService?: import('../../../../memory/cue/MemoryCueInvocationPromptService.js').MemoryCueInvocationPromptResolver;
-  matterMemoryService?: import('../invocation/invoke-single-cat.js').InvocationDeps['matterMemoryService'];
+  matterOpeningPrompt?: import('../invocation/invoke-single-cat.js').InvocationDeps['matterOpeningPrompt'];
   contextSourceAdmission?: import('../../../../memory/cue/ContextSourceAdmission.js').ContextSourceAdmission;
   profileCueOpportunitySource?: import('../../../../memory/cue/sources/ProfileMemoryCueSource.js').ProfileMemoryCueSource;
   threadOverviewOpportunitySource?: import('../../../../memory/cue/sources/ThreadOverviewMemoryCueSource.js').ThreadOverviewMemoryCueSource;
   eventCueOpportunitySource?: import('../../../../memory/cue/sources/EventMemoryCueSource.js').EventMemoryCueSource;
   /** F231 canonical profile owner for F299 source-lifecycle binding. */
   profileRepository?: import('../../profile/ProfileRepository.js').FileProfileRepository;
+  readOpeningCapsule?: import('../providers/l0-input-capture.js').OpeningCapsuleReader;
   /** Durable source admission for route-serial occupied-slot Queue fallback. */
 }
 
@@ -633,6 +636,7 @@ export class AgentRouter {
   private toolUsageCounter?: import('../../tool-usage/ToolUsageCounter.js').ToolUsageCounter;
   /** F188 Phase F AC-F10 */
   private toolEventLog?: import('../../tool-usage/ToolEventLog.js').ToolEventLog;
+  private persistRecallEvents?: import('../../../../memory/recall-correlation-hook.js').PersistRecallEvents;
   /** F188 Phase F AC-F10 AS-4 */
   private skillLoadEventLog?: import('../../tool-usage/SkillLoadEventLog.js').SkillLoadEventLog;
   /** F155 B-4 */
@@ -669,12 +673,13 @@ export class AgentRouter {
   private personMemoryProposalStatusContextResolver?: import('../../../../memory/people/PersonMemoryProposalStatusContextResolver.js').PersonMemoryProposalStatusContextResolver;
   /** F287 */
   private memoryCuePromptService?: import('../../../../memory/cue/MemoryCueInvocationPromptService.js').MemoryCueInvocationPromptResolver;
-  private matterMemoryService?: import('../invocation/invoke-single-cat.js').InvocationDeps['matterMemoryService'];
+  private matterOpeningPrompt?: import('../invocation/invoke-single-cat.js').InvocationDeps['matterOpeningPrompt'];
   private contextSourceAdmission?: import('../../../../memory/cue/ContextSourceAdmission.js').ContextSourceAdmission;
   private profileCueOpportunitySource?: import('../../../../memory/cue/sources/ProfileMemoryCueSource.js').ProfileMemoryCueSource;
   private threadOverviewOpportunitySource?: import('../../../../memory/cue/sources/ThreadOverviewMemoryCueSource.js').ThreadOverviewMemoryCueSource;
   private eventCueOpportunitySource?: import('../../../../memory/cue/sources/EventMemoryCueSource.js').EventMemoryCueSource;
   private profileRepository?: import('../../profile/ProfileRepository.js').FileProfileRepository;
+  private readonly readOpeningCapsule?: import('../providers/l0-input-capture.js').OpeningCapsuleReader;
   private speechMentionRe: RegExp;
 
   private rebuildRuntimeCaches(agentRegistry: AgentRegistry): void {
@@ -746,6 +751,7 @@ export class AgentRouter {
     this.humanDispositionFeedbackContextService = options.humanDispositionFeedbackContextService;
     this.toolUsageCounter = options.toolUsageCounter;
     this.toolEventLog = options.toolEventLog;
+    this.persistRecallEvents = options.persistRecallEvents;
     this.skillLoadEventLog = options.skillLoadEventLog;
     this.guideSessionStore = options.guideSessionStore;
     this.dismissTracker = options.dismissTracker;
@@ -766,12 +772,13 @@ export class AgentRouter {
     this.injectionTraceStore = options.injectionTraceStore;
     this.personMemoryProposalStatusContextResolver = options.personMemoryProposalStatusContextResolver;
     this.memoryCuePromptService = options.memoryCuePromptService;
-    this.matterMemoryService = options.matterMemoryService;
+    this.matterOpeningPrompt = options.matterOpeningPrompt;
     this.contextSourceAdmission = options.contextSourceAdmission;
     this.profileCueOpportunitySource = options.profileCueOpportunitySource;
     this.eventCueOpportunitySource = options.eventCueOpportunitySource;
     this.threadOverviewOpportunitySource = options.threadOverviewOpportunitySource;
     this.profileRepository = options.profileRepository;
+    this.readOpeningCapsule = options.readOpeningCapsule;
   }
 
   refreshFromRegistry(agentRegistry: AgentRegistry): void {
@@ -1284,6 +1291,7 @@ export class AgentRouter {
       publicConversation?: boolean;
       explicitTargetCats?: readonly CatId[];
     },
+    readOptions?: StoreReadOptions,
   ): Promise<RoutingPreviewResponse> {
     const { mentions: mentionedCats, routing_warnings } = options?.explicitTargetCats
       ? { mentions: [...options.explicitTargetCats], routing_warnings: [] }
@@ -1320,7 +1328,7 @@ export class AgentRouter {
     if (namedPlugin.length > 0) {
       return { targetCats: [], reason: { kind: 'current_message_mentions' }, unavailableTargets: namedPlugin };
     }
-    const result = await this.resolveImplicitTargetPreview(message, threadId, options);
+    const result = await this.resolveImplicitTargetPreview(message, threadId, options, readOptions);
     const unavailableTargets = this.filterKnownCats(mentionedCats).filter((id) => !this.isRoutableCat(id));
     return unavailableTargets.length
       ? {
@@ -1336,6 +1344,7 @@ export class AgentRouter {
     message: string,
     threadId: string,
     options?: { prospectivePreferredCats?: readonly CatId[] },
+    readOptions?: StoreReadOptions,
   ): Promise<RoutingPreviewResponse> {
     const prospective = options?.prospectivePreferredCats !== undefined;
     if (!prospective && !this.threadStore) {
@@ -1374,7 +1383,7 @@ export class AgentRouter {
     }
 
     if (!prospective && this.threadStore) {
-      const mentions = await findLastUserMentions(this.messageStore, threadId);
+      const mentions = await findLastUserMentions(this.messageStore, threadId, readOptions);
       for (const catId of this.filterKnownCats(mentions)) {
         const resolved = this.filterRoutableCats([catId]);
         if (resolved.length > 0) return project(resolved, 'previous_user_mentions');
@@ -1418,14 +1427,20 @@ export class AgentRouter {
   async previewTargets(
     message: string,
     options: { threadId: string; prospectivePreferredCats?: readonly CatId[]; explicitTargetCats?: readonly CatId[] },
+    readOptions?: StoreReadOptions,
   ): Promise<RoutingPreviewResponse> {
-    return this.resolveTargetPreview(message, options.threadId, {
-      publicConversation: true,
-      ...(options.explicitTargetCats ? { explicitTargetCats: options.explicitTargetCats } : {}),
-      ...(options.prospectivePreferredCats === undefined
-        ? {}
-        : { prospectivePreferredCats: options.prospectivePreferredCats }),
-    });
+    return this.resolveTargetPreview(
+      message,
+      options.threadId,
+      {
+        publicConversation: true,
+        ...(options.explicitTargetCats ? { explicitTargetCats: options.explicitTargetCats } : {}),
+        ...(options.prospectivePreferredCats === undefined
+          ? {}
+          : { prospectivePreferredCats: options.prospectivePreferredCats }),
+      },
+      readOptions,
+    );
   }
 
   /** Read-only target resolution used before route admission. */
@@ -1504,7 +1519,7 @@ export class AgentRouter {
         ...(this.freshnessStateStore ? { freshnessStateStore: this.freshnessStateStore } : {}),
         ...(this.runtimeInteractionPort ? { runtimeInteractionPort: this.runtimeInteractionPort } : {}),
         ...(this.memoryCuePromptService ? { memoryCuePromptService: this.memoryCuePromptService } : {}),
-        ...(this.matterMemoryService ? { matterMemoryService: this.matterMemoryService } : {}),
+        ...(this.matterOpeningPrompt ? { matterOpeningPrompt: this.matterOpeningPrompt } : {}),
         ...(this.contextSourceAdmission ? { contextSourceAdmission: this.contextSourceAdmission } : {}),
         ...(this.profileCueOpportunitySource ? { profileCueOpportunitySource: this.profileCueOpportunitySource } : {}),
         ...(this.threadOverviewOpportunitySource
@@ -1512,6 +1527,7 @@ export class AgentRouter {
           : {}),
         ...(this.eventCueOpportunitySource ? { eventCueOpportunitySource: this.eventCueOpportunitySource } : {}),
         ...(this.profileRepository ? { profileRepository: this.profileRepository } : {}),
+        ...(this.readOpeningCapsule ? { readOpeningCapsule: this.readOpeningCapsule } : {}),
       },
       messageStore: this.messageStore,
       deliveryCursorStore: this.deliveryCursorStore,
@@ -1530,6 +1546,7 @@ export class AgentRouter {
         : {}),
       ...(this.toolUsageCounter ? { toolUsageCounter: this.toolUsageCounter } : {}),
       ...(this.toolEventLog ? { toolEventLog: this.toolEventLog } : {}),
+      persistRecallEvents: this.persistRecallEvents,
       ...(this.skillLoadEventLog ? { skillLoadEventLog: this.skillLoadEventLog } : {}),
       ...(this.worldContextProvider ? { worldContextProvider: this.worldContextProvider } : {}),
       ...(this.worldStore ? { worldStore: this.worldStore } : {}),

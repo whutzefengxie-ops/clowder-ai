@@ -10,6 +10,10 @@ const api = process.env.CAT_CAFE_TEST_API_BUILD_ROOT ?? resolve(import.meta.dirn
 export async function copyBundledBuildDependencies(root, fromSource = false) {
   const mode = fromSource ? 'src' : 'dist';
   const extension = fromSource ? 'ts' : 'js';
+  const agentAccessArchive = '../agent-access-plugin/dist/plugin/package.tgz';
+  const archiveTarget = join(root, agentAccessArchive);
+  await mkdir(dirname(archiveTarget), { recursive: true });
+  await cp(resolve(api, agentAccessArchive), archiveTarget);
   await mkdir(join(root, mode, 'domains/plugin'), { recursive: true });
   for (const name of ['bundled-plugin-definitions', 'package-capability-admission']) {
     await cp(
@@ -17,6 +21,9 @@ export async function copyBundledBuildDependencies(root, fromSource = false) {
       join(root, mode, 'domains/plugin', `${name}.${extension}`),
     );
   }
+  const declaration = join('domains/plugin/declared', `agent-adapter-contract.${extension}`);
+  await mkdir(dirname(join(root, mode, declaration)), { recursive: true });
+  await cp(join(api, mode, declaration), join(root, mode, declaration));
   await symlink(
     join(api, mode, 'domains/cats'),
     join(root, mode, 'domains/cats'),
@@ -44,6 +51,14 @@ export async function bundledBuildFixture(t, description, fromSource = false, { 
   );
   await writeFile(join(root, 'package.json'), '{"type":"module"}\n');
   await copyBundledBuildDependencies(root, fromSource);
+  // Dot-only cases replace or remove their own source files. They don't select the memory release.
+  await writeFile(
+    join(
+      root,
+      fromSource ? 'src/domains/plugin/memory-plugin-manifest.ts' : 'dist/domains/plugin/memory-plugin-manifest.js',
+    ),
+    'export const BUNDLED_MEMORY_DEFINITIONS = [];\n',
+  );
   const producer = await readFile(
     join(
       api,
@@ -92,7 +107,7 @@ export async function bundledBuildFixture(t, description, fromSource = false, { 
       `bundled-plugin-definitions.${fromSource ? 'ts' : 'js'}`,
     );
     const script = await readFile(scriptPath, 'utf8');
-    const prebuiltDefinition = /\s*prebuilt: \{ sha256: '[a-f0-9]{64}' \},\n/gm;
+    const prebuiltDefinition = /\s*prebuilt: \{ sha256: '[a-f0-9]{64}' \},\r?\n/gm;
     assert.equal([...script.matchAll(prebuiltDefinition)].length, 1);
     await writeFile(
       scriptPath,
