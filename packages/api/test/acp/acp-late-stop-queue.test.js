@@ -243,10 +243,10 @@ async function exerciseLateExit(t, bridged, failedWrite) {
   if (failedWrite) {
     const store = failedWrite === 'commitLifecycleResponseTerminal' ? f.messages : f.turns;
     const write = store[failedWrite].bind(store);
-    t.mock.method(store, failedWrite, (id, value) => {
+    t.mock.method(store, failedWrite, (id, value, ...rest) => {
       const oldTurnWrite = id === old.invocationId || value?.invocationId === old.invocationId;
       if (oldTurnWrite && ++writeAttempts === 1) throw new Error('transient original Stop write failure');
-      return write(id, value);
+      return write(id, value, ...rest);
     });
   }
   const exitRequestedAt = Date.now();
