@@ -8,3 +8,11 @@ export function resolveDshHome(configured = process.env.DSH_HOME): string {
   if (!isAbsolute(home)) throw Error('dsh_setup_custom_startup');
   return resolve(home);
 }
+
+/** Resolve native defaults from the ACP child's HOME, even if the Host differs. */
+export function resolveLaunchDshHome(env: Readonly<Record<string, string | undefined>>): string {
+  const configured = env.DSH_HOME;
+  if (configured !== undefined && configured.trim() !== '') return resolveDshHome(configured);
+  const home = process.platform === 'win32' ? env.USERPROFILE?.trim() || env.HOME?.trim() : env.HOME?.trim();
+  return resolveDshHome(join(home || homedir(), '.dsh'));
+}

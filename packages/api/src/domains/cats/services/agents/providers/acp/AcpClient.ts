@@ -190,6 +190,22 @@ export class AcpTimeoutError extends Error {
   }
 }
 
+export function dshResumeBindingError(error: unknown, servers: readonly { name: string }[]): AcpSessionBindingError {
+  const reason =
+    error instanceof AcpTimeoutError
+      ? 'dsh_resume_timeout: 等待恢复原会话超时，已保留原历史。'
+      : describeDshResumeFailure(
+          error instanceof AcpProtocolError && error.code === -32603 ? error.data : undefined,
+          servers,
+        );
+  return new AcpSessionBindingError(reason);
+}
+
+export function assertDshResumedIdentity(expected: string, restored: string | undefined): void {
+  if (restored && restored !== expected)
+    throw new AcpSessionBindingError('dsh_resume_id_mismatch: 客户端返回了其他会话，已保留原历史。');
+}
+
 export class AcpStreamIdleError extends Error {
   public readonly code = 'STREAM_IDLE_STALL';
   constructor(
@@ -230,7 +246,7 @@ interface PendingAcpRequest {
 }
 
 /** Only these keys may cross into host-side native-home resolution; never the whole child env. */
-const NATIVE_HOME_ENV_KEYS = ['HOME', 'USERPROFILE', 'KIMI_CODE_HOME'] as const;
+const NATIVE_HOME_ENV_KEYS = ['HOME', 'USERPROFILE', 'KIMI_CODE_HOME', 'DSH_HOME'] as const;
 
 export class AcpClient {
   private providerDiagnosticTail = '';
@@ -239,6 +255,10 @@ export class AcpClient {
 
   get agentCapabilities(): AcpInitializeResult['agentCapabilities'] | undefined {
     return this.initResult?.agentCapabilities;
+  }
+
+  get isDsh(): boolean {
+    return this.initResult?.agentInfo?.name === 'deepseek-harness-acp';
   }
 
   /** Private DSH turn extension negotiated after initialize; null for ordinary ACP. */
@@ -650,14 +670,7 @@ export class AcpClient {
       mcpServers: compatible,
       ...(meta ? { _meta: meta } : {}),
     }).catch((error: unknown) => {
-      if (
-        method === ACP_METHODS.sessionResume &&
-        this.initResult?.agentInfo?.name === 'deepseek-harness-acp' &&
-        error instanceof AcpProtocolError &&
-        error.code === -32603
-      ) {
-        throw new AcpSessionBindingError(describeDshResumeFailure(error.data, compatible));
-      }
+      if (this.isDsh) throw dshResumeBindingError(error, compatible);
       if (
         this.initResult?.agentInfo?.name === PI_BRIDGE_NAME &&
         error instanceof AcpProtocolError &&
@@ -666,6 +679,8 @@ export class AcpClient {
         throw new AcpSessionBindingError(error.message, { cause: error });
       throw error;
     });
+    const restoredId = resp.result?.sessionId;
+    if (this.isDsh) assertDshResumedIdentity(sessionId, typeof restoredId === 'string' ? restoredId : undefined);
     log.info(
       { sessionId, durationMs: Date.now() - t0, hasResult: !!resp.result },
       'ACP session/load: response received',
@@ -673,7 +688,7 @@ export class AcpClient {
     return this.liveSessions.remember(
       {
         ...resp.result,
-        sessionId: typeof resp.result?.sessionId === 'string' ? resp.result.sessionId : sessionId,
+        sessionId: typeof restoredId === 'string' ? restoredId : sessionId,
       } as AcpNewSessionResult,
       effectiveCwd,
       compatible,

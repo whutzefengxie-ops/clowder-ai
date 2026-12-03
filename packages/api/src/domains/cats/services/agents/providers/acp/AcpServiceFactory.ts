@@ -431,12 +431,12 @@ export async function createAcpServiceForConfig(
     { ...process.env, ...spawn.env },
   );
   const originalArgs = bootstrap.args;
-  const nativeDsh = inspectDshNativeLaunch({
+  const dshDefaultsLaunch = {
     command: bootstrap.command,
     args: originalArgs,
-    env: spawn.env ?? {},
     projectRoot: bootstrap.projectRoot,
-  });
+  };
+  const nativeDsh = inspectDshNativeLaunch({ ...dshDefaultsLaunch, env: spawn.env ?? {} });
   bootstrap.args = await prepareDshSecretPatch(
     bootstrap.command,
     originalArgs,
@@ -529,7 +529,11 @@ export async function createAcpServiceForConfig(
     },
   });
   const preparedEnv = environment.preparedEnv;
-  const construction = { account: accountConstruction, environment: environment.projection };
+  const construction = {
+    account: accountConstruction,
+    environment: environment.projection,
+    dshDefaultModel: verified.dshDefaultModel,
+  };
   const assertConstructionCurrent = () => {
     if (
       resolveCurrentAcpConfig &&
@@ -563,6 +567,8 @@ export async function createAcpServiceForConfig(
     createStdioClient: input.createClient,
     ...(turnPatch ? { dshTurnInput: true } : {}),
     ...(nativeDsh ? { nativeDsh } : {}),
+    ...(verified.dshDefaultModel ? { dshDefaultModel: verified.dshDefaultModel } : {}),
+    dshDefaultsLaunch,
     ...(desktopL0?.supported
       ? {
           dshL0Startup: (body) =>

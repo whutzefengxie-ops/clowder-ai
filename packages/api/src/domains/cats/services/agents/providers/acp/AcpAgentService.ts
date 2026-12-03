@@ -32,6 +32,10 @@ import { getCatEffort } from '../../../../../../config/cat-config-loader.js';
 import { getCatModel } from '../../../../../../config/cat-models.js';
 import { readDshNativeAccount } from '../../../../../../config/native-accounts/dsh-account.js';
 import type { DshNativeLaunch } from '../../../../../../config/native-accounts/dsh-installation.js';
+import {
+  type DshDefaultsLaunch,
+  readDshNativeDefaultModel,
+} from '../../../../../../config/native-accounts/dsh-native-default-model.js';
 import { readKimiNativeAccount } from '../../../../../../config/native-accounts/kimi-account.js';
 import type { KimiNativeLaunch } from '../../../../../../config/native-accounts/kimi-installation.js';
 import { createModuleLogger } from '../../../../../../infrastructure/logger.js';
@@ -98,7 +102,11 @@ import {
   resolveKimiShareDir,
 } from './kimi/kimi-turn-outcome.js';
 import { AcpChildExitTimeout } from './lifecycle/acp-child-shutdown.js';
-import { captureNativeDefaults, defaultsForNativeResume } from './native-session-defaults.js';
+import {
+  captureNativeDefaults,
+  configureDshNativeSession,
+  defaultsForNativeResume,
+} from './native-session-defaults.js';
 import {
   applySessionConfiguration,
   reportedSessionModel,
@@ -194,6 +202,10 @@ export interface AcpAgentServiceConfig {
   defaultPermissionDecision?: 'allow' | 'reject';
   /** Factory-verified installed native DSH, separate from ordinary pooled sessions. */
   nativeDsh?: DshNativeLaunch;
+  /** Opaque model value from the admitted Desktop ACP profile. */
+  dshDefaultModel?: string;
+  /** Registered launch before the Host adds its per-turn overrides. */
+  dshDefaultsLaunch?: DshDefaultsLaunch;
   createStdioClient?: CreateAcpMemberClient;
   nativeKimi?: KimiNativeLaunch;
   antigravity?: AgyAcpConfig;
@@ -279,6 +291,8 @@ export class AcpAgentService implements AgentService {
    */
   readonly windowsProviderHosts = false;
   private readonly nativeDsh?: DshNativeLaunch;
+  private readonly dshDefaultModel?: string;
+  private readonly dshDefaultsLaunch?: DshDefaultsLaunch;
   private readonly createStdioClient?: CreateAcpMemberClient;
   private readonly dshTurnInput: boolean;
   private readonly dshL0Startup?: AcpAgentServiceConfig['dshL0Startup'];
@@ -327,6 +341,8 @@ export class AcpAgentService implements AgentService {
     this.dshTurnInput = config.dshTurnInput === true;
     this.dshL0Startup = config.dshL0Startup;
     this.nativeDsh = config.nativeDsh;
+    this.dshDefaultModel = config.dshDefaultModel;
+    this.dshDefaultsLaunch = config.dshDefaultsLaunch ?? config.nativeDsh;
     this.createStdioClient = config.createStdioClient;
     this.nativeKimi = config.nativeKimi;
     this.antigravity = config.antigravity;
@@ -761,6 +777,8 @@ export class AcpAgentService implements AgentService {
       ): Promise<AcpNewSessionResult>;
       setSessionPermissionHandler(sessionId: string, handler?: AcpPermissionHandler): void;
       readonly agentCapabilities?: AcpInitializeResult['agentCapabilities'];
+      readonly isDsh?: boolean;
+      readonly spawnContext?: SpawnContextCarrier['spawnContext'];
       setSessionConfigOption(sessionId: string, configId: string, value: string): Promise<unknown>;
       setSessionModel(sessionId: string, modelId: string): Promise<void>;
       closeSession(sessionId: string): Promise<void>;
@@ -979,12 +997,32 @@ export class AcpAgentService implements AgentService {
       ];
 
       let nativeDefaults: { model?: string; effort?: string } = {};
-      // Exact imports preserve the loaded settings unless the member requests an override.
-      if (nativeTool && resumeSessionId && !boundAgyResume && !requireExactResume) {
+      if (nativeTool && resumeSessionId && !boundAgyResume && !requireExactResume && !client.isDsh) {
         nativeDefaults = await defaultsForNativeResume(client, cwd, preferences, () => client.newSession(cwd, []));
       }
       const configureNative = async (session: AcpNewSessionResult, fresh = false) => {
         if (!nativeTool) return;
+        if (client.isDsh && !requireExactResume) {
+          const defaultModel =
+            this.dshDefaultModel ??
+            (!fresh &&
+            this.dshDefaultsLaunch &&
+            client.spawnContext &&
+            (preferences.model === undefined || preferences.effort === undefined)
+              ? readDshNativeDefaultModel(this.dshDefaultsLaunch, client.spawnContext.env)
+              : undefined);
+          const scope = JSON.stringify([
+            this.catId,
+            this.poolKey.providerProfile,
+            cwd,
+            options?.auditContext?.userId,
+            options?.executionAccount?.accountRef,
+            session.sessionId,
+          ]);
+          const configured = await configureDshNativeSession(client, session, scope, preferences, fresh, defaultModel);
+          adoptObservedNativeModel(reportedSessionModel(configured));
+          return;
+        }
         if (fresh) nativeDefaults = await captureNativeDefaults(client, session, cwd, preferences.model);
         const configured = await applySessionConfiguration(client, session, {
           model: preferences.model || nativeDefaults.model,
@@ -1420,6 +1458,7 @@ export class AcpAgentService implements AgentService {
         throw new Error(`${agy ? 'AGY' : 'DSH Desktop'} ACP returned an empty turn; no automatic replay was attempted`);
       if (
         !requireExactResume &&
+        !client.isDsh &&
         resumeDisposition === 'resumed' &&
         eventCount === 0 &&
         promptElapsedMs < RESUME_EMPTY_THRESHOLD_MS

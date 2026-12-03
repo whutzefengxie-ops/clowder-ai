@@ -680,7 +680,7 @@ test('Agent access discovery executes the same standalone entrypoint from a Mana
         require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
           const { id, method, params, result } = JSON.parse(line);
           const send = (message) => console.log(JSON.stringify({ jsonrpc: '2.0', ...message }));
-          if (method === 'initialize') send({ id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} }, mcpCapabilities: {} } } });
+          if (method === 'initialize') send({ id, result: { protocolVersion: 1, agentInfo: { name: 'deepseek-harness-acp', version: 'fixture' }, agentCapabilities: { sessionCapabilities: { resume: {} }, mcpCapabilities: {} } } });
           if (method === '_clowder/hello') {
             if (params.protocol !== 1) process.exit(6);
             send({ id, result: { protocol: 1, bridge: 'cat-cafe-dsh-turn', steer: true, nativeTurns: true } });
@@ -694,7 +694,8 @@ test('Agent access discovery executes the same standalone entrypoint from a Mana
           if (method === '_clowder/turn/status') send({ id, result: { state: 'read', nativeTurnId: 12 } });
           if (method === 'session/new' || method === 'session/resume') {
             if (params.mcpServers[0].env[0].value !== '${mcpSecret}') process.exit(2);
-            send({ id, result: { sessionId: params.sessionId ?? 'same-acp-native' } });
+            if (params.sessionId === 'missing-dsh-id') send({ id, error: { code: -32000, message: 'untrusted fixture detail' } });
+            else send({ id, result: { sessionId: params.sessionId === 'mismatched-dsh-id' ? 'another-native-id' : params.sessionId ?? 'same-acp-native' } });
           }
           if (method === 'session/prompt') {
             if (params.sessionId === 'fixture-early-stop') process.exit(4);
@@ -736,6 +737,7 @@ test('Agent access discovery executes the same standalone entrypoint from a Mana
   try {
     assert.deepEqual(await acp.initialize(), {
       protocolVersion: 1,
+      agentInfo: { name: 'deepseek-harness-acp', version: 'fixture' },
       agentCapabilities: { sessionCapabilities: { resume: {} }, mcpCapabilities: {} },
     });
     const mcp = [
@@ -755,6 +757,12 @@ test('Agent access discovery executes the same standalone entrypoint from a Mana
     assert.equal(sessionId, 'same-acp-native');
     const historyId = 'fixture-existing-native-id-from-history';
     assert.equal((await acp.loadSession(historyId, projectRoot, mcp)).sessionId, historyId);
+    await assert.rejects(acp.loadSession('missing-dsh-id', projectRoot, mcp), (error) => {
+      assert.match(error.message, /dsh_resume_unclassified/);
+      assert.doesNotMatch(error.message, /untrusted fixture detail/);
+      return true;
+    });
+    await assert.rejects(acp.loadSession('mismatched-dsh-id', projectRoot, mcp), /dsh_resume_id_mismatch/);
     const refreshedMcp = mcp.map((server) => ({
       ...server,
       env: server.env.map(({ name, value }) => ({
@@ -773,7 +781,7 @@ test('Agent access discovery executes the same standalone entrypoint from a Mana
     assert.deepEqual(await turn.next(), { done: true, value: 'end_turn' });
     assert.equal(acp.hasPromptFinalResponse(historyId), true);
     assert.equal(acp.isSessionSafeForReuse(historyId), true);
-    assert.deepEqual(acpCommands, ['newSession', 'loadSession', 'loadSession', 'prompt']);
+    assert.deepEqual(acpCommands, ['newSession', 'loadSession', 'loadSession', 'loadSession', 'loadSession', 'prompt']);
     assert.deepEqual(await acp.probeTurnBridge(), {
       protocol: 1,
       bridge: 'cat-cafe-dsh-turn',

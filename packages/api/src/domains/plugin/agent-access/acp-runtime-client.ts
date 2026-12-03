@@ -37,6 +37,8 @@ import {
   AcpSessionCancelledError,
   AcpStreamIdleError,
   AcpTimeoutError,
+  assertDshResumedIdentity,
+  dshResumeBindingError,
   launchAcpChild,
 } from '../../cats/services/agents/providers/acp/AcpClient.js';
 import {
@@ -97,6 +99,7 @@ export class AgentAccessAcpRuntimeClient {
   #wire?: ReturnType<typeof createAcpWriteApprovalPort>;
   #requests?: ReturnType<typeof createNativeAcpRequests>;
   #capabilities?: AcpInitializeResult['agentCapabilities'];
+  #dsh = false;
   #recentCapacity: AcpCapacitySignal | null = null;
 
   constructor(
@@ -126,6 +129,9 @@ export class AgentAccessAcpRuntimeClient {
   }
   get agentCapabilities() {
     return this.#capabilities;
+  }
+  get isDsh() {
+    return this.#dsh;
   }
   get promptCapabilities(): Readonly<AcpPromptCapabilities> | undefined {
     return this.#capabilities && { ...this.#capabilities.promptCapabilities };
@@ -222,6 +228,7 @@ export class AgentAccessAcpRuntimeClient {
     try {
       const result = (await this.#connection.initialize()) as AcpInitializeResult;
       this.#capabilities = result.agentCapabilities;
+      this.#dsh = result.agentInfo?.name === 'deepseek-harness-acp';
       return result;
     } finally {
       revoke?.();
@@ -354,13 +361,18 @@ export class AgentAccessAcpRuntimeClient {
         : operation === 'resumeSession' || resumeOnLoad
           ? ACP_METHODS.sessionResume
           : ACP_METHODS.sessionLoad;
-    return sessionResultSchema.parse(
-      await this.#command(request, {
-        method,
-        params: { cwd, ...(sessionId === undefined ? {} : { sessionId }) },
-        mcp: byReference,
-      }),
-    );
+    const restored = await this.#command(request, {
+      method,
+      params: { cwd, ...(sessionId === undefined ? {} : { sessionId }) },
+      mcp: byReference,
+    })
+      .then((value) => sessionResultSchema.parse(value))
+      .catch((error: unknown) => {
+        if (this.#dsh && sessionId) throw dshResumeBindingError(error, servers);
+        throw error;
+      });
+    if (this.#dsh && sessionId) assertDshResumedIdentity(sessionId, restored.sessionId);
+    return restored;
   }
 
   newSession(cwd = this.config.cwd, servers: AcpMcpServer[] = []) {

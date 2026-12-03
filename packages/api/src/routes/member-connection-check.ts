@@ -111,7 +111,7 @@ async function resolveDshConnectionTarget(
         import('../domains/cats/services/agents/providers/dsh-secret-patch.js'),
         import('./dsh-setup-launch.js'),
       ]);
-      const isolated = createDshCheckLaunch(binding);
+      let isolated: ReturnType<typeof createDshCheckLaunch> | undefined;
       let client: ReturnType<CreateDshMemberConnectionClient> | undefined;
       let timedOut = false;
       const deadline = setTimeout(() => {
@@ -119,6 +119,12 @@ async function resolveDshConnectionTarget(
         void client?.close().catch(() => {});
       }, 60_000);
       try {
+        // Stage the guarded launch inside the admitted private root for explicitly isolated checks.
+        const privateParent =
+          process.platform === 'win32' && process.env.CAT_CAFE_DSH_ACP_BOOTSTRAP_ROOT
+            ? dshSetupBootstrap(binding.launch).verifyCwd()
+            : undefined;
+        isolated = createDshCheckLaunch(binding, privateParent);
         const args = await prepareDshSecretPatch(
           isolated.launch.command,
           isolated.launch.args,
@@ -168,7 +174,7 @@ async function resolveDshConnectionTarget(
       } finally {
         clearTimeout(deadline);
         await client?.close().catch(() => {});
-        isolated.close();
+        isolated?.close();
       }
     },
   };
