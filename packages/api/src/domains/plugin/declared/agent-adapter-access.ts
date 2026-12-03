@@ -17,7 +17,7 @@ import { ExternalPluginRuntimeError } from '../external-runtime/types.js';
 import type { PluginInventoryStore } from '../host-inventory/ports.js';
 import type { PluginInstanceRecord, PluginPackageProvenance } from '../host-inventory/types.js';
 
-import { matchesOfficialAgentSource } from './agent-adapter-official-clients.js';
+import { matchesOfficialAgentSource, officialDshClient } from './agent-adapter-official-clients.js';
 import {
   type AgentAdapterSessionInvocation,
   type AgentAdapterSessionScope,
@@ -154,11 +154,15 @@ export function createAgentAdapterAccess(
   }
   return {
     registerSession(admission: PluginRuntimeAdmission, registry: SessionImplementationRegistry) {
-      const instance = admission.instance;
+      const { instance, packageRecord } = admission;
       const declaration = runtime.agentAdapter(instance.pluginInstanceId, instance.packageDigest);
       const lifetime = runtime.operationActivationSignal(instance.pluginInstanceId);
       if (!declaration || !lifetime) return;
       const ref = { pluginId: instance.pluginId, contributionId: declaration.id };
+      const requireExactSavedResume =
+        ref.pluginId === officialDshClient.pluginId &&
+        ref.contributionId === officialDshClient.contributionId &&
+        matchesOfficialAgentSource(ref, officialDshClient, packageRecord.provenance, instance.packageDigest);
       const providers = new Map<string, ReturnType<typeof createAgentAdapterSessionProvider>>();
       return registry.register(
         ref,
@@ -167,7 +171,7 @@ export function createAgentAdapterAccess(
           if (existing) return existing;
           const invoke: AgentAdapterSessionInvocation = async (action, args, signal, hostSession) =>
             (await read(ref, action, args, { signal, lifetime, catId, hostSession })).response;
-          const provider = createAgentAdapterSessionProvider(invoke, lifetime);
+          const provider = createAgentAdapterSessionProvider(invoke, lifetime, { requireExactSavedResume });
           providers.set(catId, provider);
           return provider;
         },

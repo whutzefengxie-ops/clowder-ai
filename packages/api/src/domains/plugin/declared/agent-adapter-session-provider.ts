@@ -47,6 +47,7 @@ function isEventStream(value: unknown): value is AsyncIterable<unknown> {
 export function createAgentAdapterSessionProvider(
   invoke: AgentAdapterSessionInvocation,
   lifetime: AbortSignal,
+  options: { readonly requireExactSavedResume?: boolean } = {},
 ): AgentSessionProvider {
   const bindings = new Map<
     string,
@@ -122,7 +123,20 @@ export function createAgentAdapterSessionProvider(
     revalidateInstructions: true,
     usesSessionInstructions: true,
     async openSession(input, signal) {
-      const { sessionId, instructions, model, resume, cwd, config, executionAccount, hostOptions } = input;
+      const {
+        sessionId,
+        instructions,
+        model,
+        resume: requestedResume,
+        cwd,
+        config,
+        executionAccount,
+        hostOptions,
+      } = input;
+      const resume =
+        options.requireExactSavedResume && requestedResume?.nativeSessionId && hostOptions?.registeredAcpLaunch
+          ? { ...requestedResume, onUnavailable: 'fail' as const }
+          : requestedResume;
       const scope: AgentAdapterSessionScope = {
         sessionId,
         cwd,
