@@ -24,6 +24,7 @@ export type AgentAdapterSessionScope = Readonly<
     recordNativeBinding?(binding: NativeSessionBinding): void;
     recordNativeLaunchRejected?(reason: string): void;
     resumeNativeSessionId?: string;
+    resumePolicy?: NonNullable<OpenSessionInput['resume']>['onUnavailable'];
     nativeSessionId?: string;
     prompt?: string;
   }
@@ -145,7 +146,9 @@ export function createAgentAdapterSessionProvider(
                 hostBinding = binding;
               },
               ...(hostOptions === undefined ? {} : { hostOptions }),
-              ...(request === undefined ? {} : { resumeNativeSessionId: request.nativeSessionId }),
+              ...(request === undefined
+                ? {}
+                : { resumeNativeSessionId: request.nativeSessionId, resumePolicy: request.onUnavailable }),
             },
           ),
         );

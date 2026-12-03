@@ -295,7 +295,7 @@ export const grantAgentAdapterDshDesktop: AgentAdapterRuntimeGrant = (request) =
         launches.set(key, launch);
         let opened = false;
         try {
-          const result = await acp.open({ ...input, hostSessionId: key }, signal);
+          const result = await acp.open({ ...input, hostSessionId: key }, signal, scope.resumePolicy === 'fail');
           opened = result.ok;
           return result;
         } finally {

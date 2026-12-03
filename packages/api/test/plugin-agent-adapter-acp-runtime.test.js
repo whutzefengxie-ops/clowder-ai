@@ -117,3 +117,60 @@ test('an ACP adapter can report a resume failure that keeps the old binding inst
   );
   assert.deepEqual(calls, ['resume old-id', 'close']);
 });
+
+for (const onUnavailable of ['fail', 'start_new']) {
+  test(`ACP exact resume refusal and shutdown timeout with ${onUnavailable} policy`, async () => {
+    const signal = new AbortController().signal;
+    const calls = [];
+    const shutdownError = new Error('ACP process did not exit after forced shutdown');
+    const runtime = createAgentAdapterAcpRuntime(
+      async () => ({
+        cwd: 'workspace',
+        client: {
+          async resumeSession(id) {
+            calls.push(`resume ${id}`);
+            throw new AcpProtocolError(-32602, 'No such native session');
+          },
+          async newSession() {
+            calls.push('new session');
+            return { sessionId: 'different-id' };
+          },
+          async close() {
+            calls.push('close');
+            throw shutdownError;
+          },
+        },
+      }),
+      signal,
+    );
+    const provider = createAgentAdapterSessionProvider(async (_, input, signal, scope) => {
+      const result = await runtime.open(
+        {
+          hostSessionId: input.sessionId,
+          resumeNativeSessionId: input.resume?.nativeSessionId,
+        },
+        signal,
+        scope.resumePolicy === 'fail',
+      );
+      return result.ok
+        ? { ok: true, binding: { state: 'bound', nativeSessionId: result.nativeSessionId } }
+        : { ...result, reason: result.reason ?? 'Native resume unavailable' };
+    }, signal);
+
+    const outcome = provider.openSession(
+      {
+        sessionId: 'host',
+        cwd: 'workspace',
+        instructions: 'identity',
+        resume: { nativeSessionId: 'old-id', onUnavailable },
+      },
+      signal,
+    );
+    if (onUnavailable === 'fail') {
+      assert.deepEqual(await outcome, { ok: false, code: 'resume_unavailable', reason: 'Native resume unavailable' });
+    } else {
+      await assert.rejects(outcome, (error) => error === shutdownError);
+    }
+    assert.deepEqual(calls, ['resume old-id', 'close']);
+  });
+}

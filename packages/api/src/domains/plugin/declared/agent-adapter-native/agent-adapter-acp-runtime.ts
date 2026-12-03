@@ -28,7 +28,7 @@ export function createAgentAdapterAcpRuntime(
   ) => Promise<{ client: NativeClient; cwd: string; openSession?: () => Promise<{ sessionId: string }> }>,
   activation: AbortSignal,
   describeResumeFailure?: (error: AcpProtocolError) => string | undefined,
-): AcpRuntime {
+) {
   const sessions = new Map<
     string,
     { client: NativeClient; nativeId: string; startup: Parameters<AcpRuntime['open']>[0]['startup'] }
@@ -48,7 +48,11 @@ export function createAgentAdapterAcpRuntime(
     sessions.clear();
     void Promise.allSettled(previous.map(({ client }) => client.close()));
   });
-  const open: AcpRuntime['open'] = async (input, signal) => {
+  const open = async (
+    input: Parameters<AcpRuntime['open']>[0],
+    signal: AbortSignal,
+    requireExactResume = false,
+  ): ReturnType<AcpRuntime['open']> => {
     const scope = AbortSignal.any([activation, signal]);
     scope.throwIfAborted();
     if (sessions.has(input.hostSessionId)) return { ok: false, code: 'failed' };
@@ -57,6 +61,7 @@ export function createAgentAdapterAcpRuntime(
       void client.close().catch(() => {});
     });
     let opened = false;
+    let preserveResumeRejection = false;
     try {
       scope.throwIfAborted();
       const native = openSession
@@ -74,12 +79,19 @@ export function createAgentAdapterAcpRuntime(
       scope.throwIfAborted();
       if (input.resumeNativeSessionId && error instanceof AcpProtocolError) {
         const reason = describeResumeFailure?.(error);
+        preserveResumeRejection = requireExactResume;
         return reason ? { ok: false, code: 'failed', reason } : { ok: false, code: 'resume_unavailable' };
       }
       throw error;
     } finally {
       close[Symbol.dispose]();
-      if (!opened) await client.close();
+      if (!opened) {
+        await client.close().catch((err) => {
+          if (!preserveResumeRejection) throw err;
+          log.warn({ err, pid: client.pid }, 'ACP process exit not confirmed after exact resume rejection');
+        });
+        if (preserveResumeRejection) scope.throwIfAborted();
+      }
     }
   };
   return {
@@ -134,5 +146,5 @@ export function createAgentAdapterAcpRuntime(
       return session?.client.cancelSession(session.nativeId, true) ?? false;
     },
     release,
-  };
+  } satisfies AcpRuntime;
 }
