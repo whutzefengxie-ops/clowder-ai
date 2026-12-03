@@ -223,8 +223,6 @@ function grantScopedCodexExec(request: Parameters<AgentAdapterRuntimeGrant>[0]):
             ...(speed.kind === 'inherit'
               ? []
               : ['--config', 'service_tier=' + JSON.stringify(speed.kind === 'standard' ? 'default' : 'fast')]),
-            '--sandbox',
-            'read-only',
             ...CODEX_DESKTOP_ISOLATION_ARGS,
             ...CODEX_RESTRICTED_APPS_ARGS,
             ...native.args,
