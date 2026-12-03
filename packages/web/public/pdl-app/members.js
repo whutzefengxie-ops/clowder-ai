@@ -323,6 +323,9 @@ function bindMembers() {
   }
   const officialDshAdapter = 'plugin:official.agent-dsh/dsh';
   const standaloneClaudeSdkAdapter = 'plugin:local.agent-claude-code-sdk-candidate/claude-sdk';
+  function isStandaloneClaudeReadRole(form) {
+    return form.clientId === 'anthropic' && form.carrier === 'sdk' && form.acpAgentProvider === standaloneClaudeSdkAdapter;
+  }
   const officialAgyAdapter = 'plugin:official.agent-agy/agy';
   function dshModelLabel(value) {
     let route = value;
@@ -355,10 +358,13 @@ function bindMembers() {
     return preferences.model;
   }
   function selectedRuntime(form) {
+    if (form.carrier !== 'acp' && form.acpAgentProvider)
+      return meta.runtimes.find((row) => row.id === form.acpAgentProvider && row.memberCarrier === form.carrier);
     if (form.agyAcpEnabled && form.acpAgentProvider === officialAgyAdapter)
       return meta.runtimes.find((row) => row.form.acpAgentProvider === officialAgyAdapter);
     return meta.runtimes.find(function (row) {
       return (
+        !row.memberCarrier &&
         row.form.clientId === form.clientId &&
         row.form.carrier === form.carrier &&
         (form.clientId !== 'google' || row.form.agyNativeEnabled === form.agyNativeEnabled) &&
@@ -849,7 +855,9 @@ function bindMembers() {
       shared = clientSettingsState(),
       pluginRuntimes = meta.runtimes
         .filter(function (row) {
-          return row.acp && row.acp.agentProvider && row.installed;
+          return row.installed && (row.memberCarrier
+            ? row.clientId === f.clientId && row.memberCarrier === f.carrier
+            : row.acp && row.acp.agentProvider);
         })
         .map(function (row) {
           return { id: row.id, label: row.label };
@@ -870,21 +878,20 @@ function bindMembers() {
     if (f.acpAgentProvider === officialDshAdapter || isDsh) {
       d.modelId = typeof f.defaultModel === 'string' ? f.defaultModel : JSON.stringify(f.defaultModel);
     }
-    const claudeReadApproval =
-      state.id &&
-      state.original.clientId === 'anthropic' &&
-      state.original.carrier === 'sdk' &&
-      state.original.acpAgentProvider === standaloneClaudeSdkAdapter &&
-      f.clientId === 'anthropic' &&
-      f.carrier === 'sdk' &&
-      f.acpAgentProvider === standaloneClaudeSdkAdapter;
-    d.executionApproval = f.executionApproval ?? (claudeReadApproval ? '' : 'auto');
+    const claudeReadApproval = isStandaloneClaudeReadRole(f);
+    const savedClaudeReadApproval = state.id && isStandaloneClaudeReadRole(state.original);
+    d.executionApproval =
+      claudeReadApproval && !savedClaudeReadApproval
+        ? (f.standaloneClaudeReadApproval ?? 'ask_user')
+        : (f.executionApproval ?? (claudeReadApproval ? '' : 'auto'));
     const approval = claudeReadApproval
       ? {
           label: tc('memberForm.runtime.claudeReadApproval'),
           help: tc('memberForm.runtime.claudeReadApprovalHelp'),
           options: [
-            ...(!state.original.executionApproval ? [{ v: '', label: tc('memberForm.runtime.claudeReadUnset') }] : []),
+            ...(savedClaudeReadApproval && !state.original.executionApproval
+              ? [{ v: '', label: tc('memberForm.runtime.claudeReadUnset') }]
+              : []),
             { v: 'auto', label: tc('memberForm.runtime.claudeReadAuto') },
             { v: 'ask_user', label: tc('memberForm.runtime.claudeReadOff') },
           ],
@@ -1114,6 +1121,16 @@ function bindMembers() {
       key = memberFields[e.target.dataset.k] || e.target.dataset.k;
     if (!state) return;
     if (key === 'defaultModel' && e.target.dataset.modelId && e.target.value === form().modelDisplay) return;
+    const changesRuntime = key === 'clientId' || key === 'carrier';
+    if (changesRuntime && state.form.carrier !== 'acp') {
+      const f = state.form;
+      const dsh = key === 'clientId' && e.target.value === 'dsh'
+        ? state.dshBinding || meta.runtimes.find((row) => row.dshDesktop && row.installed && !row.acp?.agentProvider)?.form
+        : undefined;
+      const fields = ['acpAgentProvider', 'accountRef', 'accountBindingMode', 'configurationSource', 'cliEffort', 'defaultModel', ...Object.keys(dsh || {})];
+      state.nativeBindings ??= new Map();
+      state.nativeBindings.set(f.clientId + '/' + f.carrier, Object.fromEntries(fields.map((field) => [field, f[field]])));
+    }
     if (key === 'clientId') {
       const f = state.form;
       const fromDsh = !f.acpAgentProvider && isDshDraft(state);
@@ -1163,15 +1180,17 @@ function bindMembers() {
     else if (key === 'cxSandbox' || key === 'cxApproval')
       state.shared[key === 'cxSandbox' ? 'sandboxMode' : 'approvalPolicy'] = e.target.value;
     else if (typeof state.form[key] === 'boolean') state.form[key] = e.target.value === 'true';
-    else if (key === 'executionApproval') state.form.executionApproval = e.target.value || undefined;
-    else if (key === 'defaultModel') {
+    else if (key === 'executionApproval') {
+      state.form.executionApproval = e.target.value || undefined;
+      if (isStandaloneClaudeReadRole(state.form) && (!state.id || !isStandaloneClaudeReadRole(state.original)))
+        state.form.standaloneClaudeReadApproval = e.target.value === 'auto' ? 'auto' : 'ask_user';
+    } else if (key === 'defaultModel') {
       const { value, defaultValue, dataset } = e.target;
       // The display label can replace the input value after typing or picking a provider/model route.
       const renderedRoute = e.type === 'change' && value === defaultValue ? dataset.cur : undefined;
       state.form[key] = e.detail?.comboValue ?? renderedRoute ?? value;
     } else state.form[key] = e.target.value;
     if (e.type === 'change' && (key !== 'defaultModel' || listedModel(state.form))) commitModel(state.form);
-    if (key === 'clientId' || key === 'carrier') state.form.acpAgentProvider = null;
     if (key === 'name') state.form.displayName = e.target.value;
     if (key === 'accountRef' && e.target.value) {
       state.form.configurationSource = 'managed_account';
@@ -1184,6 +1203,13 @@ function bindMembers() {
       state.form.carrier = client.carriers[0][0];
       state.form.accountRef = '';
       state.form.cliEffort = '';
+    }
+    if (changesRuntime) {
+      const f = state.form;
+      const saved = state.nativeBindings?.get(f.clientId + '/' + f.carrier);
+      // A missing reference lets an eligible native role use its default plugin; null is an explicit opt-out.
+      if (saved) Object.assign(f, saved);
+      else f.acpAgentProvider = f.carrier === 'acp' ? null : undefined;
     }
     if (!canFollowAccount(state.form)) delete state.form.accountBindingMode;
     render(true);
@@ -1230,7 +1256,10 @@ function bindMembers() {
       render(true);
       return;
     }
-    if (
+    if (runtime.memberCarrier) {
+      if (runtime.clientId !== state.form.clientId || runtime.memberCarrier !== state.form.carrier) return;
+      state.form.acpAgentProvider = runtime.id;
+    } else if (
       runtime.form.acpAgentProvider === officialAgyAdapter &&
       state.form.clientId === 'google' &&
       state.form.carrier === 'acp' &&
@@ -1638,6 +1667,12 @@ function bindMembers() {
     const state = draft();
     if (state.saveState !== 'idle') return;
     if (form().preferences && form().preferences.invalidEffort) return;
+    if (!state.pendingWrite && isStandaloneClaudeReadRole(state.form) &&
+        (!state.id || !isStandaloneClaudeReadRole(state.original))) {
+      const previous = state.member?.executionApproval;
+      state.form.executionApproval =
+        state.form.standaloneClaudeReadApproval ?? (previous === 'auto' ? 'ask_user' : previous);
+    }
     state.submitted = pdlClone(state.form);
     state.saveState = state.pendingWrite ? 'checking' : 'saving';
     state.saveError = '';
