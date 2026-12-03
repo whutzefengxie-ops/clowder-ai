@@ -43,6 +43,7 @@ export function ProjectDataBinding({
   workspace,
   needed = new Set(),
   readGeneration = 1,
+  socketConnected = false,
   fields,
   target,
   ui,
@@ -51,6 +52,7 @@ export function ProjectDataBinding({
   data: ChatData;
   needed?: ReadonlySet<string>;
   readGeneration?: number;
+  socketConnected?: boolean;
   workspace: ReturnType<typeof useWorkspace>;
   fields: Record<string, unknown>;
   target: () => string;
@@ -72,7 +74,7 @@ export function ProjectDataBinding({
   const recentWorks = useRecentWorks(data, need('project.recentWorks'));
   const desktop = useDesktopUpdateBindings();
   // The sidebar refreshes on reconnect through its own listener.
-  const sidebar = useSidebarBindings(data, Boolean(need('sidebar')));
+  const sidebar = useSidebarBindings(data, Boolean(need('sidebar')), socketConnected);
   const sources = useMessageSourceBindings(data, need('project.sources'));
   const chatOwners = useChatOwnerBindings(data, need('project.chatOwners.proposals'), need('project.chatOwners.vote'));
   const general = useGeneralBindings(data.threadId, ui, (source) => need('project.general.' + source));

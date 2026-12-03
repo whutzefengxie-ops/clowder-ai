@@ -19,7 +19,7 @@ const preferences = {
 };
 beforeEach(() => {
   vi.clearAllMocks();
-  useSidebarProjectionStore.setState({ rows: [] });
+  useSidebarProjectionStore.getState().resetForOwner();
 });
 afterEach(async () => {
   await cleanup();
@@ -134,6 +134,7 @@ it('assigns existing label IDs and archives only the requested project owner thr
 
 it('reads Group preferences on foreground/reconnect/proposal invalidations and ignores hidden visibility changes', async () => {
   vi.mocked(apiFetch).mockImplementation(async (path) => Response.json(path === '/api/labels' ? [] : preferences));
+  useSidebarProjectionStore.setState({ hasCanonicalSnapshot: true });
   const hook = renderHook(() => useSidebarBindings(fixtureData(), true));
   await waitFor(() => expect(hook.result.current.data.owner).not.toBeNull());
   const reads = () => vi.mocked(apiFetch).mock.calls.filter(([path]) => path === '/api/config/thread-attention').length;
@@ -145,6 +146,7 @@ it('reads Group preferences on foreground/reconnect/proposal invalidations and i
     'cat-cafe:thread-attention-invalidated',
   ]) {
     const before = reads();
+    const invalidations = vi.mocked(invalidateSidebarProjection).mock.calls.length;
     await act(() =>
       window.dispatchEvent(
         event === 'cat-cafe:proposal-updated'
@@ -153,7 +155,7 @@ it('reads Group preferences on foreground/reconnect/proposal invalidations and i
       ),
     );
     expect(reads()).toBe(before + 1);
-    expect(invalidateSidebarProjection).toHaveBeenCalled();
+    expect(vi.mocked(invalidateSidebarProjection).mock.calls).toHaveLength(invalidations + 1);
   }
   const beforeUnrelated = reads();
   await act(() =>
