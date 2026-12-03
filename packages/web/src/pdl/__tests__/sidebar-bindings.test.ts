@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useSidebarProjectionStore } from '@/stores/sidebarProjectionStore';
 import { apiFetch } from '@/utils/api-client';
 import { observeApiSessionOwner } from '@/utils/api-session-identity';
-import { invalidateSidebarProjection } from '@/utils/sidebar-thread-snapshot';
+import { invalidateSidebarProjection, refreshSidebarThreadSnapshot } from '@/utils/sidebar-thread-snapshot';
 import { useSidebarBindings } from '../useSidebarBindings';
 import { fixtureData } from './chat-fixture';
 import { act, cleanup, renderHook, waitFor } from './hook-host';
@@ -18,7 +18,7 @@ const preferences = {
   open: {},
 };
 beforeEach(() => {
-  vi.clearAllMocks();
+  vi.resetAllMocks();
   useSidebarProjectionStore.getState().resetForOwner();
 });
 afterEach(async () => {
@@ -199,6 +199,7 @@ it.each([0, 1, 4, 10])('lets invalidation win over an old Group read at microtas
 
 it('shares an in-flight foreground refresh while keeping explicit invalidations fresh', async () => {
   vi.mocked(apiFetch).mockImplementation(async (path) => Response.json(path === '/api/labels' ? [] : preferences));
+  useSidebarProjectionStore.setState({ hasCanonicalSnapshot: true });
   let finishForeground!: () => void;
   vi.mocked(invalidateSidebarProjection).mockImplementationOnce(
     () =>
@@ -224,6 +225,14 @@ it('shares an in-flight foreground refresh while keeping explicit invalidations 
 
 it('does not suppress a new owner’s foreground refresh while the old read is in flight', async () => {
   vi.mocked(apiFetch).mockImplementation(async (path) => Response.json(path === '/api/labels' ? [] : preferences));
+  observeApiSessionOwner('old-owner');
+  useSidebarProjectionStore.setState({ hasCanonicalSnapshot: true });
+  vi.mocked(refreshSidebarThreadSnapshot)
+    .mockResolvedValueOnce(true)
+    .mockImplementationOnce(async () => {
+      useSidebarProjectionStore.setState({ hasCanonicalSnapshot: true });
+      return true;
+    });
   let finishOld!: () => void;
   vi.mocked(invalidateSidebarProjection).mockImplementationOnce(
     () =>
@@ -234,9 +243,13 @@ it('does not suppress a new owner’s foreground refresh while the old read is i
   const hook = renderHook(() => useSidebarBindings(fixtureData(), true));
   await waitFor(() => expect(hook.result.current.data.owner).not.toBeNull());
   await act(() => window.dispatchEvent(new Event('focus')));
-  await act(() => observeApiSessionOwner('new-owner'));
+  await act(() => {
+    useSidebarProjectionStore.getState().resetForOwner();
+    observeApiSessionOwner('new-owner');
+  });
   await act(() => window.dispatchEvent(new Event('focus')));
-  expect(invalidateSidebarProjection).toHaveBeenCalledTimes(3);
+  expect(refreshSidebarThreadSnapshot).toHaveBeenCalledTimes(2);
+  expect(invalidateSidebarProjection).toHaveBeenCalledTimes(2);
   await act(() => finishOld());
 });
 

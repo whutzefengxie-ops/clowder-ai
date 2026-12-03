@@ -149,7 +149,8 @@ export function useSidebarBindings(data: ChatData, needed: boolean | number = fa
       const { generation } = apiSessionIdentity.getSnapshot();
       if (foregroundGeneration === generation) return;
       foregroundGeneration = generation;
-      void load()
+      const { hasCanonicalSnapshot, readFailed } = useSidebarProjectionStore.getState();
+      void Promise.all([load(), hasCanonicalSnapshot && !readFailed ? invalidateSidebarProjection() : undefined])
         .catch(() => {})
         .finally(() => {
           if (foregroundGeneration === generation) foregroundGeneration = undefined;
