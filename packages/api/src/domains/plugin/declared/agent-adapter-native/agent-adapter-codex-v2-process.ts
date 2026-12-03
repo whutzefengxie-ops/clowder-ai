@@ -8,7 +8,7 @@ import { areWin32DirectoriesAclPrivate, hardenWin32PrivateDirectoryAcl } from '.
 import { resolveCatCafeDataRoot } from '../../../../utils/cli-process-ownership.js';
 import { resolveCliCommand } from '../../../../utils/cli-resolve.js';
 import { resolveCmdShimScript } from '../../../../utils/cli-spawn-win.js';
-import type { WindowsProviderHost } from '../../../../utils/windows-provider-host.js';
+import type { WindowsProviderHost, WindowsProviderLaunch } from '../../../../utils/windows-provider-host.js';
 
 const executableDigest = 'ca2ad541683b3743e62bc3fb8b4d226bb4b88b555314e902a9851b45dd5fcaf7';
 export const codexV2AppServerArgs = ['app-server'] as const;
@@ -131,7 +131,7 @@ export function launchCodexV2Process(
   gateway: CodexV2GatewayLaunch,
 ): AgentAdapterProcess {
   const { SystemRoot, WINDIR, ComSpec, PATHEXT, PATH } = process.env;
-  const child = host.launch({
+  return launchCodexV2AppServer(host, {
     command,
     args: codexV2AppServerArgs,
     cwd,
@@ -154,6 +154,10 @@ export function launchCodexV2Process(
       ...(gateway.loopback ? { NO_PROXY: '127.0.0.1,localhost,::1' } : {}),
     },
   });
+}
+
+export function launchCodexV2AppServer(host: WindowsProviderHost, plan: WindowsProviderLaunch): AgentAdapterProcess {
+  const child = host.launch(plan);
   const closed = once(child, 'exit').then(([code, signal]) => ({ code, signal }));
   void closed.catch(() => {});
   const { stdout, stderr, stdin } = child;

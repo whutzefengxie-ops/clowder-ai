@@ -45,10 +45,14 @@ function fixture(ref, packageDigest, originalAvailable = false) {
   return { provider, service, signal, attempts };
 }
 
-test('only the admitted unconditional policy reaches the pinned invocation service', () => {
-  assert.equal(fixture(agy, approved).service.requiresUnconditionalExactSavedResume, true);
-  assert.equal(fixture(agy, 'unapproved-local-archive').service.requiresUnconditionalExactSavedResume, false);
-  assert.equal(fixture(dsh, dshDigest).service.requiresUnconditionalExactSavedResume, false);
+test('the pinned invocation service retains the approved adapter resume policies', () => {
+  const agyService = fixture(agy, approved).service;
+  const unapprovedAgy = fixture(agy, 'unapproved-local-archive').service;
+  const dshService = fixture(dsh, dshDigest).service;
+  assert.equal(agyService.requiresExactSavedResume({}), true);
+  assert.equal(unapprovedAgy.requiresExactSavedResume, undefined);
+  assert.equal(dshService.requiresExactSavedResume({}), false);
+  assert.equal(dshService.requiresExactSavedResume({ registeredAcpLaunch: {} }), true);
 });
 
 const oldNative = '27eec921-7770-4dee-8b5b-ac418a8379f0';

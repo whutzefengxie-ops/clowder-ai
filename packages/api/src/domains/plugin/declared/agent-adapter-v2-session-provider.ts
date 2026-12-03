@@ -36,6 +36,9 @@ function projectNativeLaunch(catId: string, options: HostOptions | undefined) {
       : {}),
     reasoningEffortOverride: options.reasoningEffortOverride,
     beforeProviderLaunch: options.beforeProviderLaunch,
+    ...(options.assertSessionBindingCurrent
+      ? { assertSessionBindingCurrent: options.assertSessionBindingCurrent }
+      : {}),
     unsupportedFeatures: Boolean(
       options.pluginNativeLaunch ||
         options.boundedWatcher ||
@@ -108,6 +111,8 @@ export function createAgentAdapterV2SessionProvider(
     }
   }
   return {
+    // The V2 wire always sends onUnavailable=fail. Keep the same rule in the Host's retry policy.
+    requiresExactSavedResume: () => true,
     usesExecutionPreferences: true,
     requiresReopenForExecutionPreferences(previous, next) {
       return (
