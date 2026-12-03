@@ -83,6 +83,66 @@ describe('#774 CLI timeout retry on session resume', () => {
     return store;
   }
 
+  for (const scenario of ['overflow', 'watchdog', 'manual seal']) {
+    it(`honors a pinned strict-resume policy during ${scenario}`, async () => {
+      const threadId = 't-strict-resume';
+      const nativeId = 'cli-sess-stale';
+      const store = makeManagedSessionStore({ threadId, cliSessionId: nativeId });
+      const active = store.getActive('codex', threadId, 'u1');
+      if (scenario === 'overflow') store.update(active.id, { consecutiveRestoreFailures: 3 });
+      if (scenario === 'manual seal') store.update(active.id, { status: 'sealed', sealReason: 'manual' });
+      const attempts = [];
+      const automaticSeals = [];
+      const deps = makeDeps({
+        sessionChainStore: store,
+        sessionSealer: {
+          reconcileStuck: async () => {},
+          requestSeal: async ({ sessionId }) => {
+            automaticSeals.push(sessionId);
+            store.update(sessionId, { status: 'sealing' });
+            return { accepted: true, status: 'sealing' };
+          },
+          finalize: async () => {},
+        },
+      });
+      const messages = await collect(
+        invokeSingleCat(deps, {
+          catId: 'codex',
+          userId: 'u1',
+          threadId,
+          prompt: 'continue the current session',
+          service: {
+            requiresUnconditionalExactSavedResume: true,
+            async *invoke(_prompt, options) {
+              attempts.push([options.sessionId, options.requireExactResume]);
+              if (scenario === 'watchdog' && options.sessionId) {
+                yield {
+                  type: 'error',
+                  catId: 'codex',
+                  error: '缅因猫 CLI 响应超时 (300s, 未收到首帧)',
+                  timestamp: Date.now(),
+                };
+              } else {
+                yield { type: 'text', catId: 'codex', content: 'response', timestamp: Date.now() };
+              }
+              yield { type: 'done', catId: 'codex', timestamp: Date.now() };
+            },
+          },
+        }),
+      );
+
+      assert.deepEqual(automaticSeals, [], 'automatic recovery must never seal an exact saved session');
+      assert.deepEqual(attempts, [scenario === 'manual seal' ? [undefined, undefined] : [nativeId, true]]);
+      assert.equal(store.get(active.id).cliSessionId, nativeId);
+      if (scenario === 'watchdog') {
+        assert.ok(messages.some((message) => message.type === 'error' && message.error.includes('响应超时')));
+        assert.ok(!messages.some((message) => message.type === 'text'));
+      } else {
+        assert.ok(messages.some((message) => message.type === 'text' && message.content === 'response'));
+      }
+    });
+  }
+
   it('resume + timeout + only system_info → drops session and retries fresh', async () => {
     let attempt = 0;
     const service = {

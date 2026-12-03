@@ -1346,6 +1346,8 @@ export interface AgentService {
    * that link claim a stop it cannot prove.
    */
   readonly windowsProviderHosts?: boolean;
+  /** A pinned Host provider forbids discarding a saved native ID regardless of launch options. */
+  readonly requiresUnconditionalExactSavedResume?: boolean;
   /** Host-owned implementation identity; a pinned registered view rejects a replaced generation. */
   implementationSnapshot?(): Readonly<{
     key: string;

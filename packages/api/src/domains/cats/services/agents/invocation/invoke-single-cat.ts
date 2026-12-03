@@ -1776,6 +1776,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
   const scopedMemberLaunch = captureScopedMemberLaunch(params, frozenExecutionBinding.workspace.workingDirectory);
   const isScopedMember = scopedMemberLaunch !== undefined;
   const usesOpenCodeRunJson = !isScopedMember && frozenExecutionBinding.implementation?.key === openCodeV2CanaryRoleRef;
+  const requiresStrictSavedResume = !isScopedMember && service.requiresUnconditionalExactSavedResume === true;
   await scopedMemberLaunch?.assertCurrent();
   const isAgyNative = usesAgyNativeCarrier(service);
   assertToolExecutionPolicySupported(service, effectiveToolExecutionPolicy);
@@ -3099,7 +3100,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
             // only repeated restore failures indicate a toxic session.
             const MAX_CONSECUTIVE_FAILURES = 3;
             const isOverflow = (activeRec.consecutiveRestoreFailures ?? 0) >= MAX_CONSECUTIVE_FAILURES;
-            if (isOverflow && deps.sessionSealer && !usesOpenCodeRunJson) {
+            if (isOverflow && deps.sessionSealer && !usesOpenCodeRunJson && !requiresStrictSavedResume) {
               let sealOk = false;
               try {
                 const result = await preflightRace(
@@ -4483,7 +4484,9 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
       previousNativeBinding.cliSessionId === sessionId &&
       previousNativeBinding.agentName === `cat-cafe-${catId}`;
     const exactResumeId =
-      requiresImportedHistory || usesRegisteredOpenCode || usesRegisteredAgyRecovery ? sessionId : undefined;
+      requiresImportedHistory || usesRegisteredOpenCode || usesRegisteredAgyRecovery || requiresStrictSavedResume
+        ? sessionId
+        : undefined;
     const codexImportedHistory = resolveCodexImportedHistory(
       activeSessionRecordForResume,
       hostExecutionBoundary,
@@ -5114,11 +5117,12 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
       if (msg.type === 'session_init' && msg.sessionId) {
         appliedIdentityCoordinate = undefined;
         if (exactResumeId && msg.sessionId !== exactResumeId) {
-          throw new Error(
-            requiresImportedHistory
-              ? 'The imported native session was not resumed; refusing to replace its history'
-              : 'The saved OpenCode session was not resumed; refusing to replace its history',
-          );
+          const history = requiresImportedHistory
+            ? 'imported native'
+            : usesRegisteredOpenCode
+              ? 'saved OpenCode'
+              : 'saved native';
+          throw new Error(`The ${history} session was not resumed; refusing to replace its history`);
         }
         log.info(
           { cliSessionId: msg.sessionId, threadId, catId, userId, invocationId },

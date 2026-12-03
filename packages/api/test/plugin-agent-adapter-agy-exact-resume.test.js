@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { SessionImplementationRegistry } from '../dist/domains/cats/services/agents/session-contract/implementation-registry.js';
+import { RegisteredSessionAgentService } from '../dist/domains/cats/services/agents/session-contract/registered-session-agent-service.js';
 import { createAgentAdapterAccess } from '../dist/domains/plugin/declared/agent-adapter-access.js';
 
 const agy = { pluginId: 'official.agent-agy', contributionId: 'agy' };
@@ -40,8 +41,15 @@ function fixture(ref, packageDigest, originalAvailable = false) {
   adapter.registerSession(admission, registry);
   const provider = registry.resolve(ref, { catId: 'fixture-only' });
   assert.ok(provider);
-  return { provider, signal, attempts };
+  const service = new RegisteredSessionAgentService({ catId: 'fixture-only', ref, registry }).forInvocation();
+  return { provider, service, signal, attempts };
 }
+
+test('only the admitted unconditional policy reaches the pinned invocation service', () => {
+  assert.equal(fixture(agy, approved).service.requiresUnconditionalExactSavedResume, true);
+  assert.equal(fixture(agy, 'unapproved-local-archive').service.requiresUnconditionalExactSavedResume, false);
+  assert.equal(fixture(dsh, dshDigest).service.requiresUnconditionalExactSavedResume, false);
+});
 
 const oldNative = '27eec921-7770-4dee-8b5b-ac418a8379f0';
 const savedResume = { nativeSessionId: oldNative, onUnavailable: 'start_new' };
