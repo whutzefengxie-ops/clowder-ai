@@ -294,6 +294,45 @@ test('an open-bound native session carries its id on the terminal metadata', asy
   assert.equal(messages[0].metadata.sessionId, 'native-open');
 });
 
+test('a changed exact resume does not report the previous native ID until a binding is observed', async () => {
+  const { bridge, provider } = fixture();
+  const exact = (sessionId) => options({ sessionId, requireExactResume: true });
+  const [before] = await collect(bridge.invoke('old session', exact('native')));
+  assert.equal(before.metadata.sessionId, 'native');
+
+  provider.events = [
+    turn('error', { code: 'resume_unavailable', message: 'Requested native session is unavailable' }),
+    turn('done', { outcome: 'failed', errorCode: 'resume_unavailable' }),
+  ];
+  const refused = await collect(bridge.invoke('missing session', exact('new-native')));
+  assertFailure(refused, 'resume_unavailable', 'Requested native session is unavailable');
+  assert.deepEqual(
+    refused.map(({ metadata }) => metadata.sessionId),
+    [undefined, undefined],
+  );
+
+  provider.events = [turn('done', { outcome: 'completed' })];
+  const [stillBound] = await collect(bridge.invoke('old session again', exact('native')));
+  assert.equal(stillBound.metadata.sessionId, 'native');
+  const [noRequestedId] = await collect(bridge.invoke('implicit binding', exact(undefined)));
+  assert.equal(noRequestedId.metadata.sessionId, 'native');
+
+  provider.events = [
+    session('native_bound', { nativeSessionId: 'new-native' }),
+    turn('done', { outcome: 'completed' }),
+  ];
+  const confirmed = await collect(bridge.invoke('confirmed session', exact('new-native')));
+  assert.deepEqual(
+    confirmed.map(({ type }) => type),
+    ['session_init', 'done'],
+  );
+  assert.deepEqual(
+    confirmed.map(({ metadata }) => metadata.sessionId),
+    ['new-native', 'new-native'],
+  );
+  assert.equal(provider.calls.open.length, 1);
+});
+
 test('abort during open turns a closed provider into a cancelled terminal', async () => {
   const { bridge, provider } = fixture();
   const gate = deferred();

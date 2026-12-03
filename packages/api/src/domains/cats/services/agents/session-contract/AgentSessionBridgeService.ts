@@ -306,7 +306,17 @@ export class AgentSessionBridgeService implements Service.AgentService {
       ...(options.requiredTools ? { requiredTools: options.requiredTools } : {}),
     };
     if (this.active.has(host.sessionId)) throw new SessionFailure('session_busy');
-    if (session.binding.state === 'bound') metadata.sessionId = session.binding.nativeSessionId;
+    if (session.binding.state === 'bound') {
+      if (
+        options.requireExactResume &&
+        host.resumeNativeSessionId !== undefined &&
+        host.resumeNativeSessionId !== session.binding.nativeSessionId
+      ) {
+        delete metadata.sessionId;
+      } else {
+        metadata.sessionId = session.binding.nativeSessionId;
+      }
+    }
     if (
       prompt.kind === 'deferred' &&
       this.input.provider.capabilities(host.sessionId).continuityEvidence !== 'pre_send'
