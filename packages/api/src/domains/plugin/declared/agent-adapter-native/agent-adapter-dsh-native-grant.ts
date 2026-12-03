@@ -3,7 +3,6 @@ import { lstat, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import type { AgentAdapterNativeRuntime } from '@clowder-ai/agent-contract';
 import { resolveInvokeCapabilityRoot } from '../../../../config/capabilities/invoke-capability-root.js';
 import { readDshCheckBinding } from '../../../../routes/dsh-check-launch.js';
 import { DSH_DESKTOP_RUNTIME } from '../../../../routes/dsh-desktop-runtime.js';
@@ -23,7 +22,7 @@ import type { AgentServiceOptions } from '../../../cats/services/types.js';
 import type { AgentAdapterRuntimeGrant } from '../agent-adapter-access.js';
 import { createAgentAdapterAcpRuntime } from './agent-adapter-acp-runtime.js';
 
-type Acp = NonNullable<AgentAdapterNativeRuntime['acp']>;
+type Acp = ReturnType<typeof createAgentAdapterAcpRuntime>;
 type SavedLaunch = NonNullable<AgentServiceOptions['registeredAcpLaunch']>;
 type SessionLaunch = {
   catId: string;
