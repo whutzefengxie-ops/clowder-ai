@@ -8042,12 +8042,13 @@ async function initializeApi(
         binding.catConfig?.agentProvider === 'plugin:local.agent-codex-app-server-candidate/codex-app-server'
       ) {
         const authority = await pluginRuntime.inventoryStore.readCurrentAuthority(codexV2.codexV2CanaryPluginId);
+        const digest = authority?.instance.packageDigest;
         if (
           authority?.instance.lifecycleState !== 'installed' ||
           authority.instance.activationState !== 'enabled' ||
           authority.instance.configReadiness !== 'ready' ||
-          authority.instance.packageDigest !== codexV2.codexV2ImportArchiveDigest ||
-          authority.packageRecord?.packageDigest !== codexV2.codexV2ImportArchiveDigest
+          (digest !== codexV2.codexV2ImportArchiveDigest && digest !== codexV2.codexV2OAuthArchiveDigest) ||
+          authority.packageRecord?.packageDigest !== digest
         )
           throw new Error('Update the Codex adapter before importing history');
         const { prepareCodexV2F322Import } = await import(
