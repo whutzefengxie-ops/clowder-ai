@@ -355,3 +355,19 @@ test(
     assert.ok(old.launches[0].args.includes(nativeId));
   },
 );
+
+test(
+  'explicit Run JSON with the ambient Windows profile rejects interactive approval before any native launch',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const f = await fixture({ ambient: true });
+    f.setRole({ ...role, executionApproval: 'ask_user' });
+    await assert.rejects(
+      f.transport('openSession', f.resumeParams(), signal, f.openContext(nativeId)),
+      /active OpenCode canary/i,
+    );
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.probes, []);
+    assert.deepEqual(f.launches, []);
+  },
+);

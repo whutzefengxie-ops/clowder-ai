@@ -49,6 +49,7 @@ export function supportsOpenCodeRunJsonRole(role: Partial<OpenCodeRunJsonRole>):
     role.carrier === 'cli' &&
     role.configurationSource === 'native_tool' &&
     role.mcpSupport === false &&
+    role.executionApproval !== 'ask_user' &&
     !role.accountRef &&
     role.accountBindingMode !== 'override' &&
     !role.cliConfigArgs?.length &&
@@ -64,7 +65,6 @@ export function usesDefaultOpenCodeRunJson(role: Partial<OpenCodeRunJsonRole>, e
     process.platform === 'win32' &&
     role.agentProvider === undefined &&
     supportsOpenCodeRunJsonRole(role) &&
-    role.executionApproval !== 'ask_user' &&
     role.contextWindow === undefined &&
     !role.commandArgs?.length &&
     Boolean(model && !model.startsWith('-')) &&
