@@ -5797,13 +5797,13 @@ async function initializeApi(
     {};
   const collectiveArtifactOwnerHolder: import('./domains/plugin/host-surface/collective-artifact-owner.js').CollectiveArtifactOwnerHolder =
     {};
-  const [{ createCodexV2CanaryTransport }, { createClaudeV2CanaryTransport }, { createOpenCodeV2CanaryTransport }] =
+  const [codexV2, { createClaudeV2CanaryTransport }, { createOpenCodeV2CanaryTransport }] =
     await Promise.all([
       import('./domains/plugin/declared/agent-adapter-native/agent-adapter-codex-v2-canary.js'),
       import('./domains/plugin/declared/agent-adapter-native/agent-adapter-claude-v2-canary.js'),
       import('./domains/plugin/declared/agent-adapter-native/agent-adapter-opencode-v2-canary.js'),
     ]);
-  const resolveCodexV2Transport = createCodexV2CanaryTransport();
+  const resolveCodexV2Transport = codexV2.createCodexV2CanaryTransport();
   const resolveClaudeV2Transport = createClaudeV2CanaryTransport(
     'sha512-XJPSTnyDDEtLcdSkMgtWcVmb/haiS4urW2iwy4nE9HV0DAN6nHsYSkRHKL3ARLYk2nZPNu8k98ApNzK6vFgTdA==',
   );
@@ -8022,6 +8022,15 @@ async function initializeApi(
         metadata.clientId === 'openai' &&
         binding.catConfig?.agentProvider === 'plugin:local.agent-codex-app-server-candidate/codex-app-server'
       ) {
+        const authority = await pluginRuntime.inventoryStore.readCurrentAuthority(codexV2.codexV2CanaryPluginId);
+        if (
+          authority?.instance.lifecycleState !== 'installed' ||
+          authority.instance.activationState !== 'enabled' ||
+          authority.instance.configReadiness !== 'ready' ||
+          authority.instance.packageDigest !== codexV2.codexV2ImportArchiveDigest ||
+          authority.packageRecord?.packageDigest !== codexV2.codexV2ImportArchiveDigest
+        )
+          throw new Error('Update the Codex adapter before importing history');
         const { prepareCodexV2F322Import } = await import(
           './domains/plugin/declared/agent-adapter-native/agent-adapter-codex-v2-f322.js'
         );

@@ -19,10 +19,14 @@ import {
   resolvePinnedExecutable,
 } from './agent-adapter-codex-v2-process.js';
 
-const pluginId = 'local.agent-codex-app-server-candidate';
+export const codexV2CanaryPluginId = 'local.agent-codex-app-server-candidate';
+const pluginId = codexV2CanaryPluginId;
 const contributionId = 'codex-app-server';
 const memberRef = `plugin:${pluginId}/${contributionId}`;
-const archiveDigest = 'sha512-MPiGzrhRhJGO0rEWm8OXz1eBdRcGeJTAfBtlr7r1ZQfjHMx8z+ZbXbDJ++OUOQI/qb9LUardng9ovsZOP1DoQw==';
+const priorArchiveDigest =
+  'sha512-MPiGzrhRhJGO0rEWm8OXz1eBdRcGeJTAfBtlr7r1ZQfjHMx8z+ZbXbDJ++OUOQI/qb9LUardng9ovsZOP1DoQw==';
+export const codexV2ImportArchiveDigest =
+  'sha512-LS6wS+ebL81nx8UgcIcR/7OSaphNhdE8WrSq0czY+/nruZaKTiE26iFkrj4/QLSi8PmpUsi9yyXE1OCmGmJq7g==';
 type ModuleInvoke = Parameters<ResolveAgentAdapterV2Transport>[2];
 type RegisteredTurns = Map<string, { instructions: string; scopeKey: string }>;
 
@@ -205,6 +209,7 @@ async function startTurn(
 /** The package owns App Server RPC; this local canary only authorizes the Host transport. */
 export function createCodexV2CanaryTransport(): ResolveAgentAdapterV2Transport {
   return ({ instance, packageRecord }, declaration, invokeModule) => {
+    const digest = instance.packageDigest;
     if (
       process.platform !== 'win32' ||
       instance.pluginId !== pluginId ||
@@ -212,8 +217,8 @@ export function createCodexV2CanaryTransport(): ResolveAgentAdapterV2Transport {
       declaration.id !== contributionId ||
       declaration.protocolVersion !== 2 ||
       packageRecord.provenance?.kind !== 'local-archive' ||
-      instance.packageDigest !== archiveDigest ||
-      packageRecord.packageDigest !== archiveDigest
+      (digest !== priorArchiveDigest && digest !== codexV2ImportArchiveDigest) ||
+      packageRecord.packageDigest !== digest
     )
       return;
     const admitted: RegisteredTurns = new Map();
@@ -225,6 +230,8 @@ export function createCodexV2CanaryTransport(): ResolveAgentAdapterV2Transport {
     ) => {
       switch (action) {
         case 'openSession':
+          if (digest === priorArchiveDigest && context?.nativeLaunch?.codexImportedHistory)
+            return { ok: false, code: 'resume_unavailable', reason: 'Update the Codex adapter to resume imported history' };
           return openSession(invokeModule, admitted, params, signal, context);
         case 'startTurn':
           return startTurn(invokeModule, admitted, params, signal, context);

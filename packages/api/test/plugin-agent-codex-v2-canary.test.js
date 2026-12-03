@@ -4,6 +4,7 @@ import { createCodexV2CanaryTransport } from '../dist/domains/plugin/declared/ag
 
 const pluginId = 'local.agent-codex-app-server-candidate';
 const digest = 'sha512-MPiGzrhRhJGO0rEWm8OXz1eBdRcGeJTAfBtlr7r1ZQfjHMx8z+ZbXbDJ++OUOQI/qb9LUardng9ovsZOP1DoQw==';
+const importDigest = 'sha512-LS6wS+ebL81nx8UgcIcR/7OSaphNhdE8WrSq0czY+/nruZaKTiE26iFkrj4/QLSi8PmpUsi9yyXE1OCmGmJq7g==';
 const instance = { pluginId, packageDigest: digest };
 const packageRecord = { pluginId, packageDigest: digest, provenance: { kind: 'local-archive' } };
 const declaration = { protocolVersion: 2, id: 'codex-app-server' };
@@ -36,6 +37,28 @@ test('only the pinned Windows Codex V2 archive may register the canary', async (
   assert.equal(selected.sessionLifetime, 'turn');
   assert.equal(selected.windowsProviderHosts, true);
   assert.equal(selected.usesSessionInstructions, true);
+  assert.equal(
+    typeof resolve(
+      {
+        instance: { ...instance, packageDigest: importDigest },
+        packageRecord: { ...packageRecord, packageDigest: importDigest },
+      },
+      declaration,
+      loader,
+    ),
+    'function',
+  );
+  assert.equal(
+    resolve({ instance: { ...instance, packageDigest: importDigest }, packageRecord }, declaration, loader),
+    undefined,
+  );
+  assert.deepEqual(
+    await selected('openSession', {}, new AbortController().signal, {
+      action: 'openSession',
+      nativeLaunch: { codexImportedHistory: { nativeSessionId: 'fixture-native', published: true } },
+    }),
+    { ok: false, code: 'resume_unavailable', reason: 'Update the Codex adapter to resume imported history' },
+  );
   await assert.rejects(
     selected('openSession', { sessionId: 'not-an-admitted-invocation' }, new AbortController().signal),
     /Codex V2 canary/,
