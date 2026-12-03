@@ -658,7 +658,9 @@ class ServiceManager {
     } while (Date.now() < deadline);
     this.startupAbort?.signal.throwIfAborted();
     if (disposition === 'owned') return;
-    if (disposition === 'external' || disposition === 'other') {
+    // An unbound legacy profile may already keep its history in the external directory.
+    const runtime = disposition === 'external' ? resolveDesktopRuntime() : undefined;
+    if (disposition === 'other' || runtime?.instanceRoot || runtime?.dataRoot) {
       if (previousPort) return;
       this.onStartupService?.('Redis', 'failed', '端口由其他程序或其他数据目录的 Redis 使用');
       throw occupiedDesktopPorts(`Redis ${port}`, ['redisPort']);
@@ -666,11 +668,13 @@ class ServiceManager {
     const reason =
       disposition === 'same'
         ? '已有 Redis 正在使用本实例数据目录，无法确认由当前桌面管理。请切换到已有窗口，或正常关闭原实例后再重启。'
-        : disposition === 'loading' && waitingForLoad && Date.now() >= deadline
-          ? 'Redis 在启动等待时间内未完成持久化数据加载。请查看 Redis 日志并重试。'
-          : disposition === 'protected'
-            ? 'Redis 需要授权，无法确认其数据目录。请先核实占用端口的实例，再正常关闭或更改其端口。'
-            : '无法确认占用方的数据目录和实例归属。请先核实原服务，再重新启动。';
+        : disposition === 'external'
+          ? 'Redis 正在使用另一个数据目录，其中可能保留此旧版桌面的历史。已暂停启动，请确认历史数据的位置与接续方式后再重启。'
+          : disposition === 'loading' && waitingForLoad && Date.now() >= deadline
+            ? 'Redis 在启动等待时间内未完成持久化数据加载。请查看 Redis 日志并重试。'
+            : disposition === 'protected'
+              ? 'Redis 需要授权，无法确认其数据目录。请先核实占用端口的实例，再正常关闭或更改其端口。'
+              : '无法确认占用方的数据目录和实例归属。请先核实原服务，再重新启动。';
     this.onStartupService?.('Redis', 'failed', reason);
     throw Object.assign(new Error(`Redis · 端口 ${port}：${reason}`), { failedService: 'redis' });
   }
