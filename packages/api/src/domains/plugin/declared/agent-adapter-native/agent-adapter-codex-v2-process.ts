@@ -48,7 +48,7 @@ export async function resolvePinnedExecutable(signal: AbortSignal) {
   if (!command || !isAbsolute(command)) codexV2LaunchRejected('native executable not verified');
   const physical = await realpath(command);
   const hash = createHash('sha256');
-  for await (const chunk of createReadStream(physical, { signal })) hash.update(chunk);
+  for await (const chunk of createReadStream(physical, { signal, highWaterMark: 1_048_576 })) hash.update(chunk);
   if (hash.digest('hex') !== executableDigest) codexV2LaunchRejected('native executable not verified');
   return physical;
 }
