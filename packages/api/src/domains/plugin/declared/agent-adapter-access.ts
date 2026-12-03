@@ -18,9 +18,11 @@ import type { PluginInventoryStore } from '../host-inventory/ports.js';
 import type { PluginInstanceRecord, PluginPackageProvenance } from '../host-inventory/types.js';
 
 import {
+  agyAdapterRef,
   codexAdapter,
   matchesOfficialAgentSource,
   officialDshClient,
+  officialNativeClients,
   scopedCodexExecDigest,
 } from './agent-adapter-official-clients.js';
 import {
@@ -129,7 +131,10 @@ export function createAgentAdapterAccess(
       nativeRuntime?.acp?.readConfiguration &&
       nativeRuntime.acp.setConfiguration &&
       saved?.configurationSource === 'native_tool'
-        ? { ...input, preferences: { model: saved.model, effort: hostOptions?.reasoningEffortOverride ?? saved.effort } }
+        ? {
+            ...input,
+            preferences: { model: saved.model, effort: hostOptions?.reasoningEffortOverride ?? saved.effort },
+          }
         : input;
     const deadline = new AbortController();
     const signals = [active.lifetime, deadline.signal];
@@ -173,10 +178,18 @@ export function createAgentAdapterAccess(
       const lifetime = runtime.operationActivationSignal(instance.pluginInstanceId);
       if (!declaration || !lifetime) return;
       const ref = { pluginId: instance.pluginId, contributionId: declaration.id };
+      const exactResumeClient = officialNativeClients.find(
+        (client) => client.pluginId === ref.pluginId && client.contributionId === ref.contributionId,
+      );
       const requireExactSavedResume =
-        ref.pluginId === officialDshClient.pluginId &&
-        ref.contributionId === officialDshClient.contributionId &&
-        matchesOfficialAgentSource(ref, officialDshClient, packageRecord.provenance, instance.packageDigest);
+        exactResumeClient &&
+        matchesOfficialAgentSource(ref, exactResumeClient, packageRecord.provenance, instance.packageDigest)
+          ? sessionImplementationKey(ref) === agyAdapterRef
+            ? 'always'
+            : ref.pluginId === officialDshClient.pluginId
+              ? 'registered-acp'
+              : undefined
+          : undefined;
       const usesWindowsProviderHost =
         ref.pluginId === codexAdapter.pluginId &&
         ref.contributionId === codexAdapter.contributionId &&

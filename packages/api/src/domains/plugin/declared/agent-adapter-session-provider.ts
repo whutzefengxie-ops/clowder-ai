@@ -47,7 +47,7 @@ function isEventStream(value: unknown): value is AsyncIterable<unknown> {
 export function createAgentAdapterSessionProvider(
   invoke: AgentAdapterSessionInvocation,
   lifetime: AbortSignal,
-  options: { readonly requireExactSavedResume?: boolean } = {},
+  options: { readonly requireExactSavedResume?: 'registered-acp' | 'always' } = {},
 ): AgentSessionProvider {
   const bindings = new Map<
     string,
@@ -120,7 +120,8 @@ export function createAgentAdapterSessionProvider(
     }
   }
   const requiresExactSavedResume = options.requireExactSavedResume
-    ? (hostOptions: OpenSessionInput['hostOptions']) => Boolean(hostOptions?.registeredAcpLaunch)
+    ? (hostOptions: OpenSessionInput['hostOptions']) =>
+        options.requireExactSavedResume === 'always' || Boolean(hostOptions?.registeredAcpLaunch)
     : undefined;
   return {
     revalidateInstructions: true,
