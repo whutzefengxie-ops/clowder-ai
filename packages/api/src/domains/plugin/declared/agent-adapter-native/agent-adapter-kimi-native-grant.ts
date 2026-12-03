@@ -169,7 +169,10 @@ export const grantAgentAdapterKimiPrint: AgentAdapterRuntimeGrant = (request) =>
         options.executionPreferences.configurationSource === 'native_tool'));
   const paths = mcpPlan ? resolveKimiRuntimePaths({ KIMI_CODE_HOME: mcpPlan.nativeDirectory }) : undefined;
   const model =
-    paths && requestedModel && options?.executionPreferences?.configurationSource !== 'native_tool'
+    paths &&
+    requestedModel &&
+    account?.authType !== 'api_key' &&
+    options?.executionPreferences?.configurationSource !== 'native_tool'
       ? resolveKimiModelAlias(requestedModel, undefined, paths)
       : requestedModel;
   if (
