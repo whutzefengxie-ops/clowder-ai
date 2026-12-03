@@ -10,7 +10,10 @@ import { resolveCliCommand } from '../../../../utils/cli-resolve.js';
 import { buildChildEnv } from '../../../../utils/cli-spawn.js';
 import { resolveWindowsSpawnPlan } from '../../../../utils/cli-spawn-win.js';
 import { windowsProviderHostScopeFor } from '../../../../utils/windows-provider-host.js';
-import { probeOpenCodeAutoApproveSupport } from '../../../cats/services/agents/providers/opencode-auto-approval.js';
+import {
+  OPENCODE_AUTO_APPROVE_FLAG,
+  probeOpenCodeAutoApproveSupport,
+} from '../../../cats/services/agents/providers/opencode-auto-approval.js';
 import { HostProviderLaunchRejected } from '../../../cats/services/agents/session-contract/types.js';
 import { readOpenCodeImport } from '../../../cats/services/session/import/OpenCodeLocalSessionReader.js';
 import { agentAdapterOpenResultSchema } from '../agent-adapter-session-wire.js';
@@ -285,17 +288,9 @@ export function createOpenCodeV2CanaryTransport(overrides: Partial<Dependencies>
         rejected('turn is not bound to its authorized session');
       const job = windowsProviderHostScopeFor(invocationId);
       if (!job || job.execution.catId !== catId) rejected('Windows invocation Job is unavailable');
-      const expected = [
-        'run',
-        '--standalone',
-        ...(prior.resume ? ['--session', prior.resume] : []),
-        '-m',
-        model,
-        '--format',
-        'json',
-        '--',
-        prompt,
-      ];
+      const sessionArgs = prior.resume ? ['--session', prior.resume] : [];
+      const flags = ['run', '--standalone', ...sessionArgs, '-m', model, '--format', 'json'];
+      const expected = [...flags, '--', prompt];
       admitted.delete(invocationId);
       let consumed = false;
       const openProcess: OpenProcess = async (request, launchSignal) => {
@@ -311,7 +306,11 @@ export function createOpenCodeV2CanaryTransport(overrides: Partial<Dependencies>
           OPENCODE_CONFIG: scope.config,
           XDG_DATA_HOME: scope.dataHome,
         });
-        if (capabilities.standalone !== true || capabilities.approvalFlag || capabilities.cacheable === false)
+        if (
+          capabilities.standalone !== true ||
+          capabilities.approvalFlag !== OPENCODE_AUTO_APPROVE_FLAG ||
+          capabilities.cacheable === false
+        )
           rejected('native capability does not match the candidate');
         await context.nativeLaunch?.beforeProviderLaunch?.({
           v: 1,
@@ -335,7 +334,9 @@ export function createOpenCodeV2CanaryTransport(overrides: Partial<Dependencies>
           },
           { workingDirectory: cwd },
         );
-        return launchWindowsAgentAdapterProcess(host, { command: executable, args: expected, cwd, env });
+        // The pinned CLI retains explicit denies with --auto, preserving the original headless default.
+        const args = [...flags, OPENCODE_AUTO_APPROVE_FLAG, '--', prompt];
+        return launchWindowsAgentAdapterProcess(host, { command: executable, args, cwd, env });
       };
       return invokeModule(action, params, signal, { openProcess });
     };

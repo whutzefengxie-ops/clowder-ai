@@ -68,7 +68,7 @@ async function fixture() {
   const launches = [];
   const prepared = [];
   let currentRole = role;
-  let probe = { standalone: true, cacheable: true };
+  let probe = { standalone: true, approvalFlag: '--auto', cacheable: true };
   const env = { XDG_DATA_HOME: xdg };
   const resolve = createOpenCodeV2CanaryTransport({
     readEnvironment: () => env,
@@ -233,7 +233,7 @@ test(
 );
 
 test(
-  'launches the exact standalone arguments through the matching invocation Job',
+  'restores OpenCode 2.4.3 headless defaults through the matching invocation Job',
   { skip: process.platform !== 'win32' },
   async () => {
     const f = await fixture();
@@ -241,7 +241,7 @@ test(
     await f.spawnTurn(f.args);
     assert.equal(f.probes.length, 1);
     assert.equal(f.launches.length, 1);
-    assert.deepEqual(f.launches[0].args, f.args);
+    assert.deepEqual(f.launches[0].args, [...f.args.slice(0, -2), '--auto', ...f.args.slice(-2)]);
     assert.equal(f.launches[0].cwd, f.cwd);
     assert.equal(f.launches[0].env.OPENCODE_CONFIG, f.config);
     assert.equal(f.launches[0].env.XDG_DATA_HOME, f.env.XDG_DATA_HOME);
@@ -277,17 +277,56 @@ test(
   async () => {
     const invalidArgv = await fixture();
     await invalidArgv.transport('openSession', invalidArgv.resumeParams(), signal, invalidArgv.openContext(nativeId));
-    await assert.rejects(invalidArgv.spawnTurn(['run', '--server', 'elsewhere', '--', 'hello']), /argument.*grant/i);
+    const forged = [...invalidArgv.args.slice(0, -2), '--auto', ...invalidArgv.args.slice(-2)];
+    await assert.rejects(invalidArgv.spawnTurn(forged), /argument.*grant/i);
+    assert.deepEqual(invalidArgv.probes, []);
     assert.deepEqual(invalidArgv.launches, []);
-    const unsupported = await fixture();
-    await unsupported.transport('openSession', unsupported.resumeParams(), signal, unsupported.openContext(nativeId));
-    unsupported.setProbe({ standalone: true, approvalFlag: '--auto' });
-    await assert.rejects(unsupported.spawnTurn(unsupported.args), /capability.*match/i);
-    assert.deepEqual(unsupported.launches, []);
+    const sharedServer = await fixture();
+    await sharedServer.transport(
+      'openSession',
+      sharedServer.resumeParams(),
+      signal,
+      sharedServer.openContext(nativeId),
+    );
+    await assert.rejects(sharedServer.spawnTurn(['run', '--server', 'elsewhere', '--', 'hello']), /argument.*grant/i);
+    assert.deepEqual(sharedServer.launches, []);
+    for (const probe of [
+      { standalone: true },
+      { standalone: true, approvalFlag: '--yolo' },
+      { standalone: false, approvalFlag: '--auto' },
+      { standalone: true, approvalFlag: '--auto', cacheable: false },
+    ]) {
+      const unsupported = await fixture();
+      unsupported.setProbe(probe);
+      await unsupported.transport('openSession', unsupported.resumeParams(), signal, unsupported.openContext(nativeId));
+      await assert.rejects(unsupported.spawnTurn(unsupported.args), /capability.*match/i);
+      assert.deepEqual(unsupported.launches, []);
+    }
     const disabled = await fixture();
     await disabled.transport('openSession', disabled.resumeParams(), signal, disabled.openContext(nativeId));
     disabled.setRole(undefined);
     await assert.rejects(disabled.spawnTurn(disabled.args), /active OpenCode canary/i);
     assert.deepEqual(disabled.launches, []);
+  },
+);
+
+test(
+  'role CLI overrides and read-only execution cannot acquire the headless default',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const f = await fixture();
+    const open = (context) => f.transport('openSession', f.resumeParams(), signal, context);
+    await assert.rejects(
+      open({ ...f.openContext(nativeId), toolExecutionPolicy: { mode: 'read_only' } }),
+      /frozen execution coordinates unavailable/,
+    );
+    f.setRole({ ...role, cliConfigArgs: ['--auto'] });
+    await assert.rejects(open(f.openContext(nativeId)), /active OpenCode canary/i);
+    f.setRole(role);
+    f.env.OPENCODE_PERMISSION = '{"*":"allow"}';
+    await assert.rejects(open(f.openContext(nativeId)), /data authority is ambiguous/);
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.probes, []);
+    assert.deepEqual(f.launches, []);
   },
 );
