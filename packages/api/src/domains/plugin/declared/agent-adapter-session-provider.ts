@@ -119,9 +119,13 @@ export function createAgentAdapterSessionProvider(
       if (event.type === 'done') return;
     }
   }
+  const requiresExactSavedResume = options.requireExactSavedResume
+    ? (hostOptions: OpenSessionInput['hostOptions']) => Boolean(hostOptions?.registeredAcpLaunch)
+    : undefined;
   return {
     revalidateInstructions: true,
     usesSessionInstructions: true,
+    requiresExactSavedResume,
     async openSession(input, signal) {
       const {
         sessionId,
@@ -134,7 +138,7 @@ export function createAgentAdapterSessionProvider(
         hostOptions,
       } = input;
       const resume =
-        options.requireExactSavedResume && requestedResume?.nativeSessionId && hostOptions?.registeredAcpLaunch
+        requestedResume && requiresExactSavedResume?.(hostOptions)
           ? { ...requestedResume, onUnavailable: 'fail' as const }
           : requestedResume;
       const scope: AgentAdapterSessionScope = {

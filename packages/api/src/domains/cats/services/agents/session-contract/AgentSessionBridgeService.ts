@@ -106,8 +106,14 @@ export class AgentSessionBridgeService implements Service.AgentService {
     const cached = this.sessions.get(host.sessionId);
     const instructionsChanged = provider.revalidateInstructions && cached?.instructions !== instructions;
     const preferences = provider.usesExecutionPreferences ? options.executionPreferences : undefined;
+    const savedResume = provider.requiresExactSavedResume?.(options) ? host.resumeNativeSessionId : undefined;
+    const savedBinding = savedResume ? await cached?.opened : undefined;
+    const savedBindingChanged =
+      savedBinding?.ok &&
+      (savedBinding.binding.state !== 'bound' || savedBinding.binding.nativeSessionId !== savedResume);
     if (
       cached &&
+      !savedBindingChanged &&
       !instructionsChanged &&
       !provider.requiresReopenForExecutionPreferences?.(cached.preferences, preferences)
     )
@@ -115,14 +121,16 @@ export class AgentSessionBridgeService implements Service.AgentService {
     const opened = Promise.resolve().then(async () => {
       let previousSessionId = host.resumeNativeSessionId;
       if (cached) {
-        const previous = await cached.opened;
+        const previous = savedBinding ?? (await cached.opened);
         if (this.active.has(host.sessionId)) throw new SessionFailure('session_busy');
         if (previous.ok) {
-          if (previous.binding.state === 'bound') previousSessionId = previous.binding.nativeSessionId;
-          const released = await provider.release(
-            host.sessionId,
-            instructionsChanged ? 'instructions_changed' : 'execution_preferences_changed',
-          );
+          if (!savedResume && previous.binding.state === 'bound') previousSessionId = previous.binding.nativeSessionId;
+          const reason = savedBindingChanged
+            ? 'native_binding_changed'
+            : instructionsChanged
+              ? 'instructions_changed'
+              : 'execution_preferences_changed';
+          const released = await provider.release(host.sessionId, reason);
           if (!released.ok) throw new SessionFailure('session_release_failed', released.reason);
         }
       }
@@ -142,7 +150,7 @@ export class AgentSessionBridgeService implements Service.AgentService {
             ? {
                 resume: {
                   nativeSessionId: previousSessionId,
-                  onUnavailable: requireExactResume ? ('fail' as const) : ('start_new' as const),
+                  onUnavailable: requireExactResume || savedResume ? ('fail' as const) : ('start_new' as const),
                 },
               }
             : {}),

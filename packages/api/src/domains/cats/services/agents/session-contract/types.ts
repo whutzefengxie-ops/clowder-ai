@@ -28,6 +28,7 @@ export interface AgentSessionProvider {
   readonly revalidateInstructions?: boolean;
   readonly usesSessionInstructions?: boolean;
   readonly usesExecutionPreferences?: boolean;
+  requiresExactSavedResume?(options: Service.AgentServiceOptions): boolean;
   requiresReopenForExecutionPreferences?(
     previous: ExecutionPreferences | undefined,
     next: ExecutionPreferences | undefined,

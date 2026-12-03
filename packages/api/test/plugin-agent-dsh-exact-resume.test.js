@@ -21,7 +21,7 @@ const saved = Object.freeze({
   environment: Object.freeze({ DSH_HOME: cwd }),
 });
 
-function fixture(t, { packageDigest = pinned, closeFails = false, useSavedRole = true } = {}) {
+function fixture(t, { packageDigest = pinned, closeFails = false, useSavedRole = true, nativeSessions = [] } = {}) {
   const activation = new AbortController();
   t.after(() => activation.abort());
   const instance = {
@@ -43,11 +43,18 @@ function fixture(t, { packageDigest = pinned, closeFails = false, useSavedRole =
       client: {
         async resumeSession(id) {
           calls.push(['resume', id]);
+          if (nativeSessions.includes(id)) return { sessionId: id };
           throw new AcpProtocolError(-32602, 'No such native session');
         },
         async newSession() {
           calls.push(['new']);
           return { sessionId: 'replacement' };
+        },
+        isSafeForSingleFlightReuse: true,
+        hasPromptFinalResponse: () => true,
+        async *promptStream(id, prompt) {
+          calls.push(['prompt', id, prompt]);
+          return 'end_turn';
         },
         async close() {
           calls.push(['close']);
@@ -61,10 +68,28 @@ function fixture(t, { packageDigest = pinned, closeFails = false, useSavedRole =
   const access = createAgentAdapterAccess(
     { readCurrentAuthority: async () => authority },
     {
-      agentAdapter: () => ({ id: contributionId, protocolVersion: 1, operations: ['openSession', 'release'] }),
+      agentAdapter: () => ({
+        id: contributionId,
+        protocolVersion: 1,
+        operations: ['openSession', 'startTurn', 'release'],
+      }),
       agentAdapterPackageRoot: () => cwd,
       operationActivationSignal: () => activation.signal,
       async invoke(_instanceId, action, input, context) {
+        if (action === 'release') {
+          await context.nativeRuntime.acp.release(input.sessionId);
+          return { ok: true };
+        }
+        if (action === 'startTurn') {
+          const events = await context.nativeRuntime.acp.prompt(
+            { hostSessionId: input.sessionId, prompt: input.prompt },
+            context.signal,
+          );
+          return (async function* () {
+            for await (const event of events)
+              if (event.kind === 'terminal') yield { type: 'done', outcome: 'completed' };
+          })();
+        }
         assert.equal(action, 'openSession');
         workerResumes.push(input.resume);
         const result = await context.nativeRuntime.acp.open(
@@ -86,6 +111,8 @@ function fixture(t, { packageDigest = pinned, closeFails = false, useSavedRole =
           });
           return acp.open(input, signal, hostSession.resumePolicy === 'fail');
         },
+        prompt: acp.prompt,
+        release: acp.release,
       },
     }),
   );
@@ -150,3 +177,51 @@ test('fresh, unapproved and absent saved-launch cases retain existing ACP open p
     assert.equal(f.seen[0].policy, resume ? 'start_new' : undefined);
   }
 });
+
+for (const replacementExists of [false, true]) {
+  test(`approved saved DSH follows a changed binding to a ${replacementExists ? 'valid' : 'missing'} ID`, async (t) => {
+    const f = fixture(t, { nativeSessions: replacementExists ? ['original', 'other'] : ['original'] });
+    t.after(() => f.service.releaseAll('fixture-ended'));
+    for (const prompt of ['first', 'warm']) {
+      const events = await Array.fromAsync(
+        f.service.invoke(prompt, { ...f.options, sessionId: 'original', invocationId: prompt }),
+      );
+      assert.deepEqual(
+        events.map(({ type, errorCode, metadata }) => [type, errorCode, metadata.sessionId]),
+        [['done', undefined, 'original']],
+      );
+    }
+    assert.deepEqual(f.calls, [
+      ['resume', 'original'],
+      ['prompt', 'original', 'first'],
+      ['prompt', 'original', 'warm'],
+    ]);
+
+    const events = await Array.fromAsync(
+      f.service.invoke('after rebind', {
+        ...f.options,
+        sessionId: 'other',
+        invocationId: 'rebound',
+        ...(replacementExists ? { systemPrompt: 'instructions changed too' } : {}),
+      }),
+    );
+    assert.deepEqual(
+      events.map(({ type, errorCode, metadata }) => [type, errorCode, metadata.sessionId]),
+      replacementExists
+        ? [['done', undefined, 'other']]
+        : [
+            ['error', 'resume_unavailable', undefined],
+            ['done', 'resume_unavailable', undefined],
+          ],
+    );
+    assert.deepEqual(f.calls.slice(3), [
+      ['close'],
+      ['resume', 'other'],
+      ...(replacementExists ? [['prompt', 'other', 'after rebind']] : [['close']]),
+    ]);
+    assert.deepEqual(f.workerResumes, [
+      { nativeSessionId: 'original', onUnavailable: 'fail' },
+      { nativeSessionId: 'other', onUnavailable: 'fail' },
+    ]);
+  });
+}
