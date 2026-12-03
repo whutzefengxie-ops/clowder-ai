@@ -14,6 +14,7 @@ import {
 import { resolveAccountStoreTopology } from '../../../../config/account-store-topology.js';
 import { isCatAvailable } from '../../../../config/cat-config-loader.js';
 import { claudeExecutionAccountSnapshot } from '../../../../config/claude-token-account.js';
+import { PROVIDER_BASE_URLS } from '../../../../config/provider-endpoint.js';
 import { areWin32DirectoriesAclPrivate, hardenWin32PrivateDirectoryAcl } from '../../../../config/win32-fs-security.js';
 import { resolveCatCafeDataRoot } from '../../../../utils/cli-process-ownership.js';
 import { resolveCliCommand } from '../../../../utils/cli-resolve.js';
@@ -76,25 +77,25 @@ function managedGatewayEnv(scope: ClaudeV2ProcessScope, profile: RuntimeProvider
     profile.authType !== 'api_key' ||
     profile.syntheticNative ||
     !profile.apiKey ||
-    !profile.baseUrl ||
-    !URL.canParse(profile.baseUrl) ||
     claudeExecutionAccountSnapshot(profile).accountRevision !== executionAccount.accountRevision ||
     validateRuntimeProviderBinding('anthropic', profile, model)
   )
-    rejected('custom gateway account is unavailable or changed');
-  const url = new URL(profile.baseUrl);
+    rejected('API key account is unavailable or changed');
+  const baseUrl = profile.baseUrl ?? PROVIDER_BASE_URLS.anthropic;
+  const url = new URL(baseUrl);
   const loopback = ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
+  const official = url.hostname === 'api.anthropic.com';
   if (
     (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) ||
-    url.hostname === 'api.anthropic.com' ||
+    (official && (url.port || !['/', '/v1', '/v1/'].includes(url.pathname))) ||
     url.username ||
     url.password ||
     url.search ||
     url.hash
   )
-    rejected('custom gateway address is unavailable');
+    rejected('API key endpoint is unavailable');
   return {
-    ANTHROPIC_BASE_URL: profile.baseUrl.replace(/\/v1\/?$/, ''),
+    ANTHROPIC_BASE_URL: official ? PROVIDER_BASE_URLS.anthropic : baseUrl.replace(/\/v1\/?$/, ''),
     ANTHROPIC_API_KEY: profile.apiKey,
     ...(loopback ? { NO_PROXY: '127.0.0.1,localhost,::1' } : {}),
   };
@@ -122,7 +123,7 @@ function assertClaudeV2Role(scope: ClaudeV2ProcessScope, { role, available }: Cu
     role.clientId !== 'anthropic' ||
     role.carrier !== 'sdk' ||
     role.configurationSource !== 'managed_account' ||
-    role.accountBindingMode !== 'override' ||
+    (role.accountBindingMode !== 'override' && role.accountBindingMode !== 'follow') ||
     role.accountRef !== executionAccount.accountRef ||
     role.mcpSupport !== false
   )

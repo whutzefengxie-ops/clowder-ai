@@ -69,13 +69,35 @@ test('the exact SDK 0.3.285 first turn and resume get only the saved custom API 
   assert.deepEqual(continued.gatewayEnv, firstLaunch.gatewayEnv);
 });
 
+test('a Console API key can use the official endpoint and a role following that same account', () => {
+  const following = { ...role, accountBindingMode: 'follow' };
+  for (const baseUrl of [undefined, 'https://api.anthropic.com', 'https://api.anthropic.com/v1/']) {
+    const selected = { ...profile, baseUrl };
+    const withConsole = { ...scope, executionAccount: claudeExecutionAccountSnapshot(selected) };
+    const result = authorizeClaudeV2Process(withConsole, first, { ...current, role: following, profile: selected });
+    assert.deepEqual(result.gatewayEnv, {
+      ANTHROPIC_BASE_URL: 'https://api.anthropic.com',
+      ANTHROPIC_API_KEY: selected.apiKey,
+    });
+    assert.throws(
+      () =>
+        authorizeClaudeV2Process(withConsole, first, {
+          ...current,
+          profile: selected,
+          role: { ...following, accountRef: 'new-default' },
+        }),
+      /saved role/,
+    );
+  }
+});
+
 test('an unavailable, differently saved, or stale account/role has no launch grant', () => {
   for (const mismatchedRole of [
     { ...role, agentProvider: 'plugin:official.agent-claude-code/claude-code' },
     { ...role, clientId: 'acp' },
     { ...role, carrier: 'cli' },
     { ...role, configurationSource: 'native_tool' },
-    { ...role, accountBindingMode: 'follow' },
+    { ...role, accountBindingMode: undefined },
     { ...role, accountRef: 'another-account' },
     { ...role, mcpSupport: true },
   ]) {
@@ -84,13 +106,14 @@ test('an unavailable, differently saved, or stale account/role has no launch gra
   assert.throws(() => authorizeClaudeV2Process(scope, first, { ...current, available: false }), /saved role/);
   assert.throws(
     () => authorizeClaudeV2Process(scope, first, { ...current, profile: { ...profile, apiKey: 'rotated' } }),
-    /gateway/,
+    /API key/,
   );
   for (const mismatchedProfile of [
     null,
     { ...profile, authType: 'oauth' },
     { ...profile, syntheticNative: true },
-    { ...profile, baseUrl: 'https://api.anthropic.com/v1' },
+    { ...profile, baseUrl: 'https://api.anthropic.com:8443/v1' },
+    { ...profile, baseUrl: 'https://api.anthropic.com/alternate' },
     { ...profile, baseUrl: 'http://outside.example/v1' },
     { ...profile, baseUrl: 'https://gateway.example/?redirect=outside' },
   ]) {
@@ -100,7 +123,7 @@ test('an unavailable, differently saved, or stale account/role has no launch gra
         : scope;
     assert.throws(
       () => authorizeClaudeV2Process(candidate, first, { ...current, profile: mismatchedProfile }),
-      /gateway/,
+      /API key/,
     );
   }
 });
