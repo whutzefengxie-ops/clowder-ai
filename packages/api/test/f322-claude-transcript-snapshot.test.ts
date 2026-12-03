@@ -19,8 +19,10 @@ test(
       const original = '{"synthetic":"old prompt and reply"}\n';
       await mkdir(targetRoot);
       await writeFile(source, original);
-      const writer = await open(source, 'r+');
       const stillCurrent = async () => {};
+      await assert.rejects(publishClaudeV2Snapshot(source, destination, stillCurrent, 'appended'), { code: 'ENOENT' });
+      assert.deepEqual(await readdir(targetRoot), [], 'ready history must never be recreated from its older source');
+      const writer = await open(source, 'r+');
       try {
         await assert.rejects(publishClaudeV2Snapshot(source, destination, stillCurrent), {
           code: 'SESSION_ACTIVE_WRITER',

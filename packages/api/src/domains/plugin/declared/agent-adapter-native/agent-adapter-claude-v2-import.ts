@@ -92,10 +92,15 @@ export async function publishClaudeV2Snapshot(
       throw new Error('Could not snapshot the original Claude transcript');
     });
     await assertCurrent();
+    if (existing === 'appended') {
+      await verifyExistingSnapshot(staging, destination, true);
+      await assertCurrent();
+      return;
+    }
     // A link on the same filesystem creates the final name atomically and fails if it exists.
     await link(staging, destination).catch(async (error: NodeJS.ErrnoException) => {
       if (error.code !== 'EEXIST' || !existing) throw error;
-      await verifyExistingSnapshot(staging, destination, existing === 'appended');
+      await verifyExistingSnapshot(staging, destination, false);
       await assertCurrent();
     });
   } finally {
