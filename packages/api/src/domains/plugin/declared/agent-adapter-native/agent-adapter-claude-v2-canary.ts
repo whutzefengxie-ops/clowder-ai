@@ -7,6 +7,7 @@ import type { ResolveAgentAdapterV2Transport } from '../agent-adapter-v2-access.
 import type { AgentAdapterV2HostContext } from '../agent-adapter-v2-session-provider.js';
 import {
   type ClaudeV2ProcessScope,
+  allowsClaudeV2NativeRead,
   createClaudeV2OpenProcess,
   hasClaudeV2ResumeTranscript,
   inspectPinnedClaudeExecutable,
@@ -16,6 +17,8 @@ import {
 const pluginId = 'local.agent-claude-code-sdk-candidate';
 const contributionId = 'claude-sdk';
 export const claudeV2CatalogRef = Object.freeze({ pluginId, contributionId });
+export const claudeV2NativeReadArchiveDigest =
+  'sha512-2oDdIFgz/yrT01n76tAzFjXxw4JUuu9fub5OzHVhFlYi412HYCtwCCM5bj47QOE/Rl/UnGq7xWoZ3a5ueUwf+Q==';
 type ModuleInvoke = Parameters<ResolveAgentAdapterV2Transport>[2];
 type RegisteredTurns = Map<string, { key: string; instructions: string; requestedNativeSessionId?: string }>;
 
@@ -106,15 +109,21 @@ async function startTurn(
   params: Record<string, unknown>,
   signal: AbortSignal,
   context: AgentAdapterV2HostContext | undefined,
+  supportsNativeRead: boolean,
 ) {
-  if (context?.action !== 'startTurn' || typeof params.prompt !== 'string')
+  if (context?.action !== 'startTurn' || typeof params.prompt !== 'string' || Object.hasOwn(params, 'nativeToolMode'))
     rejected('turn request is outside its invocation');
   const { scope, beforeProviderLaunch } = readScope(context, params);
   const { invocationId, model, effort } = scope;
   const prior = admitted.get(invocationId);
   if (!prior || prior.key !== scopeKey(scope) || params.invocationId !== invocationId)
     rejected('turn is not bound to the authorized session');
-  const openProcess = createClaudeV2OpenProcess({ ...scope, resumeNativeSessionId: prior.requestedNativeSessionId });
+  const nativeRead = supportsNativeRead && allowsClaudeV2NativeRead(scope.catId);
+  const openProcess = createClaudeV2OpenProcess({
+    ...scope,
+    nativeRead,
+    resumeNativeSessionId: prior.requestedNativeSessionId,
+  });
   admitted.delete(invocationId);
   await beforeProviderLaunch?.({
     v: 1,
@@ -132,7 +141,9 @@ async function startTurn(
     providerNativeVisibility: 'unknown',
   });
   signal.throwIfAborted();
-  return invokeModule('startTurn', params, signal, { openProcess });
+  return invokeModule('startTurn', nativeRead ? { ...params, nativeToolMode: 'native-read' } : params, signal, {
+    openProcess,
+  });
 }
 
 /** The package owns the SDK; the Host only vets the configured role and one native spawn. */
@@ -161,7 +172,14 @@ export function createClaudeV2CanaryTransport(...archiveDigests: string[]): Reso
         case 'openSession':
           return openSession(invokeModule, admitted, params, signal, context);
         case 'startTurn':
-          return startTurn(invokeModule, admitted, params, signal, context);
+          return startTurn(
+            invokeModule,
+            admitted,
+            params,
+            signal,
+            context,
+            instance.packageDigest === claudeV2NativeReadArchiveDigest,
+          );
         case 'input':
           if (Array.isArray(params.images) && params.images.length)
             return { status: 'rejected', reason: 'invalid_input' };

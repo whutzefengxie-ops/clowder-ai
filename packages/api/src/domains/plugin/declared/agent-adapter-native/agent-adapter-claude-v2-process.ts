@@ -27,12 +27,22 @@ import { HostProviderLaunchRejected } from '../../../cats/services/agents/sessio
 import { claudeSessionTranscriptPath } from '../../../cats/services/session/import/claude-transcript-path.js';
 
 export const claudeV2CanaryRoleRef = 'plugin:local.agent-claude-code-sdk-candidate/claude-sdk';
-const executableDigest = '2d475c75332dfeb351a5b3596afdef2d9c9a221364b8c975c52bf350a3f62886';
+const executableVersions = new Map([
+  ['2d475c75332dfeb351a5b3596afdef2d9c9a221364b8c975c52bf350a3f62886', '2.1.334'],
+  ['4aae08c238a535bc3671ef0d0745a18dafe5f237c008b33bbb48b7b27bfecd49', '2.1.335'],
+]);
 const nativeId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 type OpenProcess = NonNullable<AgentAdapterNativeRuntime['openProcess']>;
 type CanaryRole = Pick<
   CatConfig,
-  'agentProvider' | 'clientId' | 'carrier' | 'configurationSource' | 'accountBindingMode' | 'accountRef' | 'mcpSupport'
+  | 'agentProvider'
+  | 'clientId'
+  | 'carrier'
+  | 'configurationSource'
+  | 'accountBindingMode'
+  | 'accountRef'
+  | 'mcpSupport'
+  | 'executionApproval'
 >;
 type CurrentClaudeRole = { role?: CanaryRole; profile: RuntimeProviderProfile | null; available: boolean };
 
@@ -47,6 +57,7 @@ export interface ClaudeV2ProcessScope {
   readonly effort?: string;
   readonly resumeNativeSessionId?: string;
   readonly unsupportedFeatures: boolean;
+  readonly nativeRead?: boolean;
 }
 
 function rejected(reason: string): never {
@@ -113,7 +124,13 @@ function assertClaudeV2Role(scope: ClaudeV2ProcessScope, { role, available }: Cu
     role.accountRef !== executionAccount.accountRef ||
     role.mcpSupport !== false
   )
-    rejected('saved role is not an active tool-free canary');
+    rejected('saved role is not an active SDK canary without MCP');
+  if (scope.nativeRead && role.executionApproval !== 'auto') rejected('saved role does not permit automatic approval');
+}
+
+export function allowsClaudeV2NativeRead(catId: string): boolean {
+  const role = catRegistry.tryGet(catId)?.config;
+  return role?.executionApproval === 'auto' && role.mcpSupport === false;
 }
 
 function currentClaudeV2Role(scope: ClaudeV2ProcessScope): CurrentClaudeRole {
@@ -140,7 +157,7 @@ export function authorizeClaudeV2Process(
   current: CurrentClaudeRole,
 ) {
   assertClaudeV2Role(scope, current);
-  const { model, effort, resumeNativeSessionId, invocationId } = scope;
+  const { model, effort, resumeNativeSessionId, invocationId, nativeRead } = scope;
   const args = [
     '--output-format',
     'stream-json',
@@ -152,11 +169,11 @@ export function authorizeClaudeV2Process(
     model,
     ...(resumeNativeSessionId ? [`--resume=${resumeNativeSessionId}`] : []),
     '--tools',
-    '',
+    nativeRead ? 'Read' : '',
     '--setting-sources=',
     '--strict-mcp-config',
     '--permission-mode',
-    'plan',
+    nativeRead ? 'default' : 'plan',
   ];
   if (
     request.hostSessionId !== invocationId ||
@@ -177,15 +194,15 @@ async function resolvePinnedClaudeExecutable(signal: AbortSignal, command?: stri
   const executable = await realpath(entry);
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(executable, { signal })) hash.update(chunk);
-  if (hash.digest('hex') !== executableDigest) rejected('native executable is not verified');
-  return executable;
+  const version = executableVersions.get(hash.digest('hex'));
+  if (!version) rejected('native executable is not verified');
+  return { executable, version };
 }
 
 export async function inspectPinnedClaudeExecutable(signal: AbortSignal) {
   try {
-    return (await resolvePinnedClaudeExecutable(signal))
-      ? { status: 'ready' as const, version: '2.1.334' }
-      : { status: 'not-installed' as const };
+    const native = await resolvePinnedClaudeExecutable(signal);
+    return native ? { status: 'ready' as const, version: native.version } : { status: 'not-installed' as const };
   } catch {
     signal.throwIfAborted();
     return { status: 'unavailable' as const, reason: 'claude_v2_native_pin_unavailable' };
@@ -257,8 +274,8 @@ export async function withClaudeV2CatalogProcess<T>(
       )
         rejected('SDK catalog argv exceeds the process grant');
       launch = (async () => {
-        const executable = await resolvePinnedClaudeExecutable(operation, command);
-        if (!executable) rejected('native executable is unavailable');
+        const native = await resolvePinnedClaudeExecutable(operation, command);
+        if (!native) rejected('native executable is unavailable');
         const temp = await realpath(tmpdir());
         scratch = await mkdtemp(join(temp, 'clowder-claude-catalog-'));
         const home = await realpath(scratch);
@@ -270,7 +287,7 @@ export async function withClaudeV2CatalogProcess<T>(
         operation.throwIfAborted();
         const { SystemRoot, WINDIR, ComSpec, PATHEXT, PATH } = process.env;
         return launchWindowsAgentAdapterProcess(host, {
-          command: executable,
+          command: native.executable,
           args,
           cwd,
           env: {
@@ -317,7 +334,7 @@ async function assertPrivateDirectory(path: string) {
     rejected('private state directory is unsafe');
 }
 
-/** Match Claude Code 2.1.334's project key without opening or creating a transcript. */
+/** Match the verified Claude Code versions' project key without opening or creating a transcript. */
 export async function hasClaudeV2ResumeTranscript(scope: ClaudeV2ProcessScope, sessionId: string): Promise<boolean> {
   if (!nativeId.test(sessionId)) return false;
   if (!isAbsolute(scope.cwd) || !isAbsolute(scope.projectRoot)) rejected('execution scope is unavailable');
@@ -372,8 +389,8 @@ export function createClaudeV2OpenProcess(scope: ClaudeV2ProcessScope): OpenProc
     const authorize = () => authorizeClaudeV2Process(scope, request, currentClaudeV2Role(scope));
     authorize();
     launched = true;
-    const executable = await resolvePinnedClaudeExecutable(signal);
-    if (!executable) rejected('native executable is unavailable');
+    const native = await resolvePinnedClaudeExecutable(signal);
+    if (!native) rejected('native executable is unavailable');
     const cwd = await realpath(scope.cwd);
     const home = await privateSessionHome(scope, cwd);
     const host = await job.take();
@@ -382,7 +399,7 @@ export function createClaudeV2OpenProcess(scope: ClaudeV2ProcessScope): OpenProc
     signal.throwIfAborted();
     const { SystemRoot, WINDIR, ComSpec, PATHEXT, PATH } = process.env;
     return launchWindowsAgentAdapterProcess(host, {
-      command: executable,
+      command: native.executable,
       args,
       cwd,
       env: {

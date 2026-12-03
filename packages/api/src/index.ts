@@ -5798,16 +5798,16 @@ async function initializeApi(
     {};
   const collectiveArtifactOwnerHolder: import('./domains/plugin/host-surface/collective-artifact-owner.js').CollectiveArtifactOwnerHolder =
     {};
-  const [codexV2, { createClaudeV2CanaryTransport }, { createOpenCodeV2CanaryTransport }] =
-    await Promise.all([
-      import('./domains/plugin/declared/agent-adapter-native/agent-adapter-codex-v2-canary.js'),
-      import('./domains/plugin/declared/agent-adapter-native/agent-adapter-claude-v2-canary.js'),
-      import('./domains/plugin/declared/agent-adapter-native/agent-adapter-opencode-v2-canary.js'),
-    ]);
+  const [codexV2, claudeV2, { createOpenCodeV2CanaryTransport }] = await Promise.all([
+    import('./domains/plugin/declared/agent-adapter-native/agent-adapter-codex-v2-canary.js'),
+    import('./domains/plugin/declared/agent-adapter-native/agent-adapter-claude-v2-canary.js'),
+    import('./domains/plugin/declared/agent-adapter-native/agent-adapter-opencode-v2-canary.js'),
+  ]);
   const resolveCodexV2Transport = codexV2.createCodexV2CanaryTransport();
-  const resolveClaudeV2Transport = createClaudeV2CanaryTransport(
+  const resolveClaudeV2Transport = claudeV2.createClaudeV2CanaryTransport(
     'sha512-XJPSTnyDDEtLcdSkMgtWcVmb/haiS4urW2iwy4nE9HV0DAN6nHsYSkRHKL3ARLYk2nZPNu8k98ApNzK6vFgTdA==',
     'sha512-cEaK6AtsX5jLbdq3CDcw6gd5464+Tai9unlk0l/5F88Cwcr97pOa47ZkeBzb92olJGCpWzHib7PKQk/g+KpcWQ==',
+    claudeV2.claudeV2NativeReadArchiveDigest,
   );
   const resolveOpenCodeV2Transport = createOpenCodeV2CanaryTransport();
   const pluginRuntime = cloudConversations.createRuntime({

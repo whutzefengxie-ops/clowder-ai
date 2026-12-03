@@ -67,6 +67,10 @@ test('Claude SDK V2 opens the frozen role without granting any process, then req
   const turn = { sessionId: invocationId, invocationId, prompt: 'hello' };
   const start = { ...context, action: 'startTurn' };
   await assert.rejects(
+    transport('startTurn', { ...turn, nativeToolMode: 'native-read' }, signal, start),
+    /outside its invocation/,
+  );
+  await assert.rejects(
     transport('startTurn', turn, signal, {
       ...start,
       executionAccount: { ...start.executionAccount, accountRevision: 'another-revision' },

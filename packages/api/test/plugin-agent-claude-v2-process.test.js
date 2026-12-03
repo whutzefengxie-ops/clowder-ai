@@ -140,6 +140,33 @@ test('only the current session and its frozen workspace/model/effort/tool-free a
   );
 });
 
+test('native Read requires the current role to explicitly permit automatic execution', () => {
+  const readOnly = { ...scope, nativeRead: true };
+  const request = {
+    ...first,
+    args: [
+      ...open,
+      '--model',
+      model,
+      '--tools',
+      'Read',
+      '--setting-sources=',
+      '--strict-mcp-config',
+      '--permission-mode',
+      'default',
+    ],
+  };
+  const approved = { ...current, role: { ...role, executionApproval: 'auto' } };
+  assert.deepEqual(authorizeClaudeV2Process(readOnly, request, approved).args, request.args);
+  assert.throws(() => authorizeClaudeV2Process(readOnly, request, current), /automatic approval/);
+  assert.throws(
+    () => authorizeClaudeV2Process(readOnly, request, { ...current, role: { ...role, executionApproval: 'ask_user' } }),
+    /automatic approval/,
+  );
+  assert.throws(() => authorizeClaudeV2Process(readOnly, first, approved), /SDK argv/);
+  assert.throws(() => authorizeClaudeV2Process(scope, request, approved), /SDK argv/);
+});
+
 test('the process callback cannot be minted without the current invocation Windows Job', () => {
   assert.throws(() => createClaudeV2OpenProcess(scope), /Windows invocation Job/);
 });
