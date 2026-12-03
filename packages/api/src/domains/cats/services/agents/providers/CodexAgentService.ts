@@ -2927,7 +2927,7 @@ export class CodexAgentService implements AgentService {
               const assertLaunchCurrent =
                 native || plannedAssertCurrent
                   ? async () => {
-                      if (native) await native.assertCurrent();
+                      if (native) await native.assertLaunchCurrent();
                       await plannedAssertCurrent?.();
                     }
                   : undefined;

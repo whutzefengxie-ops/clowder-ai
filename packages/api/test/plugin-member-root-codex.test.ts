@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
-import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { RedisClient } from '@cat-cafe/shared/utils';
 import { AGENT_ACCESS_PLUGIN_ID, type AgentAccessCodexExecLaunch } from '@clowder-ai/agent-contract';
 import { buildCodexExecLaunchArguments } from '../../agent-access-plugin/src/runtime/codex-exec-launch-arguments.js';
+import { hardenWin32PrivateDirectoryAcl } from '../src/config/win32-fs-security.js';
 import {
   CodexAgentService,
   codexConfigObjectFromArgs,
@@ -27,20 +26,7 @@ import { memberSessionFixture } from './helpers/plugin-member-session-fixture.js
 test('root scoped Codex members require current Agent Access before starting protected exec', async (t) => {
   const workspace = await realpath(await mkdtemp(join(tmpdir(), 'member-root-codex-')));
   t.after(() => rm(workspace, { recursive: true, force: true }));
-  if (process.platform === 'win32') {
-    // Model the POSIX owner-only workspace required by this existing carrier for this fixture only.
-    const statSync = fs.statSync;
-    const stat = t.mock.method(fs, 'statSync', (...args: Parameters<typeof statSync>) => {
-      const result = statSync(...args);
-      if (args[0] === workspace && typeof result?.mode === 'number') result.mode &= ~0o077;
-      return result;
-    });
-    syncBuiltinESMExports();
-    t.after(() => {
-      stat.mock.restore();
-      syncBuiltinESMExports();
-    });
-  }
+  hardenWin32PrivateDirectoryAcl(workspace);
 
   const f = memberSessionFixture();
   const scope = f.scope();
