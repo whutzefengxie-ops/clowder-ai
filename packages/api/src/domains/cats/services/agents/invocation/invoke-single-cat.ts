@@ -16,7 +16,11 @@ import { agentServiceGeneration } from '../registry/AgentRegistry.js';
 import { ExecutionAdmissionConflict, StaleServiceSourceConflict } from '../registry/AgentServiceUnavailableError.js';
 import { deepFreeze, type FrozenExecutionBinding, freezeExecutionAccountBinding } from './execution-account-binding.js';
 import { defaultWorkspaceNotice, freezeExecutionWorkspace, requiresAgyThreadWorkspace } from './execution-workspace.js';
-import { captureHostExecutionBoundary, changedHostExecutionBoundary } from './host-execution-boundary.js';
+import {
+  captureHostExecutionBoundary,
+  changedHostExecutionBoundary,
+  resolveCodexImportedHistory,
+} from './host-execution-boundary.js';
 import { findSleepInterruption } from './host-sleep/HostSleepEvidence.js';
 import { InvocationServiceScope } from './invocation-service-scope.js';
 import {
@@ -4435,6 +4439,11 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
     const requiresImportedHistory =
       activeSessionRecordForResume?.externalImport?.cliSessionId === sessionId && Boolean(sessionId);
     const exactResumeId = requiresImportedHistory || usesSavedOpenCodePlugin ? sessionId : undefined;
+    const codexImportedHistory = resolveCodexImportedHistory(
+      activeSessionRecordForResume,
+      hostExecutionBoundary,
+      exactResumeId,
+    );
     const legacyAgyDataRoot =
       process.platform === 'win32' &&
       isAgyAcp &&
@@ -4465,12 +4474,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
         ? { nativeSessionBinding: activeSessionRecordForResume.nativeSessionBinding }
         : {}),
       ...(exactResumeId ? { requireExactResume: true } : {}),
-      ...(exactResumeId &&
-      activeSessionRecordForResume?.externalImport?.cliSessionId === exactResumeId &&
-      activeSessionRecordForResume.externalImport.clientId === 'openai' &&
-      hostExecutionBoundary?.implementationKey === 'plugin:local.agent-codex-app-server-candidate/codex-app-server'
-        ? { codexImportedSessionId: exactResumeId }
-        : {}),
+      ...(codexImportedHistory ? { codexImportedHistory } : {}),
       ...(params.routeIntent ? { routeIntent: params.routeIntent } : {}),
       callbackEnv,
       ...(compactionLaunchPlan ? { compactionLaunchPlan } : {}),
