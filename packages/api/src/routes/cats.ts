@@ -115,6 +115,11 @@ import {
   setRuntimeOverride,
 } from '../config/session-strategy-overrides.js';
 import type { InvocationCapacitySnapshot } from '../domains/cats/services/agents/invocation/invocation-capacity-snapshot.js';
+import { resolveSavedAgentProvider } from '../domains/cats/services/agents/session-contract/plugin-agent-provider.js';
+import {
+  isSavedAgyAcpTransport,
+  resolveSavedAgyAcpCommand,
+} from '../domains/plugin/declared/agent-adapter-native/agent-adapter-agy-saved-launch.js';
 import {
   agyAdapterRef,
   claudeAdapterRef,
@@ -1755,6 +1760,32 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
             : nativeDsh
               ? { ...currentCat.env, ...body.env }
               : body.env;
+      if (
+        effectiveClient === 'google' &&
+        usesAcpTransport &&
+        effectiveAcpConfig &&
+        (body.agentProvider !== undefined ||
+          body.acp !== undefined ||
+          body.env !== undefined ||
+          body.agyProfile !== undefined) &&
+        resolveSavedAgentProvider(
+          body.agentProvider === undefined ? currentCat.agentProvider : body.agentProvider,
+          effectiveAcpConfig.agentProvider,
+        ) === agyAdapterRef
+      ) {
+        const profile = body.agyProfile === undefined ? currentCat.agyProfile : body.agyProfile;
+        if (
+          !profile?.enabled ||
+          profile.carrier !== 'acp' ||
+          !isSavedAgyAcpTransport(effectiveAcpConfig, effectiveEnvironment) ||
+          !(await resolveSavedAgyAcpCommand(effectiveAcpConfig.command))
+        )
+          return reply.code(409).send({
+            code: 'agy_acp_launch_unsupported',
+            error: '此旧 AGY 成员的启动配置不能由官方插件接管。请核对个人 ACP profile 和已检测的本机 AGY 客户端，使用 agy acp 的标准输入输出模式，再选择插件。',
+          });
+      }
+
       const launchChanged =
         effectiveAcpConfig?.command !== currentAcpConfig?.command ||
         JSON.stringify(effectiveAcpConfig?.startupArgs) !== JSON.stringify(currentAcpConfig?.startupArgs) ||

@@ -1,11 +1,10 @@
 import { realpath } from 'node:fs/promises';
-import { basename, isAbsolute } from 'node:path';
+import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { NativeSessionBinding } from '@cat-cafe/shared';
 import type { AcpPermissionHandler } from '@clowder-ai/agent-access/runtime/acp/AcpClient';
 import { getRegisteredAcpConfig } from '../../../../config/cat-config-loader.js';
 import { createModuleLogger } from '../../../../infrastructure/logger.js';
-import { resolveCliCommand } from '../../../../utils/cli-resolve.js';
 import { AgentAdapterAcpClient as AcpClient } from '../../../cats/services/agents/providers/acp/AcpChildLauncher.js';
 import { resolveAcpBootstrapCwd } from '../../../cats/services/agents/providers/acp/acp-bootstrap-cwd.js';
 import {
@@ -25,6 +24,7 @@ import type { AgentAdapterRuntimeGrant } from '../agent-adapter-access.js';
 import type { AgentAdapterSessionScope } from '../agent-adapter-session-provider.js';
 import { createAgentAdapterAcpRuntime } from './agent-adapter-acp-runtime.js';
 import { createResidentAgyAcpClient } from './agent-adapter-agy-resident-launcher.js';
+import { isSavedAgyAcpTransport, resolveSavedAgyAcpCommand } from './agent-adapter-agy-saved-launch.js';
 import { readSavedAgyRecovery, SavedAgyResumeUnavailable } from './agent-adapter-agy-saved-recovery.js';
 
 const log = createModuleLogger('plugin/agy-acp-grant');
@@ -96,14 +96,8 @@ async function createSavedClient(launch: Launch, resume: string | undefined, sig
   const profile = saved.agyProfile;
   if (!profile || !scope.hostOptions) throw new Error('Missing saved AGY ACP member');
   const options = scope.hostOptions;
-  const installed = resolveCliCommand('agy');
-  const command = saved.config.command;
-  if (
-    !installed ||
-    !/^(agy|agy\.exe)$/i.test(basename(command)) ||
-    (isAbsolute(command) ? (await realpath(command)) !== (await realpath(installed)) : command !== basename(command))
-  )
-    throw new Error('Saved AGY ACP command does not match the installed client');
+  const installed = await resolveSavedAgyAcpCommand(saved.config.command);
+  if (!installed) throw new Error('Saved AGY ACP command does not match the installed client');
   const recovery = launch.binding ? undefined : await readSavedAgyRecovery(scope, catId, resume);
   signal.throwIfAborted();
   const { antigravity, env } = await prepareAgyAcpProfile({ catId, model, projectRoot: saved.projectRoot, profile });
@@ -200,12 +194,7 @@ export const grantSavedAgyAcp: AgentAdapterRuntimeGrant = (request) => {
       options.cliConfigArgs?.length ||
       (options.toolExecutionPolicy && options.toolExecutionPolicy.mode !== 'read_only') ||
       options.contentBlocks?.some((block) => block.type !== 'text') ||
-      Object.keys(saved.environment ?? {}).length ||
-      saved.config.transport === 'httpstream' ||
-      saved.config.protocolAdapter ||
-      saved.config.permissionPolicy === 'auto_allow' ||
-      saved.config.startupArgs.length !== 1 ||
-      saved.config.startupArgs[0] !== 'acp' ||
+      !isSavedAgyAcpTransport(saved.config, saved.environment) ||
       !isDeepStrictEqual(saved.config, getRegisteredAcpConfig(catId, saved.projectRoot, { persistMigrations: false }))
     )
       return;

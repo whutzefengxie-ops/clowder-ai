@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { catRegistry } from '@cat-cafe/shared';
 import Fastify from 'fastify';
@@ -11,6 +11,7 @@ import { readMemberRequestRevision } from './helpers/member-request-revision.js'
 
 const { catsRoutes } = await import('../dist/routes/cats.js');
 const { _resetCachedConfig, loadCatConfig, toAllCatConfigs } = await import('../dist/config/cat-config-loader.js');
+const { invalidateCliCommand } = await import('../dist/utils/cli-resolve.js');
 const profile = {
   enabled: true,
   carrier: 'native',
@@ -22,7 +23,7 @@ const profile = {
 };
 const headers = { 'x-cat-cafe-user': 'default-user' };
 
-async function fixture(initialProfile) {
+async function fixture(initialProfile, existingAcp) {
   const root = mkdtempSync(join(tmpdir(), 'f325-cats-native-'));
   const keys = [
     'CAT_TEMPLATE_PATH',
@@ -58,6 +59,7 @@ async function fixture(initialProfile) {
             mcpSupport: true,
             cli: { command: 'agy', outputFormat: 'plainText' },
             ...(initialProfile ? { agyProfile: initialProfile } : {}),
+            ...(existingAcp === undefined ? {} : { carrier: 'acp', acp: existingAcp }),
           },
         ],
       },
@@ -243,6 +245,76 @@ test('member PATCH explicitly opts into AGY automatic approval and reads the cho
     const restricted = await f.patch({ agyProfile: profile });
     assert.equal(restricted.statusCode, 200, restricted.body);
     assert.equal(f.persisted().agyProfile.autoApprove, false);
+  } finally {
+    await f.close();
+  }
+});
+
+test('selecting the official AGY ACP plugin refuses a legacy sidecar without changing the role', async () => {
+  const agentProvider = 'plugin:official.agent-agy/agy';
+  const f = await fixture({ ...profile, carrier: 'acp' }, {
+    command: 'agy_acp_server.par',
+    startupArgs: [],
+    transport: 'stdio',
+  });
+  try {
+    const edited = await f.patch({ defaultModel: profile.model, roleDescription: 'Ordinary legacy AGY edit' });
+    assert.equal(edited.statusCode, 200, edited.body);
+    const before = f.persisted();
+    const revision = await readMemberRequestRevision(f.app, '/api/cats/gemini38', headers);
+    const rejected = await f.patch({ agentProvider });
+    assert.equal(rejected.statusCode, 409, rejected.body);
+    assert.equal(rejected.json().code, 'agy_acp_launch_unsupported');
+    assert.deepEqual(f.persisted(), before);
+    assert.equal(await readMemberRequestRevision(f.app, '/api/cats/gemini38', headers), revision);
+  } finally {
+    await f.close();
+  }
+});
+
+test('selecting the official AGY ACP plugin preserves the approved personal ACP profile and argv', async () => {
+  const agentProvider = 'plugin:official.agent-agy/agy';
+  const acp = { command: 'agy', startupArgs: ['acp'], transport: 'stdio' };
+  const f = await fixture({ ...profile, carrier: 'acp' }, acp);
+  const { PATH, PATHEXT } = process.env;
+  try {
+    const binary = process.platform === 'win32' ? 'agy.exe' : 'agy';
+    writeFileSync(join(f.root, binary), 'Inert sentinel, never executed', { mode: 0o700 });
+    process.env.PATH = f.root + delimiter + (PATH ?? '');
+    if (process.platform === 'win32') process.env.PATHEXT = '.EXE';
+    invalidateCliCommand('agy');
+    const changed = await f.patch({ agentProvider, defaultModel: profile.model });
+    assert.equal(changed.statusCode, 200, changed.body);
+    const { cat } = changed.json();
+    assert.equal(cat.agentProvider, agentProvider);
+    assert.equal(cat.clientId, 'google');
+    assert.equal(cat.carrier, 'acp');
+    assert.equal(cat.accountRef, 'gemini');
+    assert.deepEqual(cat.agyProfile, { ...profile, carrier: 'acp' });
+    assert.deepEqual(f.persisted().acp, acp);
+    const beforeOverride = f.persisted();
+    const overridden = await f.patch({ env: { AGY_FIXTURE_OPTION: '1' } });
+    assert.equal(overridden.statusCode, 409, overridden.body);
+    assert.equal(overridden.json().code, 'agy_acp_launch_unsupported');
+    assert.deepEqual(f.persisted(), beforeOverride);
+  } finally {
+    for (const [key, value] of Object.entries({ PATH, PATHEXT })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    invalidateCliCommand('agy');
+    await f.close();
+  }
+});
+
+test('selecting the official AGY ACP plugin requires an effective ACP launch configuration', async () => {
+  const f = await fixture({ ...profile, carrier: 'acp' }, null);
+  try {
+    const before = f.persisted();
+    const rejected = await f.patch({ agentProvider: 'plugin:official.agent-agy/agy' });
+    assert.equal(rejected.statusCode, 400, rejected.body);
+    assert.match(rejected.json().error, /requires an acp config/);
+    assert.deepEqual(f.persisted(), before);
   } finally {
     await f.close();
   }
