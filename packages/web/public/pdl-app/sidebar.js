@@ -165,6 +165,11 @@ function bindSidebar() {
   const groupPrefs = store.get('sidebar-groups', {});
   const owner = sidebarOwner;
   const groupKeys = ['recent', 'pinned', 'project', 'favorites', 'system'];
+  const savedGroup = store.get('sidebar-group-mode', null);
+  if (groupKeys.indexOf(savedGroup) >= 0) CS.group = savedGroup;
+  SET_AFTER['cs.group'] = function (value) {
+    if (groupKeys.indexOf(value) >= 0) store.set('sidebar-group-mode', value);
+  };
   function row(t) {
     const data = sidebarData();
     const attention = data.attention.find(function (a) {
@@ -514,7 +519,7 @@ function bindSidebar() {
     });
     if (group) {
       (groupPrefs[group.id] || (groupPrefs[group.id] = {})).open = true;
-      CS.group = 'recent';
+      pathSet('cs.group', 'recent');
       navStale();
       render(true);
       locateNode('gid', group.id, { at: 'start', ring: false });
@@ -623,7 +628,7 @@ function bindSidebar() {
       (CS.group === 'favorites' && !t.favorited) ||
       (CS.group === 'system' && !t.systemKind)
     )
-      CS.group = 'recent';
+      pathSet('cs.group', 'recent');
     if (window.innerWidth <= 960) S.navOpen = true;
     navStale();
     render(true);

@@ -61,7 +61,7 @@ function runReadOnly(planArgs) {
     catId: 'opencode',
     spawnFn,
     model: 'm',
-    autoApproveProbeFn: async () => ({ standalone: false, cacheable: true }),
+    autoApproveProbeFn: async () => ({ standalone: false, thinking: true, cacheable: true }),
     planLaunch: async () => ({
       args: [...planArgs.slice(0, 1), ...planArgs.slice(1, -4), '-m', 'm', ...planArgs.slice(-4)],
       managedArgvFlags: [],
@@ -115,6 +115,7 @@ describe('the Host holds the read-only authorization, not the plan', () => {
     const { spawnFn } = await runReadOnly(['run', '--agent', READ_ONLY_AGENT, '--format', 'json', '--', 'p']);
 
     assert.equal(spawnFn.mock.calls.length, 1, 'a conforming read-only plan must still spawn');
+    assert.deepEqual(spawnFn.mock.calls[0].arguments[1].slice(-3), ['--thinking', '--', 'p']);
   });
 
   test('the Host refuses duplicate agents and changed transport or approval options', async () => {
