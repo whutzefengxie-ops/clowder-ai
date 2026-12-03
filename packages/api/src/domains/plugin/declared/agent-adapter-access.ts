@@ -17,7 +17,12 @@ import { ExternalPluginRuntimeError } from '../external-runtime/types.js';
 import type { PluginInventoryStore } from '../host-inventory/ports.js';
 import type { PluginInstanceRecord, PluginPackageProvenance } from '../host-inventory/types.js';
 
-import { matchesOfficialAgentSource, officialDshClient } from './agent-adapter-official-clients.js';
+import {
+  codexAdapter,
+  matchesOfficialAgentSource,
+  officialDshClient,
+  scopedCodexExecDigest,
+} from './agent-adapter-official-clients.js';
 import {
   type AgentAdapterSessionInvocation,
   type AgentAdapterSessionScope,
@@ -163,6 +168,11 @@ export function createAgentAdapterAccess(
         ref.pluginId === officialDshClient.pluginId &&
         ref.contributionId === officialDshClient.contributionId &&
         matchesOfficialAgentSource(ref, officialDshClient, packageRecord.provenance, instance.packageDigest);
+      const usesWindowsProviderHost =
+        ref.pluginId === codexAdapter.pluginId &&
+        ref.contributionId === codexAdapter.contributionId &&
+        instance.packageDigest === scopedCodexExecDigest &&
+        matchesOfficialAgentSource(ref, codexAdapter, packageRecord.provenance, instance.packageDigest);
       const providers = new Map<string, ReturnType<typeof createAgentAdapterSessionProvider>>();
       return registry.register(
         ref,
@@ -171,7 +181,10 @@ export function createAgentAdapterAccess(
           if (existing) return existing;
           const invoke: AgentAdapterSessionInvocation = async (action, args, signal, hostSession) =>
             (await read(ref, action, args, { signal, lifetime, catId, hostSession })).response;
-          const provider = createAgentAdapterSessionProvider(invoke, lifetime, { requireExactSavedResume });
+          const provider = {
+            ...createAgentAdapterSessionProvider(invoke, lifetime, { requireExactSavedResume }),
+            ...(usesWindowsProviderHost ? { windowsProviderHosts: true as const } : {}),
+          };
           providers.set(catId, provider);
           return provider;
         },

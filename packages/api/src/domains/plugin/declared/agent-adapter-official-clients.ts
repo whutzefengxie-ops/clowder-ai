@@ -12,7 +12,15 @@ export const officialDshClient = {
 } as const;
 export const dshDesktopAdapterRef = 'plugin:official.agent-dsh/dsh';
 export const agyAdapterRef = 'plugin:official.agent-agy/agy';
+export const codexAdapter = {
+  pluginId: 'official.agent-codex',
+  contributionId: 'codex',
+  catalogId: 'official.agent-codex',
+  packageName: '@clowder-ai/agent-codex',
+} as const;
 export const codexAdapterRef = 'plugin:official.agent-codex/codex';
+export const scopedCodexExecDigest =
+  'sha512-Kqdf2YhOoEkLrVLqLLmf4GTQUmsvIFgF1mEznMB0CNbq6CGn4qTk1nSGkKPhH19DlepNscujDwB9xBP2LwgYCA==';
 export const claudeAdapterRef = 'plugin:official.agent-claude-code/claude-code';
 export const kimiAdapter = { pluginId: 'official.agent-kimi', contributionId: 'kimi' } as const;
 export const kimiAdapterRef = `plugin:${kimiAdapter.pluginId}/${kimiAdapter.contributionId}` as const;
@@ -28,6 +36,7 @@ export function resolveRuntimeMemberSessionRef(
 
 // Exact Owner-installed archives approved for local use before catalog release.
 const approvedLocalArchiveOwners = new Map([
+  [scopedCodexExecDigest, codexAdapter.pluginId],
   [
     'sha512-RCizrilKZxGxU4nQX4SvhlJ4//7wphwHZ0QZznYRs7Zbhzhr6ua6Qf6UMnf7EING6d6/xn8SPiS6v/RHn94bGQ==',
     officialDshClient.pluginId,
@@ -84,11 +93,8 @@ export const officialNativeClients = [
     terminalCommand: '/usage',
   },
   {
-    pluginId: 'official.agent-codex',
+    ...codexAdapter,
     legacyDiscoveryId: 'codex',
-    contributionId: 'codex',
-    catalogId: 'official.agent-codex',
-    packageName: '@clowder-ai/agent-codex',
     command: 'codex',
     terminalCommand: undefined,
   },

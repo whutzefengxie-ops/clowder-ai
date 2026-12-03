@@ -48,7 +48,7 @@ export interface AgentAdapterNativeRuntime {
   prepare?(
     input: { hostSessionId: string; resumeNativeSessionId?: string; instructions: string },
     signal: AbortSignal,
-  ): Promise<{ agentFile?: string; nativeSessionId?: string; sessionFingerprint?: string }>;
+  ): Promise<{ agentFile?: string; nativeSessionId?: string; sessionFingerprint?: string; scopedMcpServer?: string }>;
   recordSessionFingerprint?(
     input: { hostSessionId: string; nativeSessionId: string; fingerprint: string },
     signal: AbortSignal,

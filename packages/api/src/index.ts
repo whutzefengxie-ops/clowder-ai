@@ -3171,6 +3171,7 @@ async function initializeApi(
         ownerUserId: privateUserId,
         projectRoot: resolveActiveProjectRoot(),
         agents: agentRegistry,
+        sessionImplementations,
         threads: threadStore,
         messages: messageStore,
         readMessageTargets,

@@ -1,177 +1,242 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import test from 'node:test';
-import type { RedisClient } from '@cat-cafe/shared/utils';
-import { AGENT_ACCESS_PLUGIN_ID, type AgentAccessCodexExecLaunch } from '@clowder-ai/agent-contract';
-import { buildCodexExecLaunchArguments } from '../../agent-access-plugin/src/runtime/codex-exec-launch-arguments.js';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { resolveByAccountRef } from '../src/config/account-resolver.js';
+import { deriveAutoCompactTokenLimit } from '../src/config/cat-config-loader.js';
+import { writeCatalogAccount } from '../src/config/catalog-accounts.js';
+import { resolveCodexAccountLaunch } from '../src/config/codex-account-launch.js';
+import { codexExecutionAccountSnapshot } from '../src/config/codex-execution-account.js';
+import { writeCredential } from '../src/config/credentials.js';
 import { hardenWin32PrivateDirectoryAcl } from '../src/config/win32-fs-security.js';
-import {
-  CodexAgentService,
-  codexConfigObjectFromArgs,
-} from '../src/domains/cats/services/agents/providers/CodexAgentService.js';
-import { isCodexConfigObject } from '../src/domains/cats/services/agents/providers/codex-config-overrides.js';
-import { AgentRegistry } from '../src/domains/cats/services/agents/registry/AgentRegistry.js';
-import { FileProfileRepository } from '../src/domains/cats/services/profile/ProfileRepository.js';
-import { InMemoryTurnExecutionStore } from '../src/domains/cats/services/stores/memory/InMemoryTurnExecutionStore.js';
-import { MessageStore } from '../src/domains/cats/services/stores/ports/MessageStore.js';
-import { ThreadStore } from '../src/domains/cats/services/stores/ports/ThreadStore.js';
 import type { AgentServiceOptions } from '../src/domains/cats/services/types.js';
-import { createRootMemberSessions } from '../src/domains/plugin/member-sessions/root.js';
-import type { DormantPluginRuntimeComposition } from '../src/domains/plugin/runtime-composition.js';
-import { FakeStorageRedis } from './helpers/fake-plugin-storage-redis.js';
-import { memberSessionFixture } from './helpers/plugin-member-session-fixture.js';
+import type { AgentAdapterRuntimeGrant } from '../src/domains/plugin/declared/agent-adapter-access.js';
+import { grantAgentAdapterNativeRuntime } from '../src/domains/plugin/declared/agent-adapter-native/agent-adapter-native-grant.js';
+import { codexAdapter, scopedCodexExecDigest } from '../src/domains/plugin/declared/agent-adapter-official-clients.js';
+import { invalidateCliCommand, resolveCliCommand } from '../src/utils/cli-resolve.js';
+import { findMonorepoRoot } from '../src/utils/monorepo-root.js';
 
-test('root scoped Codex members require current Agent Access before starting protected exec', async (t) => {
-  const workspace = await realpath(await mkdtemp(join(tmpdir(), 'member-root-codex-')));
-  t.after(() => rm(workspace, { recursive: true, force: true }));
+test('scoped Codex grants one private exec with only the approved MCP and frozen account, model and role', async (t) => {
+  const parent = await realpath(tmpdir());
+  const root = await realpath(await mkdtemp(join(parent, 'member-root-codex-')));
+  assert.equal(resolve(dirname(root)), resolve(parent));
+  const originalPath = process.env.PATH;
+  const originalConfig = process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT;
+  const originalHome = process.env.CODEX_HOME;
+  const originalData = process.env.CAT_CAFE_DATA_DIR;
+  t.after(async () => {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    if (originalConfig === undefined) delete process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT;
+    else process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT = originalConfig;
+    if (originalHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = originalHome;
+    if (originalData === undefined) delete process.env.CAT_CAFE_DATA_DIR;
+    else process.env.CAT_CAFE_DATA_DIR = originalData;
+    invalidateCliCommand('codex');
+    await rm(root, { recursive: true, force: true });
+  });
+  const workspace = join(root, 'workspace');
+  const bin = join(root, 'bin');
+  const home = join(root, 'native-home');
+  await Promise.all([mkdir(workspace, { mode: 0o700 }), mkdir(bin), mkdir(home)]);
   hardenWin32PrivateDirectoryAcl(workspace);
+  process.env.PATH = bin + delimiter + (originalPath ?? '');
+  process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT = root;
+  process.env.CODEX_HOME = home;
+  process.env.CAT_CAFE_DATA_DIR = join(root, 'data');
 
-  const f = memberSessionFixture();
-  const scope = f.scope();
-  const authority = {
-    pluginInstanceId: 'agent-access',
-    packageDigest: 'agent-access-package',
-    lifecycleRevision: 7,
-    activationState: 'disabled',
-    runtimeState: 'healthy',
-  };
-  const plans: AgentAccessCodexExecLaunch[] = [];
-  const runtime = {
-    inventoryStore: {
-      async readAuthority(id: string) {
-        assert.equal(id, scope.pluginInstanceId);
-        return {
-          instance: { ...scope, lifecycleState: 'installed', activationState: 'enabled', configReadiness: 'ready' },
-          packageRecord: { packageDigest: scope.packageDigest, packageState: 'installed', manifest: {} },
-        };
-      },
-      async readCurrentAuthority(id: string) {
-        assert.equal(id, AGENT_ACCESS_PLUGIN_ID);
-        return { instance: { ...authority } };
-      },
-    },
-    supervisor: {
-      async invoke(id: string, method: string, payload: { client: string; launch: AgentAccessCodexExecLaunch }) {
-        assert.equal(id, authority.pluginInstanceId);
-        assert.equal(method, 'planCodexExec');
-        assert.equal(payload.client, 'codex');
-        plans.push(payload.launch);
-        return buildCodexExecLaunchArguments(payload.launch);
-      },
-    },
-  } as unknown as DormantPluginRuntimeComposition;
-  const agents = new AgentRegistry();
-  agents.register('codex', {
-    invoke() {
-      assert.fail('the ordinary registry service must never run for a scoped member');
-    },
-  });
-  const root = createRootMemberSessions({
-    redis: new FakeStorageRedis() as unknown as RedisClient,
-    ownerUserId: scope.ownerUserId,
-    projectRoot: workspace,
-    agents,
-    profiles: new FileProfileRepository({ dataDir: workspace, relationshipKeyForCat: () => 'maine-coon' }),
-    threads: new ThreadStore(),
-    messages: new MessageStore(),
-    readMessageTargets: async () => [],
-    turns: new InMemoryTurnExecutionStore(),
-    pluginRuntime: () => runtime,
-    invocationDeps: () => assert.fail('resource discovery must never invoke an agent'),
-  });
-  let service: CodexAgentService | undefined;
-  const supportsToolExecutionPolicy = CodexAgentService.prototype.supportsToolExecutionPolicy;
-  t.mock.method(
-    CodexAgentService.prototype,
-    'supportsToolExecutionPolicy',
-    function (this: CodexAgentService, policy: Parameters<typeof supportsToolExecutionPolicy>[0]) {
-      assert.equal(policy.mode, 'plugin_native');
-      assert.equal(policy.pluginInstanceId, scope.pluginInstanceId);
-      service = this;
-      return supportsToolExecutionPolicy.call(this, policy);
-    },
+  const receiptFile = join(root, 'spawn.json');
+  const nodeFixture = join(bin, 'codex-fixture.js');
+  const fixture = [
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    'const stdin = fs.readFileSync(0, "utf8");',
+    'const args = process.argv.slice(2);',
+    'const env = process.env;',
+    'const receipt = { args, stdin, cwd: process.cwd(), home: env.HOME, toolTokenBound: env.CLOWDER_PLUGIN_ACTION_TOKEN === "test-tool-token", callbackTokenAbsent: !env.CAT_CAFE_CALLBACK_TOKEN, apiKeyBound: env.OPENAI_API_KEY === "test-scoped-api", noAuthCopy: !fs.existsSync(path.join(env.CODEX_HOME, "auth.json")) };',
+    'fs.writeFileSync(' + JSON.stringify(receiptFile) + ', JSON.stringify(receipt));',
+    'console.log(JSON.stringify({ type: "thread.started", thread_id: "ephemeral-test-only" }));',
+    'console.log(JSON.stringify({ type: "turn.completed" }));',
+  ].join('\n');
+  await writeFile(nodeFixture, fixture);
+  const command = process.platform === 'win32' ? join(bin, 'codex.cmd') : join(bin, 'codex');
+  await writeFile(
+    command,
+    process.platform === 'win32'
+      ? '@node "%~dp0\\codex-fixture.js" %*\r\n'
+      : '#!/bin/sh\nexec "' + process.execPath + '" "' + nodeFixture + '" "$@"\n',
+    { mode: 0o700 },
   );
-  await f.owner(() => root.forInstance(scope).describe({ catId: 'codex' }), 'owner-member-discovery', false);
-  assert.ok(service);
-  const spawns: { args: readonly string[]; env: NodeJS.ProcessEnv }[] = [];
-  const carrier: CodexAgentService = service;
-  Object.assign(carrier, {
-    l0CompilerFn: async ({ projection }: { projection: string }) => {
-      assert.equal(projection, 'scoped-member');
-      return 'fixture-scoped-identity';
-    },
-    spawnFn(_command: string, args: readonly string[], options: { env: NodeJS.ProcessEnv }) {
-      spawns.push({ args, env: options.env });
-      throw new Error('fixture_spawn');
-    },
-  });
-  const options = {
+  invalidateCliCommand('codex');
+  const executable = resolveCliCommand('codex');
+  assert.ok(executable);
+  assert.equal(
+    await realpath(executable),
+    await realpath(command),
+    'never launch the installed Codex for this fixture',
+  );
+
+  const accountRef = 'scoped-gateway-fixture';
+  const baseUrl = 'https://scoped-gateway.example/v1';
+  const apiKey = 'test-scoped-api';
+  writeCatalogAccount(root, accountRef, { clientId: 'openai', authType: 'api_key', baseUrl });
+  writeCredential(accountRef, { apiKey }, root);
+  const selected = resolveByAccountRef(root, accountRef);
+  assert.ok(selected);
+  const codexAccountLaunch = resolveCodexAccountLaunch(selected, { cwd: findMonorepoRoot(workspace) });
+  const executionAccount = codexExecutionAccountSnapshot(selected, codexAccountLaunch);
+
+  const invocationId = 'scoped-invocation';
+  const instructions = 'fixture scoped developer role';
+  const prompt = 'private member prompt';
+  let revoked = false;
+  const recorded: Parameters<NonNullable<AgentServiceOptions['beforeProviderLaunch']>>[0][] = [];
+  const hostOptions = {
     workingDirectory: workspace,
-    signal: new AbortController().signal,
+    signal: t.signal,
+    invocationId,
+    executionAccountProjectRoot: root,
+    codexAccountLaunch,
+    accountEnv: { OPENAI_API_KEY: apiKey, OPENAI_BASE_URL: baseUrl },
     callbackEnv: {
-      CODEX_AUTH_MODE: 'api_key',
-      CAT_CAFE_INVOCATION_ID: 'fixture-invocation',
-      CAT_CAFE_CALLBACK_TOKEN: 'fixture-owner-execution-token',
+      CAT_CAFE_INVOCATION_ID: invocationId,
+      CAT_CAFE_CALLBACK_TOKEN: 'fixture-callback',
+      CAT_CAFE_OPENAI_MODEL_OVERRIDE: 'gpt-5.4',
     },
-    accountEnv: { OPENAI_API_KEY: 'fixture-api-key' },
+    executionPreferences: {
+      clientId: 'openai',
+      configurationSource: 'managed_account',
+      model: 'gpt-5.3-codex',
+      effort: 'medium',
+      nativeAuthentication: false,
+    },
+    reasoningEffortOverride: 'low',
+    contextNativeWindowTokens: 64000,
     toolExecutionPolicy: {
       mode: 'plugin_native',
-      pluginInstanceId: scope.pluginInstanceId,
+      pluginInstanceId: 'member-plugin',
       contributionId: 'player-tools',
-      memberSession: { sessionId: 'private-member-session', generation: 1, executionId: 'private-member-execution' },
+      memberSession: { sessionId: 'member-session', generation: 1, executionId: 'member-execution' },
     },
     pluginNativeLaunch: {
-      assertCurrent: scope.assertCurrent,
+      async assertCurrent() {
+        if (revoked) throw new Error('fixture_scope_revoked');
+      },
       sandbox: { kind: 'scoped-member', workspaceRoot: workspace },
       server: {
         name: 'game',
         command: process.execPath,
-        args: [join(workspace, 'protected-member-mcp.mjs')],
-        env: { CLOWDER_PLUGIN_ACTION_TOKEN: 'fixture-delegated-mcp-token' },
+        args: [join(workspace, 'approved-fixture-mcp.mjs')],
+        env: { CLOWDER_PLUGIN_ACTION_TOKEN: 'test-tool-token' },
         workingDirectory: workspace,
         transport: 'stdio',
       },
     },
+    async beforeProviderLaunch(request) {
+      recorded.push(request);
+      return { requestGenerationId: 'fixture-request', generationOrdinal: 1, sessionId: invocationId };
+    },
   } satisfies AgentServiceOptions;
-  const invoke = async (beforeProviderLaunch?: AgentServiceOptions['beforeProviderLaunch']) => {
-    const errors: string[] = [];
-    for await (const event of carrier.invoke('fixture-private-member-prompt', { ...options, beforeProviderLaunch })) {
-      if (event.type === 'error' && event.error) errors.push(event.error);
-    }
-    return errors;
+  const request = {
+    ...codexAdapter,
+    pluginInstanceId: 'reviewed-codex',
+    packageDigest: scopedCodexExecDigest,
+    packageProvenance: { kind: 'local-archive', packageName: codexAdapter.packageName },
+    activationSignal: t.signal,
+    catId: 'codex',
+    action: 'openSession',
+    hostSession: { sessionId: invocationId, cwd: workspace, instructions, executionAccount, hostOptions },
+  } satisfies Parameters<AgentAdapterRuntimeGrant>[0];
+  const plan = {
+    hostSessionId: invocationId,
+    args: ['exec', '--json', '-c', 'developer_instructions=' + JSON.stringify(instructions), '--', '-'],
+    stdin: prompt,
   };
-
-  await assert.rejects(invoke(), /session_implementation_unavailable/);
-  assert.deepEqual(spawns, [], 'disabled Agent Access must not launch with legacy arguments');
-  assert.deepEqual(plans, []);
-
-  authority.activationState = 'enabled';
-  const replaced = await invoke(async () => {
-    authority.lifecycleRevision++;
+  const open = grantAgentAdapterNativeRuntime(request);
+  assert.ok(open?.prepare);
+  assert.deepEqual(await open.prepare({ hostSessionId: invocationId, instructions }, t.signal), {
+    scopedMcpServer: 'game',
   });
-  assert.deepEqual(replaced, ['session_implementation_unavailable']);
-  assert.deepEqual(spawns, [], 'the superseded planner must not launch with its stale arguments');
+  assert.equal(
+    grantAgentAdapterNativeRuntime({
+      ...request,
+      packageDigest: 'sha512-TdIsSWJNo/Z7VIn5nTe//IOfBYF5NVl6XCPBK07dy53ibgo2YMjZU4yOAG3Iip45ASRag0S69rkbH9HgH2q4DA==',
+    }),
+    undefined,
+  );
+  assert.equal(
+    grantAgentAdapterNativeRuntime({
+      ...request,
+      hostSession: { ...request.hostSession, resumeNativeSessionId: 'ordinary-native-id' },
+    }),
+    undefined,
+  );
+  assert.equal(
+    grantAgentAdapterNativeRuntime({
+      ...request,
+      hostSession: { ...request.hostSession, cwd: bin },
+    }),
+    undefined,
+  );
 
-  assert.deepEqual(await invoke(), ['fixture_spawn']);
-  assert.equal(plans.length, 2);
-  assert.equal(spawns.length, 1);
-  for (const plan of plans) {
-    assert.ok(plan.groups.tail);
-    assert.ok(Object.values(plan.groups).every((group) => /^__CAT_CAFE_CODEX_GROUP_\w+__$/.test(group)));
-    assert.deepEqual(Object.keys(plan).sort(), ['groups', 'readOnly']);
-  }
-  const [{ args, env }] = spawns;
-  assert.deepEqual(args.slice(-2), ['--', '-']);
-  assert.ok(args.includes('--ignore-user-config'));
-  const config = codexConfigObjectFromArgs(args);
-  assert.ok(isCodexConfigObject(config.mcp_servers));
-  assert.deepEqual(Object.keys(config.mcp_servers), ['game']);
-  assert.ok(isCodexConfigObject(config.mcp_servers.game));
-  assert.deepEqual(config.mcp_servers.game.args, options.pluginNativeLaunch.server.args);
-  assert.ok(isCodexConfigObject(config.features));
-  assert.equal(config.features.hooks, false);
-  assert.equal(env.CLOWDER_PLUGIN_ACTION_TOKEN, options.pluginNativeLaunch.server.env.CLOWDER_PLUGIN_ACTION_TOKEN);
-  assert.equal(env.CAT_CAFE_CALLBACK_TOKEN, undefined);
+  const start = (options: AgentServiceOptions = hostOptions) =>
+    grantAgentAdapterNativeRuntime({
+      ...request,
+      action: 'startTurn',
+      hostSession: { ...request.hostSession, prompt, hostOptions: options },
+    })?.run;
+  const run = start();
+  assert.ok(run);
+  await assert.rejects(
+    run({ ...plan, args: [...plan.args, '--dangerously-bypass-approvals-and-sandbox'] }, t.signal),
+    /outside the Host grant/,
+  );
+  await assert.rejects(run({ ...plan, stdin: 'other prompt' }, t.signal), /outside the Host grant/);
+
+  const stale = start({
+    ...hostOptions,
+    async beforeProviderLaunch() {
+      revoked = true;
+      return { requestGenerationId: 'fixture-revoked', generationOrdinal: 1, sessionId: invocationId };
+    },
+  });
+  assert.ok(stale);
+  await assert.rejects(async () => Array.fromAsync(await stale(plan, t.signal)), /fixture_scope_revoked/);
+  await assert.rejects(access(receiptFile), { code: 'ENOENT' });
+  revoked = false;
+
+  const events = await Array.fromAsync(await run(plan, t.signal));
+  assert.deepEqual(events.at(-1), { kind: 'exit', code: 0 });
+  assert.deepEqual(
+    recorded.map((value) => value.runtime.model),
+    ['gpt-5.4'],
+  );
+  assert.equal(recorded[0].runtime.reasoningEffort, 'low');
+  assert.deepEqual(recorded[0].tools.declaredServerNames, ['game']);
+  assert.equal(JSON.stringify(recorded).includes(apiKey), false);
+  const receipt = JSON.parse(await readFile(receiptFile, 'utf8'));
+  assert.equal(receipt.stdin, prompt);
+  assert.equal(receipt.cwd, workspace);
+  assert.equal(receipt.callbackTokenAbsent, true);
+  assert.equal(receipt.toolTokenBound, true);
+  assert.equal(receipt.apiKeyBound, true);
+  assert.equal(receipt.noAuthCopy, true);
+  assert.ok(receipt.args.includes('model="gpt-5.4"'));
+  assert.ok(receipt.args.includes('model_reasoning_effort="low"'));
+  assert.ok(receipt.args.includes('model_context_window=64000'));
+  assert.ok(receipt.args.includes('model_auto_compact_token_limit=' + String(deriveAutoCompactTokenLimit(64000))));
+  assert.ok(receipt.args.includes('approval_policy="never"'));
+  assert.ok(receipt.args.includes('--ephemeral'));
+  assert.equal(receipt.args.filter((value: string) => value.startsWith('mcp_servers=')).length, 1);
+  assert.doesNotMatch(JSON.stringify(receipt.args), /test-scoped-api|fixture-callback|test-tool-token/);
+  await assert.rejects(access(receipt.home), { code: 'ENOENT' });
+  await assert.rejects(run(plan, t.signal), /outside the Host grant/);
+
+  writeCredential(accountRef, { apiKey: 'fixture-rotated' }, root);
+  const changedAccount = start();
+  assert.ok(changedAccount);
+  await assert.rejects(async () => Array.fromAsync(await changedAccount(plan, t.signal)), /scoped account changed/);
+  assert.equal(recorded.length, 1);
 });
