@@ -19,7 +19,7 @@ import {
 type SessionOperation = 'describe' | 'openSession' | 'startTurn' | 'input' | 'cancel' | 'release';
 type HostOptions = NonNullable<OpenSessionInput['hostOptions']>;
 function projectNativeLaunch(catId: string, options: HostOptions | undefined) {
-  if (!options?.codexAccountLaunch) return;
+  if (!options?.codexAccountLaunch && options?.executionPreferences?.clientId !== 'anthropic') return;
   return {
     catId,
     descriptor: options.codexAccountLaunch,
@@ -27,6 +27,8 @@ function projectNativeLaunch(catId: string, options: HostOptions | undefined) {
     projectRoot: options.executionAccountProjectRoot,
     credentialVersion: options.codexGatewayCredentialVersion,
     workingDirectory: options.workingDirectory,
+    executionPreferences: options.executionPreferences,
+    reasoningEffortOverride: options.reasoningEffortOverride,
     beforeProviderLaunch: options.beforeProviderLaunch,
     unsupportedFeatures: Boolean(
       options.pluginNativeLaunch ||
@@ -42,7 +44,12 @@ function projectNativeLaunch(catId: string, options: HostOptions | undefined) {
 export type AgentAdapterV2HostContext = Pick<HostOptions, 'executionAccount' | 'accountEnv' | 'toolExecutionPolicy'> & {
   nativeLaunch?: ReturnType<typeof projectNativeLaunch>;
 } & (
-    | { action: 'openSession'; cwd: OpenSessionInput['cwd']; invocationId?: HostOptions['invocationId'] }
+    | {
+        action: 'openSession';
+        cwd: OpenSessionInput['cwd'];
+        invocationId?: HostOptions['invocationId'];
+        requestedNativeSessionId?: string;
+      }
     | {
         action: 'startTurn';
         cwd?: HostOptions['workingDirectory'];
@@ -114,6 +121,7 @@ export function createAgentAdapterV2SessionProvider(
             action: 'openSession',
             cwd,
             invocationId: hostOptions?.invocationId,
+            ...(resume ? { requestedNativeSessionId: resume.nativeSessionId } : {}),
             executionAccount: executionAccount ?? hostOptions?.executionAccount,
             accountEnv: hostOptions?.accountEnv,
             toolExecutionPolicy: hostOptions?.toolExecutionPolicy,

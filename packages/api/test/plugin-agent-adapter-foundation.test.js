@@ -205,7 +205,7 @@ test(
       (await post('/api/agent-providers/account-plan', { ref: savedRef, accountRef: 'qa' }, {})).statusCode >= 400,
     );
 
-    assert.deepEqual(transportCalls, []);
+    assert.deepEqual(transportCalls, [{ action: 'detect', hostContext: undefined }]);
     const cat = new RegisteredSessionAgentService({
       catId: 'fixture',
       ref,
@@ -241,6 +241,7 @@ test(
       toolExecutionPolicy: policy,
     };
     assert.deepEqual(transportCalls, [
+      { action: 'detect', hostContext: undefined },
       { action: 'describe', hostContext: undefined },
       { action: 'openSession', hostContext: { action: 'openSession', ...expectedPrivateContext } },
       { action: 'startTurn', hostContext: { action: 'startTurn', ...expectedPrivateContext } },
@@ -308,6 +309,10 @@ test(
     await toggle(true);
     assert.equal(
       (await Array.fromAsync(invoke('resume', { sessionId: 'older-id' }))).at(-1).metadata.sessionId,
+      'older-id',
+    );
+    assert.equal(
+      transportCalls.findLast(({ action }) => action === 'openSession')?.hostContext?.requestedNativeSessionId,
       'older-id',
     );
   },

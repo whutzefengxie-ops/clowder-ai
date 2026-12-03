@@ -30,7 +30,7 @@ function readGateway(context: AgentAdapterV2HostContext | undefined, model: unkn
   const launch = context?.nativeLaunch;
   const account = context?.executionAccount;
   if (
-    !launch ||
+    !launch?.descriptor ||
     !account ||
     context?.toolExecutionPolicy ||
     launch.unsupportedFeatures ||
