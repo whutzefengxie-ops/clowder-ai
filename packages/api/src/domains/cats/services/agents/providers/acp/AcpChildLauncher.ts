@@ -1,13 +1,13 @@
-import { spawn as nodeSpawn, type SpawnOptions } from 'node:child_process';
+import { type ChildProcess, spawn as nodeSpawn, type SpawnOptions } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import {
   ACP_CHILD_SHUTDOWN_GRACE_MS,
   type AcpChildConnection,
-  AcpClient as ProtocolAcpClient,
   type AcpClientConfig,
   buildAcpSpawnLogFields,
   NATIVE_HOME_ENV_KEYS,
+  AcpClient as ProtocolAcpClient,
 } from '@clowder-ai/agent-access/runtime/acp/AcpClient';
 import { createModuleLogger } from '../../../../../../infrastructure/logger.js';
 import { resolveCliCommandOrBare } from '../../../../../../utils/cli-resolve.js';
@@ -19,8 +19,10 @@ import { shutdownAcpChild } from './lifecycle/acp-child-shutdown.js';
 const log = createModuleLogger('acp-client');
 const IS_WINDOWS = process.platform === 'win32';
 
-export function launchAcpChild(config: AcpClientConfig, captureCwdIdentity: () => void) {
-  const doSpawn = config.spawnFn ?? nodeSpawn;
+type AcpChildSpawn = (command: string, args: string[], options: SpawnOptions) => ChildProcess;
+
+export function launchAcpChild(config: AcpClientConfig, captureCwdIdentity: () => void, admittedSpawn?: AcpChildSpawn) {
+  const doSpawn = admittedSpawn ?? config.spawnFn ?? nodeSpawn;
 
   // Mirror cli-spawn.ts on Windows so ACP agents can bypass npm-global .cmd shims.
   // On macOS GUI apps (Electron), resolve bare command names (e.g. 'gemini') to
@@ -141,8 +143,11 @@ export function launchAcpChild(config: AcpClientConfig, captureCwdIdentity: () =
   };
 }
 
+type AcpChildLaunch = ReturnType<typeof launchAcpChild>;
+type AcpChildLauncher = (config: AcpClientConfig, captureCwd: () => void) => AcpChildLaunch | Promise<AcpChildLaunch>;
+
 export class AgentAdapterAcpClient extends ProtocolAcpClient {
-  constructor(config: AcpClientConfig) {
-    super(config, { launch: launchAcpChild, log });
+  constructor(config: AcpClientConfig, launch: AcpChildLauncher = launchAcpChild) {
+    super(config, { launch, log });
   }
 }

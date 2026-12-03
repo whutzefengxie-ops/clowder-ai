@@ -3,8 +3,8 @@ import { basename, isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { NativeSessionBinding } from '@cat-cafe/shared';
 import type { AcpPermissionHandler } from '@clowder-ai/agent-access/runtime/acp/AcpClient';
-import type { AgentAdapterNativeRuntime } from '@clowder-ai/agent-contract';
 import { getRegisteredAcpConfig } from '../../../../config/cat-config-loader.js';
+import { createModuleLogger } from '../../../../infrastructure/logger.js';
 import { resolveCliCommand } from '../../../../utils/cli-resolve.js';
 import { AgentAdapterAcpClient as AcpClient } from '../../../cats/services/agents/providers/acp/AcpChildLauncher.js';
 import { resolveAcpBootstrapCwd } from '../../../cats/services/agents/providers/acp/acp-bootstrap-cwd.js';
@@ -18,13 +18,18 @@ import {
   prepareAgyAcpSession,
   selectAgyAcpModel,
 } from '../../../cats/services/agents/providers/acp/agy/agy-acp-session.js';
+import { prepareAgyAcpResume } from '../../../cats/services/agents/providers/acp/agy/agy-acp-session-recovery.js';
 import { createAcpPermissionHandler } from '../../../cats/services/agents/providers/acp/permissions/acp-permission-interaction.js';
 import type { AgentServiceOptions } from '../../../cats/services/types.js';
 import type { AgentAdapterRuntimeGrant } from '../agent-adapter-access.js';
 import type { AgentAdapterSessionScope } from '../agent-adapter-session-provider.js';
 import { createAgentAdapterAcpRuntime } from './agent-adapter-acp-runtime.js';
+import { createResidentAgyAcpClient } from './agent-adapter-agy-resident-launcher.js';
+import { readSavedAgyRecovery, SavedAgyResumeUnavailable } from './agent-adapter-agy-saved-recovery.js';
 
-type Acp = NonNullable<AgentAdapterNativeRuntime['acp']>;
+const log = createModuleLogger('plugin/agy-acp-grant');
+
+type Acp = ReturnType<typeof createAgentAdapterAcpRuntime>;
 type Saved = NonNullable<AgentServiceOptions['registeredAcpLaunch']>;
 type Launch = {
   catId: string;
@@ -32,6 +37,7 @@ type Launch = {
   saved: Saved;
   model: string;
   binding?: NativeSessionBinding;
+  legacyBinding?: NativeSessionBinding;
   fileMode?: 'auto' | 'ask_user';
   onPermission?: AcpPermissionHandler;
 };
@@ -98,20 +104,52 @@ async function createSavedClient(launch: Launch, resume: string | undefined, sig
     (isAbsolute(command) ? (await realpath(command)) !== (await realpath(installed)) : command !== basename(command))
   )
     throw new Error('Saved AGY ACP command does not match the installed client');
+  const recovery = launch.binding ? undefined : await readSavedAgyRecovery(scope, catId, resume);
+  signal.throwIfAborted();
   const { antigravity, env } = await prepareAgyAcpProfile({ catId, model, projectRoot: saved.projectRoot, profile });
   const boot = () => resolveAcpBootstrapCwd(saved.projectRoot, catId, saved.config.bootstrapRoot);
   const cwd = await realpath(scope.cwd);
   launch.fileMode = await workspaceFileMode(saved, options, cwd);
   if (options.requiredTools?.length && !launch.fileMode)
     throw new Error('AGY workspace tool permission is unavailable');
-  const client = new AcpClient({
+  if (recovery) {
+    const { context, previous, audit } = recovery;
+    try {
+      signal.throwIfAborted();
+      await prepareAgyAcpResume(
+        context,
+        {
+          userId: audit.userId,
+          threadId: audit.threadId,
+          hostSessionId: scope.sessionId,
+          memberId: catId,
+          sessionId: recovery.resume,
+          workspaceRoot: cwd,
+          profileHome: antigravity.profileHome,
+          expectedBinding: previous,
+        },
+        profile,
+        signal,
+      );
+      signal.throwIfAborted();
+    } catch (cause) {
+      signal.throwIfAborted();
+      throw new SavedAgyResumeUnavailable('Saved AGY ACP recovery refused', { cause });
+    }
+    launch.legacyBinding = previous;
+  }
+  const config = {
     command: installed,
     args: ['acp'],
     cwd: boot(),
     preparedEnv: env,
     verifyBootstrapCwd: boot,
     permissionHandler: denyAgyAcpPermission,
-  });
+  };
+  const client =
+    process.platform === 'win32'
+      ? createResidentAgyAcpClient(config, antigravity.profileHome, signal)
+      : new AcpClient(config);
   return {
     client,
     cwd,
@@ -131,7 +169,7 @@ async function createSavedClient(launch: Launch, resume: string | undefined, sig
       client.setSessionPermissionHandler(binding.cliSessionId, (request, respond, transport) =>
         (launch.onPermission ?? denyAgyAcpPermission)(request, respond, transport),
       );
-      scope.recordNativeBinding?.(binding);
+      scope.recordNativeBinding?.(launch.legacyBinding ?? binding);
       return { sessionId: binding.cliSessionId };
     },
   };
@@ -200,7 +238,15 @@ export const grantSavedAgyAcp: AgentAdapterRuntimeGrant = (request) => {
         launches.set(key, { catId, scope, saved, model });
         let opened = false;
         try {
-          const result = await acp.open({ ...input, hostSessionId: key }, signal);
+          const result = await acp
+            .open({ ...input, hostSessionId: key }, signal, scope.resumePolicy === 'fail')
+            .catch((err: unknown) => {
+              if (err instanceof SavedAgyResumeUnavailable) {
+                log.warn({ err, catId }, 'Saved AGY ACP recovery did not prove the original session');
+                return { ok: false, code: 'resume_unavailable' } as const;
+              }
+              throw err;
+            });
           opened = result.ok;
           return result;
         } finally {

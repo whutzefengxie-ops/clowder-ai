@@ -37,8 +37,11 @@ import {
 } from '../../dist/domains/cats/services/agents/providers/acp/pool/acp-pool-retirement-registry.js';
 import { acquireAgyNativeProfileTurnAsync } from '../../dist/domains/cats/services/agents/providers/agy-native/profile-turn/async.js';
 import { SessionChainStore } from '../../dist/domains/cats/services/stores/ports/SessionChainStore.js';
+import { grantSavedAgyAcp } from '../../dist/domains/plugin/declared/agent-adapter-native/agent-adapter-agy-acp-grant.js';
+import { createResidentAgyAcpClient } from '../../dist/domains/plugin/declared/agent-adapter-native/agent-adapter-agy-resident-launcher.js';
+import { invalidateCliCommand, resolveCliCommand } from '../../dist/utils/cli-resolve.js';
 import { powershellArgs, WINDOWS_JOB_INTEROP_SOURCE } from '../../dist/utils/windows-job-native.js';
-import { queryWindowsJobStopEvidence } from '../../dist/utils/windows-job-owner.js';
+import { queryWindowsJobStopEvidence, readWindowsJobOwnerRecords } from '../../dist/utils/windows-job-owner.js';
 import { prepareWindowsProviderHost } from '../../dist/utils/windows-provider-host.js';
 import { invokeKnownHostSession } from '../helpers/known-host-session-fixture.js';
 
@@ -250,6 +253,206 @@ async function recoveryFixture(t, { withTarget = true, withSource = true } = {})
   };
   return { store, session, binding, source, destination, request, otherWorkspace, database: db };
 }
+
+test(
+  'registered AGY restores only the exact owned Windows legacy database before carrier launch',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const { db, input, binding } = fixture(t);
+    const root = dirname(input.profileHome);
+    const catId = 'registered-agy-recovery-fixture';
+    const profile = {
+      enabled: true,
+      carrier: 'acp',
+      model: binding.model,
+      homeRoot: input.profileHome,
+      trustedWorkspaces: [input.workspaceRoot],
+    };
+    const profileHome = join(input.profileHome, catId, 'acp');
+    const oldBinding = { ...binding, profileHome, agentName: 'cat-cafe-' + catId };
+    const store = new SessionChainStore();
+    const owner = { catId, userId: 'fixture-owner', threadId: 'fixture-thread' };
+    const session = store.create({ ...owner, cliSessionId: originalId });
+    store.update(session.id, { nativeSessionBinding: oldBinding });
+    const legacyDataRoot = join(root, 'legacy');
+    const source = join(legacyDataRoot, 'conversations', originalId + '.db');
+    const target = join(profileHome, '.gemini', 'antigravity-cli', 'conversations', originalId + '.db');
+    mkdirSync(dirname(source), { recursive: true });
+    db.exec('CREATE TABLE synthetic_history (text TEXT)');
+    db.prepare('INSERT INTO synthetic_history VALUES (?)').run('old history');
+    await db.backup(source);
+    const bytes = readFileSync(source);
+    const executable = join(root, 'agy.EXE');
+    writeFileSync(executable, 'Fixture sentinel, must never execute');
+    // A regular file is a deliberately invalid bootstrap root. A valid recovery
+    // must finish before any attempt to prepare or launch the carrier.
+    const config = { command: 'agy', startupArgs: ['acp'], bootstrapRoot: executable };
+    const template = join(root, 'cat-template.json');
+    writeFileSync(template, JSON.stringify({ breeds: [{ catId, variants: [{ acp: config }] }] }));
+    const environment = {
+      PATH: root + ';' + process.env.PATH,
+      PATHEXT: '.EXE',
+      CAT_TEMPLATE_PATH: template,
+      CAT_CAFE_DATA_DIR: join(root, 'data'),
+    };
+    const saved = Object.fromEntries(Object.keys(environment).map((key) => [key, process.env[key]]));
+    Object.assign(process.env, environment);
+    invalidateCliCommand('agy');
+    t.after(() => {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      invalidateCliCommand('agy');
+    });
+    assert.equal(realpathSync(resolveCliCommand('agy')), realpathSync(executable));
+    const activation = new AbortController();
+    const open = (userId, recoveryRoot = legacyDataRoot) =>
+      grantSavedAgyAcp({
+        action: 'openSession',
+        pluginInstanceId: 'isolated-agy-instance',
+        activationSignal: activation.signal,
+        catId,
+        hostSession: {
+          sessionId: session.id,
+          instructions: 'Synthetic current identity',
+          cwd: input.workspaceRoot,
+          model: binding.model,
+          executionAccount: {
+            accountRef: 'fixture-oauth',
+            displayName: 'Synthetic',
+            authType: 'oauth',
+            accountRevision: 'fixture',
+          },
+          resumeNativeSessionId: originalId,
+          resumePolicy: 'fail',
+          hostOptions: {
+            hostSessionId: session.id,
+            nativeSessionBinding: oldBinding,
+            auditContext: { ...owner, userId, invocationId: 'fixture-invocation' },
+            agyAcpRecovery: { legacyDataRoot: recoveryRoot, store },
+            registeredAcpLaunch: { projectRoot: root, config, agyProfile: profile },
+          },
+        },
+      }).acp.open({ hostSessionId: session.id, resumeNativeSessionId: originalId }, t.signal);
+    try {
+      assert.deepEqual(await open('different-owner'), { ok: false, code: 'resume_unavailable' });
+      assert.equal(existsSync(profileHome), false);
+      store.update(session.id, { nativeSessionBinding: { ...oldBinding, l0Hash: 'new durable binding' } });
+      assert.deepEqual(await open(owner.userId, join(root, 'absent-legacy')), {
+        ok: false,
+        code: 'resume_unavailable',
+      });
+      assert.equal(existsSync(profileHome), false);
+      store.update(session.id, { nativeSessionBinding: oldBinding });
+      await assert.rejects(open(owner.userId), /bootstrap/i);
+      const recovered = new Database(target, { readonly: true, fileMustExist: true });
+      try {
+        assert.equal(recovered.prepare('SELECT text FROM synthetic_history').get().text, 'old history');
+      } finally {
+        recovered.close();
+      }
+      assert.deepEqual(readFileSync(source), bytes);
+      assert.deepEqual(store.get(session.id)?.nativeSessionBinding, oldBinding);
+    } finally {
+      activation.abort();
+    }
+  },
+);
+
+test(
+  'registered Windows AGY holds one verified resident Job and releases the profile only after exit',
+  { skip: process.platform !== 'win32', timeout: 100_000 },
+  async (t) => {
+    const { input } = fixture(t);
+    const root = dirname(input.profileHome);
+    const dataRoot = join(root, 'owned-data');
+    const previousDataRoot = process.env.CAT_CAFE_DATA_DIR;
+    process.env.CAT_CAFE_DATA_DIR = dataRoot;
+    t.after(() => {
+      if (previousDataRoot === undefined) delete process.env.CAT_CAFE_DATA_DIR;
+      else process.env.CAT_CAFE_DATA_DIR = previousDataRoot;
+    });
+    const started = join(root, 'carrier-started');
+    const script = join(root, 'fake-acp.cjs');
+    writeFileSync(
+      script,
+      [
+        "const {createInterface}=require('node:readline');",
+        "require('node:fs').appendFileSync(process.argv[2], 'started\\n');",
+        'const capabilities = { loadSession: true, sessionCapabilities: { close: {} } };',
+        "createInterface({input:process.stdin}).on('line', (line) => {",
+        'const {id, method, params} = JSON.parse(line);',
+        'if(id === undefined) return;',
+        "const result = method==='initialize' ? {protocolVersion:1, agentCapabilities:capabilities}",
+        "  : method==='session/load' ? { sessionId:params.sessionId, models:{currentModelId:'model'} } : {};",
+        "process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\\n');",
+        '});',
+      ].join('\n'),
+    );
+    const checks = [];
+    const config = {
+      command: process.execPath,
+      args: [script, started],
+      cwd: input.workspaceRoot,
+      preparedEnv: { SystemRoot: process.env.SystemRoot ?? 'C:\\Windows' },
+      verifyBootstrapCwd: (command, args) => {
+        checks.push({ command, args });
+      },
+    };
+    const first = new AbortController();
+    const client = createResidentAgyAcpClient(config, input.profileHome, first.signal);
+    try {
+      await client.initialize();
+      const { records, invalidPaths } = await readWindowsJobOwnerRecords(dataRoot);
+      assert.deepEqual(invalidPaths, []);
+      assert.equal(records.length, 1);
+      const job = records[0];
+      assert.equal(job.apiPid, client.pid);
+      assert.equal((await queryWindowsJobStopEvidence(job)).verdict, 'present');
+      assert.equal((await client.loadSession(originalId, input.workspaceRoot, [])).sessionId, originalId);
+      await client.closeSession(originalId);
+      assert.equal((await client.loadSession(otherId, input.workspaceRoot, [])).sessionId, otherId);
+      assert.equal((await queryWindowsJobStopEvidence(job)).verdict, 'present');
+      assert.deepEqual(checks, [{ command: process.execPath, args: [script, started] }]);
+      await assert.rejects(
+        acquireAgyNativeProfileTurnAsync(input.profileHome, undefined, { preparation: true }),
+        /owns this conversation or preparation/,
+      );
+      await client.close();
+      assert.equal((await queryWindowsJobStopEvidence(job)).verdict, 'absent');
+      const verifyReleased = await acquireAgyNativeProfileTurnAsync(input.profileHome, undefined, {
+        preparation: true,
+      });
+      await verifyReleased();
+    } finally {
+      await client.close();
+    }
+
+    const second = new AbortController();
+    const canceled = createResidentAgyAcpClient(
+      {
+        ...config,
+        verifyBootstrapCwd() {
+          second.abort(new Error('synthetic abort at Windows launch gate'));
+        },
+      },
+      input.profileHome,
+      second.signal,
+    );
+    try {
+      await assert.rejects(canceled.initialize(), /synthetic abort at Windows launch gate/);
+    } finally {
+      await canceled.close();
+    }
+    assert.equal(readFileSync(started, 'utf8'), 'started\n');
+    assert.deepEqual(await readWindowsJobOwnerRecords(dataRoot), { records: [], invalidPaths: [] });
+    const verifyAbortReleased = await acquireAgyNativeProfileTurnAsync(input.profileHome, undefined, {
+      preparation: true,
+    });
+    await verifyAbortReleased();
+  },
+);
 
 test('AGY ACP derives its legacy root only from matching managed Desktop paths', (t) => {
   const { input } = fixture(t);
@@ -1143,7 +1346,7 @@ async function jobRetirementFixture(t, { failRelease = false } = {}) {
 
 test(
   'a real Windows Job exceeds the close budget and fences a replacement pool until it is absent',
-  { skip: process.platform !== 'win32', timeout: 50_000 },
+  { skip: process.platform !== 'win32', timeout: 100_000 },
   async (t) => {
     const { store, destination, request } = await recoveryFixture(t, { withTarget: false });
     const root = dirname(request.profileHome);

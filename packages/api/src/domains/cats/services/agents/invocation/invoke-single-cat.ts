@@ -21,6 +21,7 @@ import {
   changedHostExecutionBoundary,
   resolveCodexImportedHistory,
 } from './host-execution-boundary.js';
+import { agyAdapterRef } from '../../../../plugin/declared/agent-adapter-official-clients.js';
 import { findSleepInterruption } from './host-sleep/HostSleepEvidence.js';
 import { InvocationServiceScope } from './invocation-service-scope.js';
 import {
@@ -4438,7 +4439,21 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
     const executionAccount = frozenExecutionBinding.executionAccount;
     const requiresImportedHistory =
       activeSessionRecordForResume?.externalImport?.cliSessionId === sessionId && Boolean(sessionId);
-    const exactResumeId = requiresImportedHistory || usesSavedOpenCodePlugin ? sessionId : undefined;
+    const previousNativeBinding = activeSessionRecordForResume?.nativeSessionBinding;
+    const usesRegisteredAgyRecovery =
+      process.platform === 'win32' &&
+      !isScopedMember &&
+      !effectiveToolExecutionPolicy &&
+      service.usesSessionInstructions &&
+      frozenExecutionBinding.implementation?.key === agyAdapterRef &&
+      frozenExecutionBinding.registeredAcpLaunch?.agyProfile &&
+      Boolean(sessionId) &&
+      previousNativeBinding?.carrier === 'agy_acp' &&
+      previousNativeBinding.cliSessionId === sessionId &&
+      previousNativeBinding.agentName === `cat-cafe-${catId}`;
+    const exactResumeId = requiresImportedHistory || usesSavedOpenCodePlugin || usesRegisteredAgyRecovery
+      ? sessionId
+      : undefined;
     const codexImportedHistory = resolveCodexImportedHistory(
       activeSessionRecordForResume,
       hostExecutionBoundary,
@@ -4446,10 +4461,10 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
     );
     const legacyAgyDataRoot =
       process.platform === 'win32' &&
-      isAgyAcp &&
+      (isAgyAcp || usesRegisteredAgyRecovery) &&
       !isScopedMember &&
       sessionId &&
-      activeSessionRecordForResume?.nativeSessionBinding?.carrier === 'agy_acp'
+      previousNativeBinding?.carrier === 'agy_acp'
         ? resolveAgyAcpLegacyDataRoot()
         : undefined;
     const baseOptions: AgentServiceOptions = {
@@ -6055,7 +6070,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
     }
 
     let allowSessionRetry = !isScopedMember && Boolean(sessionId) && !exactResumeId && !isAgyAcp;
-    let allowTransientRetry = !isScopedMember && !isAgyAcp;
+    let allowTransientRetry = !isScopedMember && !isAgyAcp && !usesRegisteredAgyRecovery;
     let nextRequestGenerationReason: RequestGenerationRetryReason | undefined;
     let retryFreshReason: 'resume_rejected' | 'resume_failed' | undefined;
     let consumedClaudeCompactionObservation: string | undefined;
