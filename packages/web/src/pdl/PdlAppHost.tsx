@@ -1339,6 +1339,7 @@ function ChatBinding({
       return;
     }
     const handled = await project.current?.action(name, args, element);
+    if (name === 'settingsPluginsRead') return handled;
     if (handled && !['workReviewDiscuss', 'cafeWorkSrc'].includes(name)) return handled;
     const state = useChatStore.getState();
     const message = current.current.messages.find((m) => m.id === args.mid);
