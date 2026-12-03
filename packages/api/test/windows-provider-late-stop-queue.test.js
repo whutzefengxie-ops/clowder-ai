@@ -33,6 +33,7 @@ for (const kind of [
   'batch-force-reset-after-deadline',
 ]) {
   const stopDuringProofWrite = kind.startsWith('foreground-stop-during-proof-write');
+  const memberFailure = kind.split('-member-')[1];
   const stopDuringTerminalWrite = kind.startsWith('foreground-stop-during-terminal-write');
   const foregroundStop = kind.startsWith('foreground-stop');
   const stopLedgerFault = kind.startsWith('foreground-stop-ledger-read')
@@ -89,7 +90,7 @@ for (const kind of [
         proofBeforeStop,
         singleTarget,
         stopDuringProofWrite,
-        memberFailure: kind.endsWith('-member-retry') ? 'once' : kind.endsWith('-member-pending') ? 'persistent' : undefined,
+        memberFailure,
         stopDuringTerminalWrite,
         stopsAfterDeadline,
         successWinsStop,
@@ -304,12 +305,12 @@ for (const kind of [
         assert.equal(turns.get(childId).status, finalStatus);
         await waitFor(() => !h.processor.hasProcessingSlotReservation(threadId, catId, 'inv-1'));
         if (stopDuringProofWrite) {
-          const failed = kind.endsWith('-member-retry') || kind.endsWith('-member-pending');
-          assert.equal(state.memberReceiptWrites, failed ? 2 : 1);
+          assert.equal(state.memberReceiptWrites, memberFailure ? 2 : 1);
           const warnings = h.processor.deps.log.warn.mock.calls.filter(
-            ({ arguments: [, message] }) => message === '[QueueProcessor] Late Windows Stop member receipt remains pending',
+            ({ arguments: [, message] }) =>
+              message === '[QueueProcessor] Late Windows Stop member receipt remains pending',
           );
-          assert.equal(warnings.length, kind.endsWith('-member-pending') ? 1 : 0);
+          assert.equal(warnings.length, memberFailure === 'pending' ? 1 : 0);
         }
         if (forceReset) {
           assert.equal(state.calls, 1, 'a whole-thread reset does not auto-start its successor');

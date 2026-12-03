@@ -48,7 +48,14 @@ export async function startWindowsLateStopQueue(
   const status = Promise.withResolvers();
   const entered = Promise.withResolvers();
   // These observations are updated by the provider and read by the test.
-  const state = { calls: 0, proofMayReturn: false, negativeChecks: 0, positiveChecks: 0, teardownWrites: 0, memberReceiptWrites: 0 };
+  const state = {
+    calls: 0,
+    proofMayReturn: false,
+    negativeChecks: 0,
+    positiveChecks: 0,
+    teardownWrites: 0,
+    memberReceiptWrites: 0,
+  };
   let scope;
   const childId = 'late-job-child';
   const threadId = 'thread-1';
@@ -324,7 +331,7 @@ export async function startWindowsLateStopQueue(
               assert.equal(lifecycle.status, 'canceled');
               assert.equal(lifecycle.reason, 'user_cancel');
               state.memberReceiptWrites++;
-              if (memberFailure === 'persistent' || (memberFailure === 'once' && state.memberReceiptWrites === 1))
+              if (memberFailure === 'pending' || (memberFailure === 'retry' && state.memberReceiptWrites === 1))
                 throw new Error('member receipt storage is unavailable');
             },
           });

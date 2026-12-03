@@ -265,7 +265,10 @@ async function exerciseLateExit(t, bridged, failedWrite) {
   const reply = await f.messages.getByIdempotencyKey('native-user', f.home.id, replyKey);
   assert.equal(reply.id, originalReply.id);
   assert.equal(ended.providerTeardownEvidence?.execution.invocationId, old.invocationId);
-  assert.equal((await f.turns.listResponsePending()).some((turn) => turn.invocationId === old.invocationId), false);
+  assert.equal(
+    (await f.turns.listResponsePending()).some((turn) => turn.invocationId === old.invocationId),
+    false,
+  );
   assert.equal(carrierStarts, 1);
   assert.equal(reply.lifecycle.status, 'canceled');
   assert.equal(reply.lifecycle.reason, 'user_cancel');
