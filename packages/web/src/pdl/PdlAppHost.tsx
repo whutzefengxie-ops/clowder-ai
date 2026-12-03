@@ -364,12 +364,11 @@ export function PdlAppHost() {
     return () => document.removeEventListener('scrollend', settle, true);
   }, []);
   const [needed, setNeeded] = useState<ReadonlySet<string>>(new Set());
-  const [startupPending, setStartupPending] = useState(true);
-  const finishStartup = useCallback(() => setStartupPending(false), []);
+  const [startup, setStartup] = useState<'loading' | 'ready' | 'failed'>('loading');
   return (
     <ThreadChatRuntimeProvider routeThreadId={threadId} neededSources={needed}>
-      {startupPending && <PdlStartupStatus />}
-      <div id="app" />
+      {startup === 'loading' && <PdlStartupStatus />}
+      <div id="app" hidden={startup === 'failed'} />
       {inBrowser && (
         <ChatBinding
           key={browserPath.includes('#export-') ? browserPath : 'console'}
@@ -377,7 +376,7 @@ export function PdlAppHost() {
           pendingJump={pendingJump}
           needed={needed}
           setNeeded={setNeeded}
-          onStartupSettled={finishStartup}
+          onStartupSettled={setStartup}
           exportMids={exportAddress?.mids}
         />
       )}
@@ -462,7 +461,7 @@ function ChatBinding({
   exportMids?: readonly string[] | null;
   needed: ReadonlySet<string>;
   setNeeded: React.Dispatch<React.SetStateAction<ReadonlySet<string>>>;
-  onStartupSettled: () => void;
+  onStartupSettled: (state: 'ready' | 'failed') => void;
   pendingJump: MutableRefObject<PendingThreadJump | null>;
 }) {
   const { socketConnected, registerIndexEventHandler } = useThreadChatRuntime([threadId]);
@@ -2550,7 +2549,11 @@ function ChatBinding({
             ? path.endsWith('/index')
               ? readPluginIndex(decodeURIComponent(path.slice('/api/plugin-manager/pdl/'.length, -'/index'.length)))
               : readPluginSubtree(decodeURIComponent(path.slice('/api/plugin-manager/pdl/'.length)))
-            : request(path + (params ? `?${new URLSearchParams(params)}` : ''), undefined, options),
+            : request(
+                path + (params ? `?${new URLSearchParams(params)}` : ''),
+                options?.signal ? { signal: options.signal } : undefined,
+                options,
+              ),
       post: (path, params, body) => {
         const { method = 'POST', ...query } = params;
         return request(
@@ -2660,7 +2663,7 @@ function ChatBinding({
         if (!active) return;
         window.clowderChat.update(port.current);
         setEngineMounted(true);
-        onStartupSettled();
+        onStartupSettled('ready');
       })
       .catch((error: unknown) => {
         if (!active) return;
@@ -2668,7 +2671,7 @@ function ChatBinding({
         const details = error instanceof Error ? (error.stack ?? error.message) : String(error);
         console.error(`[clowder:renderer-fatal] ${id} ${details}`);
         setStartupFailureId(id);
-        onStartupSettled();
+        onStartupSettled('failed');
       });
     return () => {
       active = false;

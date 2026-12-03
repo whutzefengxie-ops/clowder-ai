@@ -663,9 +663,10 @@ window.clowderChat = {
       });
     });
   },
-  start: async function (port, projections) {
+  start: async function (port, projections, readDefaultTheme) {
     projectChat = projections;
     chatPort = port;
+    THEME_PACKS.readDefault = readDefaultTheme;
     CS = pdlTrack(port.state, 'CS');
     if (!CS.draft) CS.draft = { 'chat-input': '' };
     receiveSidebar(port.sidebarData);
@@ -1719,10 +1720,6 @@ window.clowderChat = {
     bindChatOwners();
     bindPlacement();
     onStart('pdl', pdlNodeSlots);
-    let bootDone;
-    const booted = new Promise(function (resolve) {
-      bootDone = resolve;
-    });
     onStart('boot', async function () {
       settleHold(chatPort.exportReady);
       S.exportMids = chatPort.exportMids;
@@ -1749,10 +1746,7 @@ window.clowderChat = {
           });
         }
       } else go(threadPage);
-      bootDone();
     });
-    // React loads these classic scripts after the native event; the engine runs its own startup phases.
-    document.dispatchEvent(new Event('DOMContentLoaded'));
-    await booted;
+    await pdlStart();
   },
 };
