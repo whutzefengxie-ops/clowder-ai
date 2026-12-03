@@ -8,6 +8,7 @@ import type { FileProfileRepository } from '../../cats/services/profile/ProfileR
 import type { IMessageStore } from '../../cats/services/stores/ports/MessageStore.js';
 import type { IThreadStore } from '../../cats/services/stores/ports/ThreadStore.js';
 import type { ITurnExecutionStore } from '../../cats/services/stores/ports/TurnExecutionStore.js';
+import { createAgentAccessCodexExecLaunchPlanner } from '../agent-access/codex.js';
 import { RedisPluginPrivateStorage } from '../host-surface/plugin-private-storage.js';
 import type { DormantPluginRuntimeComposition } from '../runtime-composition.js';
 import { createMemberSessionHost } from './host.js';
@@ -64,6 +65,10 @@ export function createRootMemberSessions(deps: {
     threads: deps.threads,
     assertInstallation: installed,
   });
+  const planCodexExecLaunch: ReturnType<typeof createAgentAccessCodexExecLaunchPlanner> = (launch) => {
+    const { inventoryStore, supervisor } = deps.pluginRuntime();
+    return createAgentAccessCodexExecLaunchPlanner(inventoryStore, supervisor)(launch);
+  };
   const runtimeServices = {
     config(catId: string) {
       const cat = catRegistry.tryGet(createCatId(catId));
@@ -73,7 +78,12 @@ export function createRootMemberSessions(deps: {
     service(catId: string, config: import('@cat-cafe/shared').CatConfig) {
       if (!deps.agents.has(catId)) throw new Error('member_target_unavailable');
       return config.clientId === 'openai'
-        ? new CodexAgentService({ catId: createCatId(catId), model: config.defaultModel, carrierMode: 'exec_json' })
+        ? new CodexAgentService({
+            catId: createCatId(catId),
+            model: config.defaultModel,
+            carrierMode: 'exec_json',
+            planLaunch: planCodexExecLaunch,
+          })
         : deps.agents.get(catId);
     },
   };
