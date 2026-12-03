@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
 import { resolveCliEffortOverride } from '@cat-cafe/shared';
 import { HostProviderLaunchRejected } from '../../../cats/services/agents/session-contract/types.js';
 import { agentAdapterOpenResultSchema } from '../agent-adapter-session-wire.js';
@@ -8,10 +10,12 @@ import {
   createClaudeV2OpenProcess,
   hasClaudeV2ResumeTranscript,
   inspectPinnedClaudeExecutable,
+  withClaudeV2CatalogProcess,
 } from './agent-adapter-claude-v2-process.js';
 
 const pluginId = 'local.agent-claude-code-sdk-candidate';
 const contributionId = 'claude-sdk';
+export const claudeV2CatalogRef = Object.freeze({ pluginId, contributionId });
 type ModuleInvoke = Parameters<ResolveAgentAdapterV2Transport>[2];
 type RegisteredTurns = Map<string, { key: string; instructions: string; requestedNativeSessionId?: string }>;
 
@@ -132,7 +136,7 @@ async function startTurn(
 }
 
 /** The package owns the SDK; the Host only vets the configured role and one native spawn. */
-export function createClaudeV2CanaryTransport(archiveDigest: string): ResolveAgentAdapterV2Transport {
+export function createClaudeV2CanaryTransport(...archiveDigests: string[]): ResolveAgentAdapterV2Transport {
   return ({ instance, packageRecord }, declaration, invokeModule) => {
     if (
       process.platform !== 'win32' ||
@@ -141,8 +145,8 @@ export function createClaudeV2CanaryTransport(archiveDigest: string): ResolveAge
       declaration.id !== contributionId ||
       declaration.protocolVersion !== 2 ||
       packageRecord.provenance?.kind !== 'local-archive' ||
-      instance.packageDigest !== archiveDigest ||
-      packageRecord.packageDigest !== archiveDigest
+      !archiveDigests.includes(instance.packageDigest) ||
+      packageRecord.packageDigest !== instance.packageDigest
     )
       return;
 
@@ -167,6 +171,18 @@ export function createClaudeV2CanaryTransport(archiveDigest: string): ResolveAge
           break;
         case 'detect':
           return invokeModule(action, params, signal, { inspect: inspectPinnedClaudeExecutable });
+        case 'catalog': {
+          if (context?.action !== 'catalog') rejected('catalog request is outside its authorized scope');
+          const cwd = await realpath(context.cwd);
+          const requestId = randomUUID();
+          const environmentDefaults = {
+            model: process.env.ANTHROPIC_MODEL,
+            effort: process.env.CLAUDE_CODE_EFFORT_LEVEL,
+          };
+          return withClaudeV2CatalogProcess(context.command, requestId, signal, (openProcess) =>
+            invokeModule('catalog', { requestId, cwd, environmentDefaults }, signal, { openProcess }),
+          );
+        }
       }
       return invokeModule(action, params, signal);
     };

@@ -61,6 +61,13 @@ export type AgentAdapterV2HostContext = Pick<HostOptions, 'executionAccount' | '
         cwd?: HostOptions['workingDirectory'];
         invocationId: TurnInput['invocation']['invocationId'];
       }
+    | {
+        action: 'catalog';
+        cwd: string;
+        command: string;
+        invocationId?: never;
+        requestedNativeSessionId?: never;
+      }
   );
 type Invoke = (
   action: SessionOperation,

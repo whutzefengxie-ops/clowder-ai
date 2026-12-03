@@ -77,6 +77,45 @@ test('Claude SDK V2 opens the frozen role without granting any process, then req
   assert.equal(calls.length, 1);
 });
 
+test('Claude catalog gives only its own request an exact native process grant', async () => {
+  if (process.platform !== 'win32') return;
+  const signal = new AbortController().signal;
+  const cwd = await realpath(process.cwd());
+  let calls = 0;
+  const transport = resolve({ instance, packageRecord }, declaration, async (action, params, _signal, native) => {
+    calls += 1;
+    assert.equal(action, 'catalog');
+    assert.equal(params.cwd, cwd);
+    assert.match(params.requestId, /^[a-f0-9-]{36}$/);
+    const exact = [
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--input-format',
+      'stream-json',
+      '--tools',
+      '',
+      '--setting-sources=',
+      '--strict-mcp-config',
+      '--permission-mode',
+      'plan',
+      '--no-session-persistence',
+    ];
+    await assert.rejects(native.openProcess({ hostSessionId: 'another-request', args: exact }, signal), /catalog argv/);
+    await assert.rejects(
+      native.openProcess({ hostSessionId: params.requestId, args: [...exact, '--resume', 'native-id'] }, signal),
+      /catalog argv/,
+    );
+    return { models: [] };
+  });
+  await assert.rejects(transport('catalog', {}, signal), /authorized scope/);
+  assert.deepEqual(
+    await transport('catalog', {}, signal, { action: 'catalog', cwd, command: 'no-cli-should-be-started' }),
+    { models: [] },
+  );
+  assert.equal(calls, 1);
+});
+
 for (const longWorkspace of [false, true]) {
   test(`Claude SDK V2 preflights exact native history for a ${longWorkspace ? 'long' : 'short'} Windows workspace`, async () => {
     if (process.platform !== 'win32') return;

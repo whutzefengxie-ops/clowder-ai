@@ -154,6 +154,10 @@ test('stale model catalog requests cannot start a native inspection or publish o
         return { status: 'live', models: [{ value: 'obsolete', label: 'Obsolete' }] };
       },
     },
+    {
+      catalogGeneration: async () => 'approved-fixture',
+      catalog: async () => assert.fail('The stale request must not reach the Claude plugin'),
+    },
   );
   await assert.rejects(
     discover({ kind: 'claude', command: 'never-launch', args: [], cwd: '/workspace' }),

@@ -4,14 +4,12 @@ import {
   type AgentAccessModelCatalog,
   agentAccessModelCatalogSchema,
 } from '@clowder-ai/agent-contract';
-import {
-  type CatalogTarget,
-  prepareAcpModelCatalogProbe,
-  readClaudeModelCatalog,
-} from '../../../routes/runtime-catalog-probe.js';
+import { type CatalogTarget, prepareAcpModelCatalogProbe } from '../../../routes/runtime-catalog-probe.js';
 import { buildChildEnv } from '../../../utils/cli-spawn.js';
 import { resolveWindowsSpawnPlan } from '../../../utils/cli-spawn-win.js';
 import type { PluginRuntimeCarrierRouter } from '../carrier/runtime-carrier.js';
+import { claudeV2CatalogRef } from '../declared/agent-adapter-native/agent-adapter-claude-v2-canary.js';
+import type { createAgentAdapterV2Access } from '../declared/agent-adapter-v2-access.js';
 import type { PluginInventoryStore } from '../host-inventory/ports.js';
 
 type InvokeResult = { stdout: string; code?: number | string | null };
@@ -44,13 +42,25 @@ function generationOf(instance: {
   return [instance.pluginInstanceId, instance.packageDigest, instance.lifecycleRevision].join(':');
 }
 
-/** Host-side generation fence for cache keys; no plugin invocation. */
-export function createAgentAccessModelCatalogGeneration(inventory: Pick<PluginInventoryStore, 'readCurrentAuthority'>) {
-  return async (): Promise<string | undefined> => {
-    const instance = (await inventory.readCurrentAuthority(AGENT_ACCESS_PLUGIN_ID))?.instance;
-    if (!instance || instance.activationState !== 'enabled' || instance.runtimeState !== 'healthy') return undefined;
-    return generationOf(instance);
-  };
+type CatalogInventory = Pick<PluginInventoryStore, 'readCurrentAuthority'>;
+type ClaudeCatalog = Pick<ReturnType<typeof createAgentAdapterV2Access>, 'catalog' | 'catalogGeneration'>;
+
+async function readCatalogAuthority(
+  inventory: CatalogInventory,
+  claude: ClaudeCatalog | undefined,
+  kind: CatalogTarget['kind'] | undefined,
+) {
+  const instance = (await inventory.readCurrentAuthority(AGENT_ACCESS_PLUGIN_ID))?.instance;
+  if (!instance || instance.activationState !== 'enabled' || instance.runtimeState !== 'healthy') return;
+  const generation = generationOf(instance);
+  if (kind !== 'claude') return { instance, generation };
+  const providerGeneration = await claude?.catalogGeneration(claudeV2CatalogRef);
+  if (providerGeneration) return { instance, generation: JSON.stringify([generation, providerGeneration]) };
+}
+
+/** Feed the cache the activation identities of Agent Access and its Claude provider. */
+export function createAgentAccessModelCatalogGeneration(inventory: CatalogInventory, claude?: ClaudeCatalog) {
+  return async (kind?: CatalogTarget['kind']) => (await readCatalogAuthority(inventory, claude, kind))?.generation;
 }
 
 /**
@@ -58,17 +68,18 @@ export function createAgentAccessModelCatalogGeneration(inventory: Pick<PluginIn
  * keeps executable, cwd, credentials and native I/O in provider-specific ports.
  */
 export function createAgentAccessModelCatalogDiscovery(
-  inventory: Pick<PluginInventoryStore, 'readCurrentAuthority'>,
+  inventory: CatalogInventory,
   runtime: Pick<PluginRuntimeCarrierRouter, 'invoke'>,
+  claude?: ClaudeCatalog,
 ) {
-  const readGeneration = createAgentAccessModelCatalogGeneration(inventory);
+  const readGeneration = createAgentAccessModelCatalogGeneration(inventory, claude);
   return async (target: CatalogTarget): Promise<AgentAccessModelCatalog | undefined> => {
-    const instance = (await inventory.readCurrentAuthority(AGENT_ACCESS_PLUGIN_ID))?.instance;
-    if (!instance || instance.activationState !== 'enabled' || instance.runtimeState !== 'healthy') return undefined;
-    const generation = generationOf(instance);
+    const authority = await readCatalogAuthority(inventory, claude, target.kind);
+    if (!authority) return;
+    const { instance, generation } = authority;
     if (target.generation && target.generation !== generation) return undefined;
     const assertCurrent = async () => {
-      if ((await readGeneration()) !== generation) throw new Error('session_implementation_unavailable');
+      if ((await readGeneration(target.kind)) !== generation) throw new Error('session_implementation_unavailable');
     };
     const acp = target.kind === 'acp' ? prepareAcpModelCatalogProbe(target) : undefined;
     const input = {
@@ -106,7 +117,12 @@ export function createAgentAccessModelCatalogDiscovery(
           : {
               async readClaude() {
                 await assertCurrent();
-                return readClaudeModelCatalog(target);
+                const snapshot = await claude?.catalog(claudeV2CatalogRef, {
+                  cwd: target.cwd,
+                  command: target.command,
+                });
+                if (!snapshot) throw new Error('session_implementation_unavailable');
+                return snapshot;
               },
             };
     try {

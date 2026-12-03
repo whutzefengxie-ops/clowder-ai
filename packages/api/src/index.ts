@@ -3876,7 +3876,7 @@ async function initializeApi(
     readAdapterModelCatalog: (...args) => pluginRuntime.agentAdapters.modelCatalog(...args),
     runDshConnection: (config, cwd, preferences) => agentAccessDshConnection(config, cwd, preferences),
     runtimeCatalog: {
-      modelCatalogGeneration: () => agentAccessModelCatalogGeneration(),
+      modelCatalogGeneration: (kind) => agentAccessModelCatalogGeneration(kind),
       discoverModelCatalog: (target) => agentAccessModelCatalog(target),
     },
     async resolveDshMemberConnectionClient() {
@@ -5806,6 +5806,7 @@ async function initializeApi(
   const resolveCodexV2Transport = codexV2.createCodexV2CanaryTransport();
   const resolveClaudeV2Transport = createClaudeV2CanaryTransport(
     'sha512-XJPSTnyDDEtLcdSkMgtWcVmb/haiS4urW2iwy4nE9HV0DAN6nHsYSkRHKL3ARLYk2nZPNu8k98ApNzK6vFgTdA==',
+    'sha512-cEaK6AtsX5jLbdq3CDcw6gd5464+Tai9unlk0l/5F88Cwcr97pOa47ZkeBzb92olJGCpWzHib7PKQk/g+KpcWQ==',
   );
   const resolveOpenCodeV2Transport = createOpenCodeV2CanaryTransport();
   const pluginRuntime = cloudConversations.createRuntime({
@@ -6414,10 +6415,14 @@ async function initializeApi(
   const { createAgentAccessModelCatalogDiscovery, createAgentAccessModelCatalogGeneration } = await import(
     './domains/plugin/agent-access/model-catalog.js'
   );
-  const agentAccessModelCatalogGeneration = createAgentAccessModelCatalogGeneration(pluginRuntime.inventoryStore);
+  const agentAccessModelCatalogGeneration = createAgentAccessModelCatalogGeneration(
+    pluginRuntime.inventoryStore,
+    pluginRuntime.agentAdaptersV2,
+  );
   const agentAccessModelCatalog = createAgentAccessModelCatalogDiscovery(
     pluginRuntime.inventoryStore,
     pluginRuntime.supervisor,
+    pluginRuntime.agentAdaptersV2,
   );
   const { createAgentAccessA2ARunner } = await import('./domains/plugin/agent-access/a2a.js');
   const agentAccessA2ARunner = createAgentAccessA2ARunner(pluginRuntime.inventoryStore, pluginRuntime.supervisor);

@@ -15,6 +15,7 @@ import {
   type AgentAdapterDeclaration,
   type AgentAdapterOperation,
   agentAdapterAccount,
+  agentAdapterCatalog,
   agentAdapterDescription,
   agentAdapterDetection,
   agentAdapterOptions,
@@ -103,7 +104,7 @@ export function createAgentAdapterV2Access(
     // and caller signals but must outlive this startup timer.
     const timer = setTimeout(
       () => deadline.abort(new DOMException('Agent adapter action deadline exceeded', 'TimeoutError')),
-      action === 'openSession' || action === 'release' ? 60_000 : 10_000,
+      action === 'openSession' || action === 'release' ? 60_000 : action === 'catalog' ? 30_000 : 10_000,
     );
     timer.unref();
     let subscription: ReturnType<typeof addAbortListener> | undefined;
@@ -140,7 +141,7 @@ export function createAgentAdapterV2Access(
       const transport = resolveTransport?.(admission, declaration, (action, params, signal, nativeRuntime) => {
         const inspect = action === 'detect' ? nativeRuntime?.inspect?.bind(nativeRuntime) : undefined;
         const openProcess =
-          action === 'openSession' || action === 'startTurn'
+          action === 'openSession' || action === 'startTurn' || action === 'catalog'
             ? nativeRuntime?.openProcess?.bind(nativeRuntime)
             : undefined;
         const port = inspect
@@ -192,6 +193,31 @@ export function createAgentAdapterV2Access(
     async detect(ref: Ref, signal?: AbortSignal) {
       return agentAdapterDetection.parse(
         await invoke(ref, 'detect', {}, { signal, transportFor: (lifetime) => discoveryTransports.get(lifetime) }),
+      );
+    },
+    async catalogGeneration(ref: Ref) {
+      const current = await active(ref);
+      if (!current?.declaration.operations.includes('catalog') || !discoveryTransports.has(current.lifetime)) return;
+      const { pluginInstanceId, packageDigest, lifecycleRevision } = current.instance;
+      return JSON.stringify([pluginInstanceId, packageDigest, lifecycleRevision]);
+    },
+    async catalog(ref: Ref, target: { cwd: string; command: string }, signal?: AbortSignal) {
+      const current = await active(ref);
+      if (!current?.declaration.operations.includes('catalog')) return;
+      const selection = discoveryTransports.get(current.lifetime);
+      if (!selection) return;
+      return agentAdapterCatalog.parse(
+        await invoke(
+          ref,
+          'catalog',
+          {},
+          {
+            signal,
+            lifetime: current.lifetime,
+            transportFor: () => selection,
+            hostContext: { action: 'catalog', cwd: target.cwd, command: target.command },
+          },
+        ),
       );
     },
     async options(ref: Ref, input: { model?: string; refresh?: boolean; account?: AccountSlot }, signal?: AbortSignal) {

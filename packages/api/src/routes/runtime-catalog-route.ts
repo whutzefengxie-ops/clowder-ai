@@ -28,7 +28,7 @@ const inputSchema = z
 const ttl = 5 * 60_000;
 export interface RuntimeCatalogRouteOptions {
   /** Active package generation; undefined means the package is not available. */
-  modelCatalogGeneration?: () => Promise<string | undefined>;
+  modelCatalogGeneration?: (kind: CatalogTarget['kind']) => Promise<string | undefined>;
   /** Active-package discovery; Host still executes the trusted command. */
   discoverModelCatalog?: (target: CatalogTarget) => Promise<RuntimeModelCatalog | undefined>;
   /** Test seam; production keeps the existing native discovery. */
@@ -277,10 +277,11 @@ export function registerRuntimeCatalogRoute(app: FastifyInstance, options: Runti
           }
         : {}),
     };
-    const generation = await modelCatalogGeneration?.();
+    const generation = await modelCatalogGeneration?.(target.kind);
     if (!generation || !cached) return { ...configured, message: 'plugin_unavailable' };
     const result = await cached(`${key}:${generation}`, { ...target, generation }, data.refresh);
-    if ((await modelCatalogGeneration?.()) !== generation) return { ...configured, message: 'plugin_unavailable' };
+    if ((await modelCatalogGeneration?.(target.kind)) !== generation)
+      return { ...configured, message: 'plugin_unavailable' };
     return {
       ...configured,
       ...result,

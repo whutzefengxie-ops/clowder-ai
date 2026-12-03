@@ -118,3 +118,76 @@ test('only the current registered V2 activation gives discovery an inspect-only 
   assert.deepEqual(await access.detect(ref), { status: 'not-installed' });
   unregisterSecond();
 });
+
+test('catalog uses only the current declared V2 transport and releases its open process grant on unregister', async () => {
+  const ref = { pluginId: 'local.catalog-fixture', contributionId: 'catalog-fixture' };
+  const instance = {
+    pluginId: ref.pluginId,
+    pluginInstanceId: 'catalog-fixture',
+    packageDigest: 'catalog-digest',
+    lifecycleRevision: 1,
+    lifecycleState: 'installed',
+    activationState: 'enabled',
+    runtimeState: 'healthy',
+  };
+  const declaration = {
+    protocolVersion: 2,
+    id: ref.contributionId,
+    operations: ['describe', 'detect', 'openSession', 'startTurn', 'cancel', 'release', 'catalog'],
+  };
+  const activation = new AbortController();
+  const pkg = { instance };
+  const registry = new SessionImplementationRegistry();
+  const started = Promise.withResolvers();
+  const finished = Promise.withResolvers();
+  const snapshot = { models: [{ value: 'sonnet', supportedEffortLevels: ['high'] }], settings: { model: 'sonnet' } };
+  let hold = false;
+  let startCount = 0;
+  let decline = false;
+  const access = createAgentAdapterV2Access(
+    { readCurrentAuthority: async () => pkg },
+    {
+      agentAdapterV2: () => declaration,
+      operationActivationSignal: () => activation.signal,
+      async invoke(_id, action, params, { nativeRuntime, signal }) {
+        assert.equal(action, 'catalog');
+        assert.deepEqual(params, { requestId: 'fixture-catalog' });
+        assert.deepEqual(Object.keys(nativeRuntime), ['openProcess']);
+        startCount += 1;
+        if (hold) {
+          started.resolve(signal);
+          return finished.promise;
+        }
+        return decline ? { ...snapshot, credential: 'must-not-cross' } : snapshot;
+      },
+    },
+    (_admission, _declaration, invokeModule) => (action, params, signal, hostContext) => {
+      assert.equal(action, 'catalog');
+      assert.deepEqual(params, {});
+      assert.deepEqual(hostContext, { action: 'catalog', cwd: 'fixture-project', command: 'claude' });
+      return invokeModule(action, { requestId: 'fixture-catalog' }, signal, {
+        inspect: () => assert.fail('No inspection may escape the catalog operation'),
+        openProcess: () => assert.fail('The Worker decided it needs no native process'),
+      });
+    },
+  );
+  const target = { cwd: 'fixture-project', command: 'claude' };
+  assert.equal(await access.catalogGeneration(ref), undefined);
+  assert.equal(await access.catalog(ref, target), undefined);
+  const unregister = access.registerSession(pkg, registry);
+  assert.ok(await access.catalogGeneration(ref));
+  assert.deepEqual(await access.catalog(ref, target), snapshot);
+  decline = true;
+  await assert.rejects(access.catalog(ref, target));
+  decline = false;
+  hold = true;
+  const pending = access.catalog(ref, target);
+  const operationSignal = await started.promise;
+  unregister();
+  finished.resolve(snapshot);
+  await assert.rejects(pending, { code: 'INSTANCE_NOT_RUNNABLE' });
+  assert.equal(operationSignal.aborted, true);
+  assert.equal(await access.catalogGeneration(ref), undefined);
+  assert.equal(await access.catalog(ref, target), undefined);
+  assert.equal(startCount, 3);
+});
