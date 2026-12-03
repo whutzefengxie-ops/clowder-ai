@@ -322,6 +322,7 @@ function bindMembers() {
     );
   }
   const officialDshAdapter = 'plugin:official.agent-dsh/dsh';
+  const standaloneClaudeSdkAdapter = 'plugin:local.agent-claude-code-sdk-candidate/claude-sdk';
   const officialAgyAdapter = 'plugin:official.agent-agy/agy';
   function dshModelLabel(value) {
     let route = value;
@@ -869,6 +870,33 @@ function bindMembers() {
     if (f.acpAgentProvider === officialDshAdapter || isDsh) {
       d.modelId = typeof f.defaultModel === 'string' ? f.defaultModel : JSON.stringify(f.defaultModel);
     }
+    const claudeReadApproval =
+      state.id &&
+      state.original.clientId === 'anthropic' &&
+      state.original.carrier === 'sdk' &&
+      state.original.acpAgentProvider === standaloneClaudeSdkAdapter &&
+      f.clientId === 'anthropic' &&
+      f.carrier === 'sdk' &&
+      f.acpAgentProvider === standaloneClaudeSdkAdapter;
+    d.executionApproval = f.executionApproval ?? (claudeReadApproval ? '' : 'auto');
+    const approval = claudeReadApproval
+      ? {
+          label: tc('memberForm.runtime.claudeReadApproval'),
+          help: tc('memberForm.runtime.claudeReadApprovalHelp'),
+          options: [
+            ...(!state.original.executionApproval ? [{ v: '', label: tc('memberForm.runtime.claudeReadUnset') }] : []),
+            { v: 'auto', label: tc('memberForm.runtime.claudeReadAuto') },
+            { v: 'ask_user', label: tc('memberForm.runtime.claudeReadOff') },
+          ],
+        }
+      : {
+          label: tc('memberForm.runtime.executionApproval'),
+          help: tc('memberForm.runtime.executionApprovalHelp'),
+          options: [
+            { v: 'auto', label: tc('memberForm.runtime.auto') },
+            { v: 'ask_user', label: tc('memberForm.runtime.ask_user') },
+          ],
+        };
     d.aliases = splitList(f.mentionPatterns);
     d.tags = splitList(f.strengths);
     d.color = { primary: f.colorPrimary, secondary: f.colorSecondary };
@@ -886,7 +914,7 @@ function bindMembers() {
       acpArgs: f.carrier === 'acp',
       acpMax: f.carrier === 'acp',
       acpTtl: f.carrier === 'acp',
-      executionApproval: f.carrier === 'acp',
+      executionApproval: f.carrier === 'acp' || Boolean(claudeReadApproval),
       cxSandbox: f.clientId === 'openai',
       cxApproval: f.clientId === 'openai',
       agyOn: f.clientId === 'google' && f.carrier !== 'acp',
@@ -937,6 +965,7 @@ function bindMembers() {
             : client && client.label,
       nativeLogin: runtime && runtime.readiness,
       d: d,
+      approval,
       pluginRuntimes: pluginRuntimes,
       hasPluginRuntimes: pluginRuntimes.length > 1,
       runtimeChoice: f.acpAgentProvider || '',
@@ -1134,6 +1163,7 @@ function bindMembers() {
     else if (key === 'cxSandbox' || key === 'cxApproval')
       state.shared[key === 'cxSandbox' ? 'sandboxMode' : 'approvalPolicy'] = e.target.value;
     else if (typeof state.form[key] === 'boolean') state.form[key] = e.target.value === 'true';
+    else if (key === 'executionApproval') state.form.executionApproval = e.target.value || undefined;
     else if (key === 'defaultModel') {
       const { value, defaultValue, dataset } = e.target;
       // The display label can replace the input value after typing or picking a provider/model route.
