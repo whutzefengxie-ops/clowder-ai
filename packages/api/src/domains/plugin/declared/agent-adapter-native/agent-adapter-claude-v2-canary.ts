@@ -6,6 +6,7 @@ import type { AgentAdapterV2HostContext } from '../agent-adapter-v2-session-prov
 import {
   type ClaudeV2ProcessScope,
   createClaudeV2OpenProcess,
+  hasClaudeV2ResumeTranscript,
   inspectPinnedClaudeExecutable,
 } from './agent-adapter-claude-v2-process.js';
 
@@ -76,6 +77,13 @@ async function openSession(
   const { invocationId, model, effort, cwd } = scope;
   if (params.cwd !== cwd || params.model !== model || admitted.has(invocationId))
     rejected('open request does not match the frozen role');
+  const { requestedNativeSessionId } = context;
+  if (requestedNativeSessionId !== undefined) {
+    signal.throwIfAborted();
+    const exists = await hasClaudeV2ResumeTranscript(scope, requestedNativeSessionId);
+    signal.throwIfAborted();
+    if (!exists) return { ok: false, code: 'resume_unavailable', reason: 'Exact Claude Code session is unavailable' };
+  }
   const result = agentAdapterOpenResultSchema.parse(
     await invokeModule('openSession', { ...params, model, effort }, signal),
   );
@@ -83,7 +91,7 @@ async function openSession(
     admitted.set(invocationId, {
       key: scopeKey(scope),
       instructions: params.instructions,
-      requestedNativeSessionId: context.requestedNativeSessionId,
+      requestedNativeSessionId,
     });
   return result;
 }

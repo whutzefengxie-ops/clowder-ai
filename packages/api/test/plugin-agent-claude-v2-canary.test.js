@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { createClaudeV2CanaryTransport } from '../dist/domains/plugin/declared/agent-adapter-native/agent-adapter-claude-v2-canary.js';
 
@@ -72,3 +76,89 @@ test('Claude SDK V2 opens the frozen role without granting any process, then req
   await assert.rejects(transport('startTurn', turn, signal, start), /invocation Job/);
   assert.equal(calls.length, 1);
 });
+
+for (const longWorkspace of [false, true]) {
+  test(`Claude SDK V2 preflights exact native history for a ${longWorkspace ? 'long' : 'short'} Windows workspace`, async () => {
+    if (process.platform !== 'win32') return;
+    const scratch = await mkdtemp(join(tmpdir(), 'claude-v2-resume-'));
+    const priorData = process.env.CAT_CAFE_DATA_DIR;
+    try {
+      const data = join(scratch, 'data');
+      const workspace = join(scratch, longWorkspace ? `路径-${'d'.repeat(175)}` : 'workspace');
+      await mkdir(data);
+      await mkdir(workspace);
+      process.env.CAT_CAFE_DATA_DIR = data;
+      const cwd = await realpath(workspace);
+      assert.equal(cwd.length > 200, longWorkspace);
+      const catId = 'fixture-cat';
+      const durableSessionId = 'fixture-thread';
+      const accountRevision = 'fixture-account-revision';
+      const model = 'claude-sonnet-4-5';
+      const invocationId = 'fixture-invocation';
+      const nativeSessionId = '71d6acc3-c556-489e-8986-72a449080142';
+      const context = {
+        action: 'openSession',
+        invocationId,
+        cwd,
+        requestedNativeSessionId: nativeSessionId,
+        executionAccount: { accountRef: 'fixture', accountRevision, authType: 'api_key' },
+        nativeLaunch: {
+          catId,
+          durableSessionId,
+          projectRoot: cwd,
+          workingDirectory: cwd,
+          executionPreferences: { clientId: 'anthropic', model },
+        },
+      };
+      const params = {
+        sessionId: invocationId,
+        cwd,
+        instructions: 'Fixture role',
+        model,
+        resume: { nativeSessionId, onUnavailable: 'fail' },
+      };
+      const calls = [];
+      const bound = { ok: true, binding: { state: 'bound', nativeSessionId } };
+      const transport = resolve({ instance, packageRecord }, declaration, async (action, input, signal, grant) => {
+        calls.push({ action, input, signal, grant });
+        return bound;
+      });
+      const signal = new AbortController().signal;
+      const unavailable = { ok: false, code: 'resume_unavailable', reason: 'Exact Claude Code session is unavailable' };
+      assert.deepEqual(await transport('openSession', params, signal, context), unavailable);
+      assert.deepEqual(calls, []);
+      assert.deepEqual(await readdir(data), []);
+
+      const stateKey = createHash('sha256')
+        .update(JSON.stringify([catId, durableSessionId, accountRevision, cwd, cwd]))
+        .digest('hex');
+      const encoded = cwd.replace(/[^a-zA-Z0-9]/g, '-');
+      const hash = cwd.split('').reduce((result, character) => (31 * result + character.charCodeAt(0)) | 0, 0);
+      const projectKey = longWorkspace ? `${encoded.slice(0, 200)}-${Math.abs(hash).toString(36)}` : encoded;
+      const project = join(data, 'claude-v2-canary', stateKey, 'projects', projectKey);
+      await mkdir(project, { recursive: true });
+      assert.deepEqual(await transport('openSession', params, signal, context), unavailable);
+      assert.deepEqual(calls, []);
+      assert.deepEqual(await readdir(project), []);
+      const wrongId = '00275e34-b11c-4cec-986c-f41a48abd161';
+      await mkdir(join(project, `${wrongId}.jsonl`));
+      await assert.rejects(
+        transport('openSession', { ...params, resume: { ...params.resume, nativeSessionId: wrongId } }, signal, {
+          ...context,
+          requestedNativeSessionId: wrongId,
+        }),
+        /private transcript is unsafe/,
+      );
+      assert.deepEqual(calls, []);
+      await writeFile(join(project, `${nativeSessionId}.jsonl`), '{"fixture":true}\n');
+      assert.deepEqual(await transport('openSession', params, signal, context), bound);
+      assert.deepEqual(calls, [
+        { action: 'openSession', input: { ...params, effort: undefined }, signal, grant: undefined },
+      ]);
+    } finally {
+      if (priorData === undefined) delete process.env.CAT_CAFE_DATA_DIR;
+      else process.env.CAT_CAFE_DATA_DIR = priorData;
+      await rm(scratch, { recursive: true, force: true });
+    }
+  });
+}

@@ -195,17 +195,52 @@ export function launchWindowsAgentAdapterProcess(
   };
 }
 
-async function privateSessionHome(scope: ClaudeV2ProcessScope, cwd: string) {
+async function privateSessionPaths(scope: ClaudeV2ProcessScope, cwd: string) {
   const root = join(await realpath(resolveCatCafeDataRoot()), 'claude-v2-canary');
   const { catId, durableSessionId, executionAccount, projectRoot } = scope;
   const key = createHash('sha256')
     .update(JSON.stringify([catId, durableSessionId, executionAccount.accountRevision, projectRoot, cwd]))
     .digest('hex');
-  const home = join(root, key);
+  return [root, join(root, key)] as const;
+}
+
+async function assertPrivateDirectory(path: string) {
+  if (!(await lstat(path)).isDirectory() || (await realpath(path)).toLowerCase() !== path.toLowerCase())
+    rejected('private state directory is unsafe');
+}
+
+/** Match Claude Code 2.1.334's project key without opening or creating a transcript. */
+export async function hasClaudeV2ResumeTranscript(scope: ClaudeV2ProcessScope, sessionId: string): Promise<boolean> {
+  if (!nativeId.test(sessionId)) return false;
+  if (!isAbsolute(scope.cwd) || !isAbsolute(scope.projectRoot)) rejected('execution scope is unavailable');
+  const cwd = await realpath(scope.cwd).catch(() => rejected('physical workspace is unavailable'));
+  let projectKey = cwd.replace(/[^a-zA-Z0-9]/g, '-');
+  if (projectKey.length > 200) {
+    let hash = 0;
+    for (let index = 0; index < cwd.length; index++) hash = (31 * hash + cwd.charCodeAt(index)) | 0;
+    projectKey = `${projectKey.slice(0, 200)}-${Math.abs(hash).toString(36)}`;
+  }
+  try {
+    const [root, home] = await privateSessionPaths(scope, cwd);
+    const projects = join(home, 'projects');
+    const project = join(projects, projectKey);
+    for (const path of [root, home, projects, project]) await assertPrivateDirectory(path);
+    const transcript = join(project, `${sessionId}.jsonl`);
+    if (!(await lstat(transcript)).isFile() || (await realpath(transcript)).toLowerCase() !== transcript.toLowerCase())
+      rejected('private transcript is unsafe');
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    if (error instanceof HostProviderLaunchRejected) throw error;
+    rejected('private transcript could not be verified');
+  }
+}
+
+async function privateSessionHome(scope: ClaudeV2ProcessScope, cwd: string) {
+  const [root, home] = await privateSessionPaths(scope, cwd);
   for (const path of [root, home]) {
     const created = await mkdir(path, { recursive: true, mode: 0o700 });
-    if (!(await lstat(path)).isDirectory() || (await realpath(path)).toLowerCase() !== path.toLowerCase())
-      rejected('private state directory is unsafe');
+    await assertPrivateDirectory(path);
     if (created) hardenWin32PrivateDirectoryAcl(path);
   }
   if (!areWin32DirectoriesAclPrivate([root, home])) rejected('private state ACL is unsafe');
