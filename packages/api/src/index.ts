@@ -7967,14 +7967,19 @@ async function initializeApi(
   // Session chain (F24)
   await app.register(sessionChainRoutes, {
     inspectLocalSession,
-    resolveImportExecutionBoundary: async (input) => {
-      const { captureImportedSessionBoundary } = await import(
+    resolveImportExecutionBoundary: async (input, metadata) => {
+      const { captureImportedSessionBinding } = await import(
         './domains/cats/services/agents/invocation/import-execution-boundary.js'
       );
-      return captureImportedSessionBoundary(router.getStrategyDeps().invocationDeps, {
+      const binding = await captureImportedSessionBinding(router.getStrategyDeps().invocationDeps, {
         ...input,
         service: agentRegistry.get(input.catId),
       });
+      if (process.platform !== 'win32' || metadata.clientId !== 'anthropic') return binding.hostExecutionBoundary;
+      const { prepareClaudeV2LocalImport } = await import(
+        './domains/plugin/declared/agent-adapter-native/agent-adapter-claude-v2-import.js'
+      );
+      return prepareClaudeV2LocalImport(binding, metadata, () => agentRegistry.get(input.catId).implementationSnapshot?.());
     },
     listLocalSessions,
     sessionChainStore,

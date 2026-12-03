@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
+  claudeInspectedTranscript,
   hasClaudeRegisteredSessionWriter,
   hasClaudeSessionWriter,
   inspectClaudeLocalSession,
@@ -55,7 +56,7 @@ test(
 );
 
 test(
-  'Windows Claude inspection returns the exact SDK session with a drive-qualified cwd',
+  'Windows Claude inspection retains the original SDK cwd when the import projects the physical workspace',
   {
     skip: process.platform !== 'win32',
   },
@@ -65,14 +66,16 @@ test(
     try {
       process.env.CLAUDE_CONFIG_DIR = root;
       const cwd = join(root, 'project');
-      const directory = join(root, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+      const alias = join(root, 'project-alias');
+      const directory = join(root, 'projects', alias.replace(/[^a-zA-Z0-9]/g, '-'));
       const sessionId = '019aaaaa-1111-7111-8111-111111111111';
       await mkdir(cwd);
+      await symlink(cwd, alias, 'junction');
       await mkdir(directory, { recursive: true });
       await writeFile(
         join(directory, `${sessionId}.jsonl`),
         JSON.stringify({
-          cwd,
+          cwd: alias,
           sessionId,
           timestamp: '2026-12-03T00:00:00.000Z',
           type: 'user',
@@ -85,12 +88,16 @@ test(
       const { getSessionInfo } = await import('@anthropic-ai/claude-agent-sdk');
       assert.equal(
         (await getSessionInfo(sessionId))?.cwd,
-        cwd,
+        alias,
         'locked SDK must find the fixture before the Host probe',
       );
       const actual = await inspectClaudeLocalSession(sessionId);
       assert.equal(actual.sessionId, sessionId);
-      assert.equal(actual.projectPath, cwd);
+      assert.equal(actual.projectPath, alias);
+      const canonicalized = { ...actual, projectPath: await realpath(actual.projectPath) };
+      assert.equal(canonicalized.projectPath, await realpath(cwd));
+      assert.deepEqual(canonicalized[claudeInspectedTranscript], { root, cwd: alias });
+      assert.equal(JSON.stringify(canonicalized).includes('project-alias'), false);
     } finally {
       if (prior === undefined) delete process.env.CLAUDE_CONFIG_DIR;
       else process.env.CLAUDE_CONFIG_DIR = prior;

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { createReadStream } from 'node:fs';
 import { lstat, mkdir, realpath } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { type CatConfig, catRegistry, type ExecutionAccountSnapshot } from '@cat-cafe/shared';
 import type { AgentAdapterNativeRuntime, AgentAdapterProcess } from '@clowder-ai/agent-contract';
 import {
@@ -22,6 +22,7 @@ import {
   windowsProviderHostScopeFor,
 } from '../../../../utils/windows-provider-host.js';
 import { HostProviderLaunchRejected } from '../../../cats/services/agents/session-contract/types.js';
+import { claudeSessionTranscriptPath } from '../../../cats/services/session/import/claude-transcript-path.js';
 
 export const claudeV2CanaryRoleRef = 'plugin:local.agent-claude-code-sdk-candidate/claude-sdk';
 const executableDigest = '2d475c75332dfeb351a5b3596afdef2d9c9a221364b8c975c52bf350a3f62886';
@@ -31,6 +32,7 @@ type CanaryRole = Pick<
   CatConfig,
   'agentProvider' | 'clientId' | 'carrier' | 'configurationSource' | 'accountBindingMode' | 'accountRef' | 'mcpSupport'
 >;
+type CurrentClaudeRole = { role?: CanaryRole; profile: RuntimeProviderProfile | null; available: boolean };
 
 export interface ClaudeV2ProcessScope {
   readonly catId: string;
@@ -83,12 +85,7 @@ function managedGatewayEnv(scope: ClaudeV2ProcessScope, profile: RuntimeProvider
   };
 }
 
-/** Validate only the frozen scope and the current saved account before creating a native lease. */
-export function authorizeClaudeV2Process(
-  scope: ClaudeV2ProcessScope,
-  request: Parameters<OpenProcess>[0],
-  { role, profile, available }: { role?: CanaryRole; profile: RuntimeProviderProfile | null; available: boolean },
-) {
+function assertClaudeV2Role(scope: ClaudeV2ProcessScope, { role, available }: CurrentClaudeRole) {
   const { durableSessionId, projectRoot, cwd, invocationId, model, effort, resumeNativeSessionId, executionAccount } =
     scope;
   if (
@@ -115,6 +112,33 @@ export function authorizeClaudeV2Process(
     role.mcpSupport !== false
   )
     rejected('saved role is not an active tool-free canary');
+}
+
+function currentClaudeV2Role(scope: ClaudeV2ProcessScope): CurrentClaudeRole {
+  return {
+    role: catRegistry.tryGet(scope.catId)?.config,
+    available: isCatAvailable(scope.catId),
+    profile:
+      scope.executionAccount.authType === 'api_key'
+        ? resolveByAccountRef(scope.projectRoot, scope.executionAccount.accountRef)
+        : null,
+  };
+}
+
+export function assertClaudeV2ImportRoleCurrent(scope: ClaudeV2ProcessScope): void {
+  const current = currentClaudeV2Role(scope);
+  assertClaudeV2Role(scope, current);
+  managedGatewayEnv(scope, current.profile);
+}
+
+/** Validate only the frozen scope and the current saved account before creating a native lease. */
+export function authorizeClaudeV2Process(
+  scope: ClaudeV2ProcessScope,
+  request: Parameters<OpenProcess>[0],
+  current: CurrentClaudeRole,
+) {
+  assertClaudeV2Role(scope, current);
+  const { model, effort, resumeNativeSessionId, invocationId } = scope;
   const args = [
     '--output-format',
     'stream-json',
@@ -138,7 +162,7 @@ export function authorizeClaudeV2Process(
     request.args.some((arg, index) => arg !== args[index])
   )
     rejected('SDK argv exceeds the process grant');
-  return { args, gatewayEnv: managedGatewayEnv(scope, profile) };
+  return { args, gatewayEnv: managedGatewayEnv(scope, current.profile) };
 }
 
 async function resolvePinnedClaudeExecutable(signal: AbortSignal) {
@@ -214,18 +238,11 @@ export async function hasClaudeV2ResumeTranscript(scope: ClaudeV2ProcessScope, s
   if (!nativeId.test(sessionId)) return false;
   if (!isAbsolute(scope.cwd) || !isAbsolute(scope.projectRoot)) rejected('execution scope is unavailable');
   const cwd = await realpath(scope.cwd).catch(() => rejected('physical workspace is unavailable'));
-  let projectKey = cwd.replace(/[^a-zA-Z0-9]/g, '-');
-  if (projectKey.length > 200) {
-    let hash = 0;
-    for (let index = 0; index < cwd.length; index++) hash = (31 * hash + cwd.charCodeAt(index)) | 0;
-    projectKey = `${projectKey.slice(0, 200)}-${Math.abs(hash).toString(36)}`;
-  }
   try {
     const [root, home] = await privateSessionPaths(scope, cwd);
-    const projects = join(home, 'projects');
-    const project = join(projects, projectKey);
-    for (const path of [root, home, projects, project]) await assertPrivateDirectory(path);
-    const transcript = join(project, `${sessionId}.jsonl`);
+    const transcript = claudeSessionTranscriptPath(home, cwd, sessionId);
+    const project = dirname(transcript);
+    for (const path of [root, home, dirname(project), project]) await assertPrivateDirectory(path);
     if (!(await lstat(transcript)).isFile() || (await realpath(transcript)).toLowerCase() !== transcript.toLowerCase())
       rejected('private transcript is unsafe');
     return true;
@@ -247,6 +264,18 @@ async function privateSessionHome(scope: ClaudeV2ProcessScope, cwd: string) {
   return home;
 }
 
+export async function prepareClaudeV2ImportDestination(scope: ClaudeV2ProcessScope, cwd: string, sessionId: string) {
+  if (!nativeId.test(sessionId)) rejected('native session ID is unsafe');
+  const home = await privateSessionHome(scope, cwd);
+  const transcript = claudeSessionTranscriptPath(home, cwd, sessionId);
+  const project = dirname(transcript);
+  for (const path of [dirname(project), project]) {
+    await mkdir(path, { recursive: true, mode: 0o700 });
+    await assertPrivateDirectory(path);
+  }
+  return transcript;
+}
+
 /** Capture the exact invocation Job on the Host before entering the plugin Worker. */
 export function createClaudeV2OpenProcess(scope: ClaudeV2ProcessScope): OpenProcess {
   const job = windowsProviderHostScopeFor(scope.invocationId);
@@ -256,15 +285,7 @@ export function createClaudeV2OpenProcess(scope: ClaudeV2ProcessScope): OpenProc
   return async (request, signal) => {
     signal.throwIfAborted();
     if (launched) rejected('process grant is already used');
-    const authorize = () =>
-      authorizeClaudeV2Process(scope, request, {
-        role: catRegistry.tryGet(scope.catId)?.config,
-        available: isCatAvailable(scope.catId),
-        profile:
-          scope.executionAccount.authType === 'api_key'
-            ? resolveByAccountRef(scope.projectRoot, scope.executionAccount.accountRef)
-            : null,
-      });
+    const authorize = () => authorizeClaudeV2Process(scope, request, currentClaudeV2Role(scope));
     authorize();
     launched = true;
     const executable = await resolvePinnedClaudeExecutable(signal);
