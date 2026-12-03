@@ -492,7 +492,7 @@ test('AcpClient concurrent close callers wait for the same real process exit', a
   }
 });
 
-for (const shell of [undefined, 'cmd.exe', 'bash.exe']) {
+for (const shell of [undefined, true, 'cmd.exe', 'bash.exe']) {
   test(
     `late ACP ${shell ?? 'direct child'} exit ${shell ? 'keeps' : 'clears'} the retirement barrier`,
     { skip: Boolean(shell) && process.platform !== 'win32', timeout: 10_000 },

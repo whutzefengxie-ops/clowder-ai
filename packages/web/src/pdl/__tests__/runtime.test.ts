@@ -4339,10 +4339,13 @@ describe('unmodified runtime and project chat bindings', () => {
     }
   });
   it.each([
-    'waiting',
-    'elsewhere',
-    'returned',
-  ])('handles a deferred plugin deep link after the inventory and its independent index (navigation: %s)', async (navigation) => {
+    ['sys:1', 'waiting'],
+    ['sys:1', 'elsewhere'],
+    ['sys:1', 'returned'],
+    ['pkg:v2', 'waiting'],
+    ['pkg:v2', 'elsewhere'],
+    ['pkg:v2', 'returned'],
+  ])('handles a deferred plugin deep link in %s (navigation: %s)', async (theme, navigation) => {
     const inventory = Promise.withResolvers<void>();
     const indexRequested = vi.fn();
     const index = Promise.withResolvers<void>();
@@ -4363,6 +4366,7 @@ describe('unmodified runtime and project chat bindings', () => {
       (port) => {
         const original = port.get;
         port.get = async (path, params) => {
+          if (path === '/api/config/console-themes') return { themes: { active: theme, customs: [] } };
           if (path === '/api/plugin-manager/plugins') {
             await inventory.promise;
             return { plugins: [plugin] };
@@ -4394,10 +4398,18 @@ describe('unmodified runtime and project chat bindings', () => {
     );
     try {
       expect(w.document.querySelector('iframe[src="https://plugin.test/late"]')).toBeNull();
-      expect(w.document.querySelector('[data-view="page.chat"]')).not.toBeNull();
-      if (navigation !== 'waiting') w.eval("go('ext')");
-      if (navigation === 'returned') w.eval("go('chat')");
-      const selectedHash = w.location.hash;
+      expect(w.eval('PACK_LOADED')).toBe(theme === 'pkg:v2' ? 'v2' : null);
+      const fallbackHash = w.location.hash;
+      expect(fallbackHash).toBe('#chat-pdl-test');
+      if (navigation !== 'waiting') {
+        w.eval("go('members')");
+        expect(w.location.hash).not.toBe(fallbackHash);
+      }
+      if (navigation === 'returned') {
+        w.eval("go('chat')");
+        expect(w.location.hash).toBe(fallbackHash);
+      }
+      const chosenHash = w.location.hash;
       inventory.resolve();
       await vi.waitFor(() => expect(indexRequested).toHaveBeenCalledOnce(), { timeout: 10_000 });
       expect(w.document.querySelector('iframe[src="https://plugin.test/late"]')).toBeNull();
@@ -4405,7 +4417,7 @@ describe('unmodified runtime and project chat bindings', () => {
       await vi.waitFor(() => expect(w.eval("PDL_PLUGINS.includes('dev.pdl-late')")).toBe(true));
       await w.__settled();
       if (navigation !== 'waiting') {
-        expect(w.location.hash).toBe(selectedHash);
+        expect(w.location.hash).toBe(chosenHash);
         expect(w.document.querySelector('iframe[src="https://plugin.test/late"]')).toBeNull();
       } else {
         expect(w.location.hash).toBe('#plug-dev.pdl-late');

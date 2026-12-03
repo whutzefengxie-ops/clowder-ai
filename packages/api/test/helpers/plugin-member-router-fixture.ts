@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
@@ -15,44 +14,10 @@ import type { MemberCallbackIdentity } from '../../src/domains/plugin/member-ses
 import { createMemberSessionHost } from '../../src/domains/plugin/member-sessions/host.js';
 import { createPluginMemberSessions } from '../../src/domains/plugin/member-sessions/service.js';
 import { MemberSessionStore } from '../../src/domains/plugin/member-sessions/store.js';
-import type { createWindowsProviderHostScope } from '../../src/utils/windows-provider-host.js';
 import { memberSessionFixture } from './plugin-member-session-fixture.js';
 
-let createScope: typeof createWindowsProviderHostScope;
-export function setFixtureWindowsScope(create: typeof createWindowsProviderHostScope) {
-  createScope = create;
-}
-Object.assign(globalThis, {
-  memberRouterWindowsScope: (options: Parameters<typeof createScope>[0]) => createScope(options),
-});
-const hostUrl = new URL('../../src/utils/windows-provider-host.ts', import.meta.url).href;
-const fixtureUrl = `data:text/javascript,${encodeURIComponent(
-  `export * from ${JSON.stringify(hostUrl)}; export const createWindowsProviderHostScope = globalThis.memberRouterWindowsScope;`,
-)}`;
-// Exercise the real invocation and member route on any CI host with only the native Job scope replaced.
-const hooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      context.parentURL?.endsWith('/invocation/invoke-single-cat.ts') &&
-      specifier.endsWith('/windows-provider-host.js')
-    ) {
-      return { url: fixtureUrl, shortCircuit: true };
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    const loaded = nextLoad(url, context);
-    if (!url.endsWith('/invocation/invoke-single-cat.ts')) return loaded;
-    const source = loaded.source!.toString();
-    const guard = /process\.platform\s*===\s*['"]win32['"]\s*&&\s*service\.windowsProviderHosts/;
-    assert.match(source, guard);
-    return { ...loaded, source: source.replace(guard, 'service.windowsProviderHosts') };
-  },
-});
-const { createMemberSessionRouter } = await import('../../src/domains/plugin/member-sessions/router.js');
-hooks.deregister();
-
 export async function fixture(t: TestContext, windowsProviderHosts = false) {
+  const { createMemberSessionRouter } = await import('../../src/domains/plugin/member-sessions/router.js');
   const f = memberSessionFixture();
   const directory = await mkdtemp(join(tmpdir(), 'member-router-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

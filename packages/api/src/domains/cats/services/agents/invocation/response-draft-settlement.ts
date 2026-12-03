@@ -58,8 +58,6 @@ export interface ResponseDraftSettlementDeps {
   invocationRecords?: Pick<IInvocationRecordStore, 'get'>;
   /** Publishes the terminal R to its user's live timeline. */
   emit?: (userId: string, message: StoredMessage) => void;
-  /** Optionally handles a non-failure terminal write without replaying settlement or notifications. */
-  commitResponseTerminal?: IMessageStore['commitLifecycleResponseTerminal'];
   /** Same failed-result/caller-wake transaction as normal execution; throws before clearing the ledger. */
   commitFailedResponse?: (response: StoredMessage, patch: LifecycleResponseTerminalPatch) => Promise<StoredMessage>;
 }
@@ -104,7 +102,7 @@ type DraftTerminalInput =
     });
 
 /** Only an online owner with a known completed turn and its exact stop proof can publish success. */
-export function settleOnlineWindowsResponseFromDraft(
+export function settleOnlineProviderResponseFromDraft(
   deps: ResponseDraftSettlementDeps,
   turn: TurnExecutionRecord,
 ): Promise<ResponseDraftSettlement> {
@@ -134,7 +132,7 @@ export function settleResponseFromDraft(
 async function settleDraftTerminal(
   deps: ResponseDraftSettlementDeps,
   input: DraftTerminalInput,
-  onlineWindows = false,
+  onlineProvider = false,
 ): Promise<ResponseDraftSettlement> {
   const response = await deps.messageStore.getByIdempotencyKey(
     input.userId,
@@ -181,7 +179,7 @@ async function settleDraftTerminal(
     settled.message = recovered.message;
   }
   await settleLifecycleResponseInputs(deps.messageStore, settled.message, settled.message.id);
-  if (!onlineWindows || settled.kind === 'committed') deps.emit?.(input.userId, settled.message);
+  if (!onlineProvider || settled.kind === 'committed') deps.emit?.(input.userId, settled.message);
   await deps.draftStore?.delete(input.userId, input.threadId, input.invocationId);
   await deps.turnStore?.markResponseSettled?.(input.invocationId, {
     kind: 'message',
@@ -293,17 +291,19 @@ async function commitFromDraft(
     input.reason === 'process_restart' &&
     triggerId &&
     isContinuationMessage(await deps.messageStore.getById(triggerId));
+  const terminalInput: DraftTerminalInput =
+    input.status === 'completed' && disposition !== 'publish'
+      ? { ...input, status: 'interrupted', reason: 'route_output_commit_unconfirmed' }
+      : repeatRestart
+        ? { ...input, reason: RESTART_SHUTDOWN_REPEAT_TERMINAL_REASON }
+        : input;
   const patch =
     disposition === 'reject'
       ? rejectedOutputPatch(response, input)
       : terminalPatchFromDraft(
           response,
           disposition === 'publish' ? await readDraft(deps, input) : undefined,
-          input.status === 'completed' && disposition !== 'publish'
-            ? { ...input, status: 'interrupted', reason: 'route_output_commit_unconfirmed' }
-            : repeatRestart
-              ? { ...input, reason: RESTART_SHUTDOWN_REPEAT_TERMINAL_REASON }
-              : input,
+          terminalInput,
         );
   const result = await commitFailedTerminal(deps, response, patch);
   if (result.kind === 'applied' || result.kind === 'replayed') return { kind: 'committed', message: result.message };
@@ -335,8 +335,6 @@ async function commitFailedTerminal(
     ) {
       throw new Error('failed response settlement requires the caller-wake transaction');
     }
-  } else if (deps.commitResponseTerminal) {
-    return deps.commitResponseTerminal(response.id, patch);
   }
   return deps.messageStore.commitLifecycleResponseTerminal(response.id, patch);
 }

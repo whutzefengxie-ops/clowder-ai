@@ -1,7 +1,6 @@
 import { createCatId } from '@cat-cafe/shared';
-import { pendingWindowsProviderStops } from '../../../utils/windows-provider-host.js';
 import { type InvocationDeps, invokeSingleCat } from '../../cats/services/agents/invocation/invoke-single-cat.js';
-import { pendingAcpStops } from '../../cats/services/agents/invocation/pending-acp-stops.js';
+import { pendingProviderStops } from '../../cats/services/agents/invocation/pending-provider-stops.js';
 import { toStoredToolEvent } from '../../cats/services/agents/routing/route-helpers.js';
 import {
   createScopedMemberRouting,
@@ -169,22 +168,17 @@ export function createMemberSessionRouter(deps: MemberRouterServices) {
           if (event.type === 'text') content += event.content ?? '';
           const tool = toStoredToolEvent(event, claim?.invocationId);
           if (tool) tools.push(tool);
-          const forwarded = { ...event, ...(claim ? { turnInvocationId: claim.invocationId } : {}) };
-          // The Queue's stop proof is keyed by event identity, so a spread must carry it explicitly.
-          if (claim && event.invocationId === claim.invocationId) {
-            const windowsStop = pendingWindowsProviderStops.get(event);
-            if (windowsStop?.invocationId === claim.invocationId) {
-              const originalClaim = claim;
-              pendingWindowsProviderStops.set(forwarded, {
-                ...windowsStop,
-                async settleMemberReceipt(responseMessageId) {
-                  if (responseMessageId !== originalClaim.responseMessageId) return;
-                  await executions.settle(originalClaim);
-                },
-              });
-            }
-            const acpStop = pendingAcpStops.get(event);
-            if (acpStop) pendingAcpStops.set(forwarded, acpStop);
+          const memberClaim = claim;
+          const forwarded = { ...event, ...(memberClaim ? { turnInvocationId: memberClaim.invocationId } : {}) };
+          const stop = pendingProviderStops.get(event);
+          if (memberClaim && stop?.invocationId === memberClaim.invocationId) {
+            pendingProviderStops.set(forwarded, {
+              ...stop,
+              settleMemberReceipt: async (responseMessageId) => {
+                if (responseMessageId !== memberClaim.responseMessageId) return;
+                await executions.settle(memberClaim);
+              },
+            });
           }
           yield forwarded;
         }

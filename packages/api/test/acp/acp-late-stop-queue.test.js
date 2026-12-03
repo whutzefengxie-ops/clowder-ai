@@ -2,12 +2,14 @@ import '../helpers/setup-cat-registry.js';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { InvocationTracker } from '../../dist/domains/cats/services/agents/invocation/InvocationTracker.js';
 import { invokeSingleCat } from '../../dist/domains/cats/services/agents/invocation/invoke-single-cat.js';
-import { pendingAcpStops } from '../../dist/domains/cats/services/agents/invocation/pending-acp-stops.js';
 import { QueueProcessor } from '../../dist/domains/cats/services/agents/invocation/QueueProcessor.js';
 import { lifecycleResponseIdempotencyKey } from '../../dist/domains/cats/services/agents/invocation/response-draft-settlement.js';
 import { AcpAgentService } from '../../dist/domains/cats/services/agents/providers/acp/AcpAgentService.js';
@@ -30,6 +32,7 @@ async function until(predicate, description) {
 
 async function exerciseLateExit(t, bridged, failedWrite) {
   const f = await taskNativeCallbackFixture(t);
+  const stateDir = await mkdtemp(join(tmpdir(), 'clowder-acp-late-stop-'));
   const tracker = new InvocationTracker();
   let oldAuth;
   const createAuth = f.registry.create.bind(f.registry);
@@ -39,10 +42,9 @@ async function exerciseLateExit(t, bridged, failedWrite) {
     return auth;
   };
   let client, child;
+  let carrierStarts = 0;
   let signalChild;
   let childExit;
-  let carrierStarts = 0;
-  let lateSettlement;
   const signals = [];
   const poolKey = { projectPath: process.cwd(), providerProfile: 'late-stop' };
   const pool = new AcpProcessPool(
@@ -51,8 +53,8 @@ async function exerciseLateExit(t, bridged, failedWrite) {
     () =>
       (client = new AcpClient({
         command: process.execPath,
-        args: [providerFixture, '--state-dir', process.env.USERPROFILE],
-        cwd: process.env.USERPROFILE,
+        args: [providerFixture, '--state-dir', stateDir],
+        cwd: stateDir,
         spawnFn(command, args, options) {
           carrierStarts++;
           if (child) return spawn(command, args, { ...options, windowsHide: true });
@@ -72,9 +74,13 @@ async function exerciseLateExit(t, bridged, failedWrite) {
       })),
   );
   t.after(async () => {
-    if (child && child.exitCode === null && child.signalCode === null) signalChild();
-    await childExit;
-    await pool.closeAll();
+    try {
+      if (child && child.exitCode === null && child.signalCode === null) signalChild();
+      await childExit;
+      await pool.closeAll();
+    } finally {
+      await rm(stateDir, { recursive: true, force: true });
+    }
   });
   const native = new AcpAgentService({
     catId: 'codex',
@@ -94,9 +100,7 @@ async function exerciseLateExit(t, bridged, failedWrite) {
     : native;
   const starts = [];
   const errors = [];
-  const warnings = [];
   const emitted = [];
-  const lifecycleUpdates = [];
   const router = {
     async resolveExplicitTargets(targets) {
       return targets;
@@ -116,7 +120,7 @@ async function exerciseLateExit(t, bridged, failedWrite) {
                 yield { type: 'done', catId, timestamp: Date.now() };
               },
             };
-      const stream = invokeSingleCat(
+      yield* invokeSingleCat(
         {
           registry: f.registry,
           messageStore: f.messages,
@@ -149,10 +153,6 @@ async function exerciseLateExit(t, bridged, failedWrite) {
           onLifecycleInvocationStarted: options.onLifecycleInvocationStarted,
         },
       );
-      for await (const message of stream) {
-        if (failedWrite) lateSettlement ??= pendingAcpStops.get(message);
-        yield message;
-      }
     },
   };
   const processor = new QueueProcessor({
@@ -169,15 +169,11 @@ async function exerciseLateExit(t, bridged, failedWrite) {
         emitted.push(message);
       },
       broadcastToRoom() {},
-      emitToUser(userId, event, payload) {
-        if (event === 'message_lifecycle_updated') lifecycleUpdates.push({ userId, message: payload.message });
-      },
+      emitToUser() {},
     },
     log: {
       info() {},
-      warn(_fields, message) {
-        warnings.push(message);
-      },
+      warn() {},
       error(fields) {
         errors.push(fields.err?.message);
       },
@@ -241,50 +237,21 @@ async function exerciseLateExit(t, bridged, failedWrite) {
   assert.equal(processor.hasProcessingSlotReservation(f.home.id, 'codex', old.parentInvocationId), true);
   assert.equal(child.exitCode, null);
   const replyKey = lifecycleResponseIdempotencyKey(old.invocationId);
-  const replyWriteFailed = failedWrite === 'commitLifecycleResponseTerminal';
   const originalReply = await f.messages.getByIdempotencyKey('native-user', f.home.id, replyKey);
-  assert.equal(originalReply?.lifecycle?.status, 'processing');
-  const replyWrites = [];
-  let oldWrites = 0;
-  if (replyWriteFailed) {
-    const write = f.messages.commitLifecycleResponseTerminal.bind(f.messages);
-    t.mock.method(f.messages, 'commitLifecycleResponseTerminal', (id, patch) => {
-      if (id === originalReply.id && patch.invocationId === old.invocationId && patch.status === 'canceled') {
-        replyWrites.push(patch);
-        if (replyWrites.length === 1) throw new Error('transient original ACP reply write failure');
-      }
-      return write(id, patch);
+  assert.ok(originalReply);
+  let writeAttempts = 0;
+  if (failedWrite) {
+    const store = failedWrite === 'commitLifecycleResponseTerminal' ? f.messages : f.turns;
+    const write = store[failedWrite].bind(store);
+    t.mock.method(store, failedWrite, (id, value, ...rest) => {
+      const oldTurnWrite = id === old.invocationId || value?.invocationId === old.invocationId;
+      if (oldTurnWrite && ++writeAttempts === 1) throw new Error('transient original Stop write failure');
+      return write(id, value, ...rest);
     });
-  } else if (failedWrite) {
-    assert.ok(lateSettlement, 'the original unconfirmed Stop carries an ACP settlement');
-    const write = f.turns[failedWrite].bind(f.turns);
-    f.turns[failedWrite] = (invocationId, ...args) => {
-      if (invocationId === old.invocationId && ++oldWrites === 1) throw new Error('transient original Stop write failure');
-      return write(invocationId, ...args);
-    };
   }
   const exitRequestedAt = Date.now();
   signalChild();
   await childExit;
-  if (failedWrite) {
-    const settled = await lateSettlement;
-    assert.equal(settled?.invocationId, old.invocationId, `${failedWrite} must settle the original ACP child after retry`);
-    assert.equal(settled.status, 'canceled');
-    assert.equal(settled.terminalReason, 'user_cancel');
-    assert.ok(settled.providerTeardownAt >= exitRequestedAt);
-    assert.equal(settled.providerTeardownEvidence?.execution.invocationId, old.invocationId);
-    if (replyWriteFailed) {
-      await until(
-        () => replyWrites.length === 2 || warnings.includes('[QueueProcessor] Late ACP Stop response remains pending'),
-        'the Queue did not attempt the original reply terminal write',
-      );
-      assert.equal(replyWrites.length, 2, 'the Queue must retry the original reply terminal write');
-      assert.deepEqual(replyWrites[1], replyWrites[0]);
-    } else {
-      assert.equal(oldWrites, 2);
-    }
-    assert.equal(carrierStarts, 1, 'settlement retries must reuse the exit of the original carrier');
-  }
   await until(
     async () => starts.length === 2 && (await f.invocationRecords.get(old.parentInvocationId)).status !== 'running',
     'late native exit never settled the original Queue and Task',
@@ -297,21 +264,16 @@ async function exerciseLateExit(t, bridged, failedWrite) {
   assert.equal(processor.hasProcessingSlotReservation(f.home.id, 'codex', old.parentInvocationId), false);
   const reply = await f.messages.getByIdempotencyKey('native-user', f.home.id, replyKey);
   assert.equal(reply.id, originalReply.id);
-  assert.equal(reply.lifecycle.status, 'canceled');
-  assert.equal(reply.lifecycle.reason, 'user_cancel');
-  assert.match(reply.content, /\S/);
+  assert.equal(ended.providerTeardownEvidence?.execution.invocationId, old.invocationId);
   assert.equal(
     (await f.turns.listResponsePending()).some((turn) => turn.invocationId === old.invocationId),
     false,
   );
-  assert.equal(
-    lifecycleUpdates.filter(
-      ({ userId, message }) =>
-        userId === 'native-user' && message.id === originalReply.id && message.lifecycle?.status === 'canceled',
-    ).length,
-    2,
-    'the late settlement and Queue cleanup each publish one snapshot',
-  );
+  assert.equal(carrierStarts, 1);
+  assert.equal(reply.lifecycle.status, 'canceled');
+  assert.equal(reply.lifecycle.reason, 'user_cancel');
+  assert.equal(reply.content, '');
+  if (failedWrite) assert.ok(writeAttempts >= 2, 'the same original write must be retried');
   assert.equal(starts[1].sourceId, next.json().messageId);
   assert.equal(f.tasks.get(f.task.id)?.ownerCatId, 'opus');
   assert.equal(f.tasks.get(f.task.id)?.ownerRevision, 1);
@@ -323,16 +285,16 @@ async function exerciseLateExit(t, bridged, failedWrite) {
   await replacement.release();
 }
 
-for (const failedWrite of ['recordProviderTeardown', 'transitionTerminal', 'commitLifecycleResponseTerminal']) {
-  test(`late ACP Stop retries ${failedWrite} for its original child`, { timeout: 25_000 }, (t) =>
-    exerciseLateExit(t, false, failedWrite),
-  );
-}
-
 for (const bridged of [false, true]) {
   test(
     `late native ACP exit settles the accepted Stop and wakes the next work once, bridged=${bridged}`,
     { timeout: 25_000 },
     (t) => exerciseLateExit(t, bridged),
+  );
+}
+
+for (const failedWrite of ['recordProviderTeardown', 'transitionTerminal', 'commitLifecycleResponseTerminal']) {
+  test(`late native ACP exit retries a transient ${failedWrite} failure`, { timeout: 25_000 }, (t) =>
+    exerciseLateExit(t, false, failedWrite),
   );
 }

@@ -29,7 +29,7 @@ import {
   NATIVE_AUTH_CONTINUATION_PROMPT,
   type NativeAuthContinuation,
 } from './native-auth-continuation.js';
-import { pendingAcpStops } from './pending-acp-stops.js';
+import { pendingProviderStops } from './pending-provider-stops.js';
 import { isContinuationMessage } from './restart-continuation/RestartContinuation.js';
 import { protectNativeProviderResult } from './secret-provider-result.js';
 import { HOST_CUT, HOST_SLEEP_TERMINAL_REASON, type HostCutKind } from './stop-reason-wording.js';
@@ -124,7 +124,6 @@ import { estimateTokens } from '../../../../../utils/token-counter.js';
 import {
   bindWindowsProviderHostScope,
   createWindowsProviderHostScope,
-  pendingWindowsProviderStops,
   type WindowsProviderHostScope,
   waitForWindowsProviderFinalization,
 } from '../../../../../utils/windows-provider-host.js';
@@ -2493,35 +2492,14 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
   let providerTeardownUnconfirmed = false;
   let reportUnconfirmedWindowsExit = false;
   let windowsStopNeedsResponseSettlement = false;
-  let windowsProviderStop: ReturnType<typeof pendingWindowsProviderStops.get>;
+  let pendingProviderStop: ReturnType<typeof pendingProviderStops.get>;
   // #1838: this turn's link to the API's kernel job; removed once its terminal and teardown are durable.
   let windowsHostScope: WindowsProviderHostScope | undefined;
   const lateAcpExits = new WeakMap<
     AsyncIterator<AgentMessage>,
     Parameters<NonNullable<AgentServiceOptions['onAcpCarrierLateExit']>>[0]
   >();
-  async function releaseStoppedProviderResources() {
-    if (deps.turnExecutionStore && ownsTurnExecution) {
-      if (ordinaryTaskExecutionId) {
-        await deps.ordinaryTaskHandoffs?.finish(ordinaryTaskExecutionId, invocationId).catch((err) => {
-          log.error({ invocationId, taskId: ordinaryTaskExecutionId, err }, 'Task execution release remains pending');
-        });
-      }
-      await deps.ordinaryTaskHandoffs?.finishInvocation({ userId, catId, threadId, invocationId }).catch((err) => {
-        log.error({ invocationId, err }, 'Created Task execution release remains pending');
-      });
-    }
-    // F118/#1329: release runtime resume custody before conversation policy custody.
-    for (const release of sessionMutexReleases.splice(0).reverse()) release();
-    if (openCodeRuntimeConfigPath) {
-      const openCodeRuntimeConfigDir = dirname(openCodeRuntimeConfigPath);
-      await rm(openCodeRuntimeConfigDir, { recursive: true, force: true }).catch((err) => {
-        log.warn({ invocationId, path: openCodeRuntimeConfigDir, err }, 'Failed to remove OpenCode runtime config dir');
-      });
-    }
-  }
-
-  let lateAcpSettlement: ReturnType<typeof pendingAcpStops.get>;
+  let lateAcpSettlement: Promise<TurnExecutionRecord | null> | undefined;
   const settleLateAcpCarrier = () => {
     if (lateAcpSettlement) return lateAcpSettlement;
     const turnStore = deps.turnExecutionStore;
@@ -2616,11 +2594,43 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
     };
     if (callerSignal?.reason === 'user_cancel' || callerSignal?.reason === 'cancel_all') {
       const settlement = settleLateAcpCarrier();
-      if (settlement) pendingAcpStops.set(message, settlement);
+      if (settlement) {
+        pendingProviderStop ??= {
+          invocationId,
+          confirmation: async () => (await settlement)?.providerTeardownAt,
+          settle: async () => (await settlement) ?? undefined,
+        };
+      }
     }
+    if (pendingProviderStop) pendingProviderStops.set(message, pendingProviderStop);
     return message;
   };
   let ordinaryTaskExecutionId: string | undefined;
+  const finishOrdinaryTasks = async () => {
+    if (ordinaryTaskExecutionId) {
+      try {
+        await deps.ordinaryTaskHandoffs?.finish(ordinaryTaskExecutionId, invocationId);
+      } catch (err) {
+        log.error({ invocationId, taskId: ordinaryTaskExecutionId, err }, 'Task execution release remains pending');
+      }
+    }
+    try {
+      await deps.ordinaryTaskHandoffs?.finishInvocation({ userId, catId, threadId, invocationId });
+    } catch (err) {
+      log.error({ invocationId, err }, 'Created Task execution release remains pending');
+    }
+  };
+  async function releaseStoppedProviderResources() {
+    if (deps.turnExecutionStore && ownsTurnExecution) await finishOrdinaryTasks();
+    // F118/#1329: release runtime resume custody before conversation policy custody.
+    for (const release of sessionMutexReleases.splice(0).reverse()) release();
+    if (openCodeRuntimeConfigPath) {
+      const openCodeRuntimeConfigDir = dirname(openCodeRuntimeConfigPath);
+      await rm(openCodeRuntimeConfigDir, { recursive: true, force: true }).catch((err) => {
+        log.warn({ invocationId, path: openCodeRuntimeConfigDir, err }, 'Failed to remove OpenCode runtime config dir');
+      });
+    }
+  }
   let presentationDelivery: { confirm(): Promise<AgentMessage[]>; release(reason: string): Promise<void> } | undefined;
   let currentPresentationAttempt: ProviderPresentationAttempt<InvocationPresentationReceipt> | undefined;
   let requestGenerationRecorder: ReturnType<typeof createRequestGenerationRecorder> | undefined;
@@ -7521,7 +7531,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
             result = await commitTerminal();
           }
           if (providerTeardownUnconfirmed && pendingVerification) {
-            windowsProviderStop = {
+            pendingProviderStop = {
               invocationId,
               confirmation: pendingVerification,
               settle: async (verifiedAt) => {
@@ -7668,8 +7678,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
     if (teardownFailure !== undefined) throw teardownFailure;
     if (reportUnconfirmedWindowsExit && providerTeardownUnconfirmed) {
       const status = unconfirmedTeardownMessage();
-      if (windowsStopNeedsResponseSettlement) status.content = '????????????';
-      if (windowsProviderStop) pendingWindowsProviderStops.set(status, windowsProviderStop);
+      if (windowsStopNeedsResponseSettlement) status.content = '正在收尾，等待结算本轮回复';
       yield status;
     }
   }

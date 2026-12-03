@@ -19,7 +19,6 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import type { TurnExecutionRecord } from '@cat-cafe/shared';
 import { type CliExecutionOwnerRef, resolveCatCafeDataRoot } from './cli-process-ownership.js';
 import { clearWindowsJobExecutionLink, recordWindowsJobExecutionLink } from './windows-job-execution-links.js';
 import { HELPER_TIMEOUT } from './windows-job-native.js';
@@ -48,18 +47,6 @@ const OUTPUT_GRACE_MS = 2_000;
 const finalizingProviders = new Map<
   string,
   { execution: CliExecutionOwnerRef; stopRequested: AbortController; acceptUnconfirmedStop?: () => boolean }
->();
-
-/** Non-wire handoff from the bounded invocation iterator to its Queue consumer. */
-export const pendingWindowsProviderStops = new WeakMap<
-  object,
-  {
-    invocationId: string;
-    confirmation: () => Promise<number | undefined>;
-    settle: (verifiedAt: number) => Promise<TurnExecutionRecord | undefined>;
-    /** Only the exact durable response can settle the controlled member's receipt. */
-    settleMemberReceipt?: (responseMessageId: string) => Promise<void>;
-  }
 >();
 
 export function isWindowsProviderFinalizing(execution: CliExecutionOwnerRef): boolean {

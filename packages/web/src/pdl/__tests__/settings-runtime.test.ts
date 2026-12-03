@@ -193,7 +193,7 @@ async function boot(
             ...port.data,
             project: { ...project, settings: { ...project.settings, ...inventory.owner.data } },
           };
-          return handled || undefined;
+          return handled;
         }
         const plugins = await get('/api/plugin-manager/plugins');
         const project = port.data.project as Record<string, object>;
@@ -442,6 +442,7 @@ it('publishes plugin receipts into the held snapshot during startup before the f
   try {
     expect(get).toHaveBeenCalledWith('/api/plugin-manager/plugins');
     expect(get).toHaveBeenCalledWith('/api/plugin-manager/pdl/startup.plugin/index', undefined);
+    expect(get.mock.calls.map(([endpoint]) => endpoint)).not.toContain('/api/plugin-manager/pdl');
     expect(w.eval('chatDataSnapshot.project.settings.plugins.plugins')).toEqual([plugin]);
     expect(w.eval('S.plugins["startup.plugin"]')).toEqual({ installed: true, on: true });
     expect(port.models).not.toHaveBeenCalled();
@@ -505,7 +506,13 @@ it('updates visible plugin metadata through the held settings push without a ful
 });
 
 it('skips three identical inventory redraws and redraws when a theme entry changes', async () => {
-  const plugin = { packageDigest: 'initial', pluginId: 'dev.inventory', displayName: 'Inventory test', artifact: 'installed', intent: 'enabled' };
+  const plugin = {
+    packageDigest: 'initial',
+    pluginId: 'dev.inventory',
+    displayName: 'Inventory test',
+    artifact: 'installed',
+    intent: 'enabled',
+  };
   const plugins = [plugin];
   let title = 'Initial entry';
   const { dom, w, get, errors } = await boot(plugins, undefined, () => ({
@@ -639,7 +646,8 @@ it.each([
     if (url === '/api/plugin-manager/plugins') {
       return Response.json({ plugins: [++lists === 1 ? plugin : disabled, healthy] });
     }
-    if (url === '/api/plugin-manager/pdl/race.healthy/index') return Response.json({ fragment: keptFragments[healthy.pluginId] });
+    if (url === '/api/plugin-manager/pdl/race.healthy/index')
+      return Response.json({ fragment: keptFragments[healthy.pluginId] });
     if (url === '/api/plugin-manager/pdl/race.toggle/index') {
       return ++manifests === 1 ? olderManifest.promise : Response.json({ fragment: null });
     }

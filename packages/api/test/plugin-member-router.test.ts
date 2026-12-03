@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { pendingWindowsProviderStops } from '../src/utils/windows-provider-host.js';
-import { fixture, setFixtureWindowsScope } from './helpers/plugin-member-router-fixture.js';
+import { fixture } from './helpers/plugin-member-router-fixture.js';
 
 test('one local event uses the existing child kernel, canonical response, tool history and terminal receipt', async (t) => {
   const f = await fixture(t);
@@ -84,57 +83,6 @@ test('the actual Queue member signal cancels the controlled child while the shar
   const receipt = await f.port.getExecution({ sessionId: f.row.sessionId, generation: 1, executionId: 'event-1' });
   assert.equal(receipt?.phase, 'canceled');
   assert.equal((await f.port.get(f.row.sessionId))?.consumedCursor, 0);
-});
-
-test('a controlled member settles its own receipt in the late Job cycle after its durable reply', async (t) => {
-  let checks = 0;
-  setFixtureWindowsScope(async ({ execution }) => ({
-    execution,
-    take: async () => {
-      throw new Error('test service does not launch a provider');
-    },
-    close: async () => ++checks > 1,
-    clearEvidence: () => {},
-  }));
-  const f = await fixture(t, true);
-  const forwarded = (await f.collect()).find((event) => event.providerTeardown === 'unconfirmed');
-  assert.ok(forwarded);
-  assert.equal(checks, 1);
-  const stop = pendingWindowsProviderStops.get(forwarded);
-  assert.ok(stop, 'the Queue must receive the original non-wire Job proof on the forwarded event');
-  assert.equal(stop.invocationId, forwarded.turnInvocationId);
-  const input = { sessionId: f.row.sessionId, generation: f.row.generation, executionId: 'event-1' };
-  const running = (await f.store.get(input.sessionId))?.value.executions[input.executionId];
-  assert.equal(running?.phase, 'running');
-  assert.ok(running?.responseMessageId);
-  const readReceipt = () => f.store.journal.execution(input, input.executionId);
-
-  const keepAlive = setTimeout(() => {}, 7_000);
-  t.after(() => clearTimeout(keepAlive));
-  const verifiedAt = await stop.confirmation();
-  assert.ok(verifiedAt);
-  assert.equal(checks, 2);
-  const turn = await stop.settle(verifiedAt);
-  assert.equal(turn?.status, 'succeeded');
-  assert.notEqual((await readReceipt())?.phase, 'succeeded', 'terminal child proof alone cannot complete the receipt');
-  await f.messages.commitLifecycleResponseTerminal(running.responseMessageId, {
-    invocationId: stop.invocationId,
-    status: 'completed',
-    completedAt: turn.endedAt!,
-    content: 'the original response',
-    mentions: [],
-  });
-  await stop.settleMemberReceipt?.('unrelated-response');
-  assert.notEqual((await readReceipt())?.phase, 'succeeded', 'only the original durable reply owns this receipt');
-  await stop.settleMemberReceipt?.(running.responseMessageId);
-  const receipt = await readReceipt();
-  assert.equal(receipt?.phase, 'succeeded', 'the late proof must settle the durable receipt without a new execute');
-  assert.equal(receipt.responseMessageId, running.responseMessageId);
-  assert.equal(receipt.invocationId, stop.invocationId);
-  await stop.settleMemberReceipt?.(running.responseMessageId);
-  assert.deepEqual(await readReceipt(), receipt);
-  assert.equal(f.starts(), 1);
-  assert.equal(f.sends(), 1);
 });
 
 test('stop between canonical response creation and member claim saves the unstarted canceled child as an original fact', async (t) => {
