@@ -19,7 +19,9 @@ import {
 type SessionOperation = 'describe' | 'openSession' | 'startTurn' | 'input' | 'cancel' | 'release';
 type HostOptions = NonNullable<OpenSessionInput['hostOptions']>;
 function projectNativeLaunch(catId: string, options: HostOptions | undefined) {
-  if (!options?.codexAccountLaunch && options?.executionPreferences?.clientId !== 'anthropic') return;
+  if (!options) return;
+  const clientId = options.executionPreferences?.clientId;
+  if (!options.codexAccountLaunch && clientId !== 'anthropic' && clientId !== 'opencode') return;
   return {
     catId,
     descriptor: options.codexAccountLaunch,
@@ -28,6 +30,9 @@ function projectNativeLaunch(catId: string, options: HostOptions | undefined) {
     credentialVersion: options.codexGatewayCredentialVersion,
     workingDirectory: options.workingDirectory,
     executionPreferences: options.executionPreferences,
+    ...(clientId === 'opencode' && options.callbackEnv?.CAT_CAFE_OC_INSTRUCTIONS_ONLY === '1'
+      ? { openCodeInstructionsConfig: options.callbackEnv.OPENCODE_CONFIG }
+      : {}),
     reasoningEffortOverride: options.reasoningEffortOverride,
     beforeProviderLaunch: options.beforeProviderLaunch,
     unsupportedFeatures: Boolean(

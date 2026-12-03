@@ -3285,13 +3285,15 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
 
     const catConfig = frozenExecutionBinding.catConfig;
     const provider = catConfig?.clientId;
-    const usesSavedOpenCodeAcp =
+    const usesSavedOpenCodePlugin =
       !isScopedMember &&
-      provider === 'opencode' &&
-      catConfig?.carrier === 'acp' &&
-      (catConfig.agentProvider === undefined
-        ? frozenExecutionBinding.registeredAcpLaunch?.config.agentProvider
-        : catConfig.agentProvider) === 'plugin:official.agent-opencode/opencode';
+      catConfig?.clientId === 'opencode' &&
+      ((catConfig.carrier === 'acp' &&
+        (catConfig.agentProvider === undefined
+          ? frozenExecutionBinding.registeredAcpLaunch?.config.agentProvider
+          : catConfig.agentProvider) === 'plugin:official.agent-opencode/opencode') ||
+        (catConfig.carrier === 'cli' &&
+          catConfig.agentProvider === 'plugin:local.agent-opencode-run-json-candidate/opencode-run-json'));
     let firstReplyNamingInstruction = '';
     const { workingDirectory, threadProjectPath } = frozenExecutionBinding.workspace;
     const hostExecutionBoundary = frozenExecutionBinding.hostExecutionBoundary;
@@ -3360,7 +3362,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
           }
         : {};
     const hasSessionWorkspaceBinding = 'workspaceFingerprint' in sessionWorkspaceBinding;
-    if (provider === 'opencode' && sessionId && (workingDirectory || usesSavedOpenCodeAcp)) {
+    if (provider === 'opencode' && sessionId && (workingDirectory || usesSavedOpenCodePlugin)) {
       const requestedSessionId = sessionId;
       const storedWorkspaceFingerprint = getStoredSessionWorkspaceFingerprint(activeSessionRecordForResume);
       const currentWorkspaceFingerprint = workingDirectory
@@ -3374,7 +3376,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
         const reason =
           storedWorkspaceFingerprint && currentWorkspaceFingerprint ? 'workspace_mismatch' : 'workspace_unknown';
         const imported = activeSessionRecordForResume?.externalImport?.cliSessionId === requestedSessionId;
-        if (imported || usesSavedOpenCodeAcp) {
+        if (imported || usesSavedOpenCodePlugin) {
           throw new Error(
             `Cannot resume the ${imported ? 'imported' : 'saved'} OpenCode session in a different or unknown workspace. Restore its original project and binding before retrying; no replacement session was created.`,
           );
@@ -4432,7 +4434,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
     const executionAccount = frozenExecutionBinding.executionAccount;
     const requiresImportedHistory =
       activeSessionRecordForResume?.externalImport?.cliSessionId === sessionId && Boolean(sessionId);
-    const exactResumeId = requiresImportedHistory || usesSavedOpenCodeAcp ? sessionId : undefined;
+    const exactResumeId = requiresImportedHistory || usesSavedOpenCodePlugin ? sessionId : undefined;
     const legacyAgyDataRoot =
       process.platform === 'win32' &&
       isAgyAcp &&

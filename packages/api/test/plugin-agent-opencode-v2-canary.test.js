@@ -1,0 +1,293 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { PassThrough } from 'node:stream';
+import { test } from 'node:test';
+import { readOpenCodeLocalSessions } from '../dist/domains/cats/services/session/import/OpenCodeLocalSessionIndex.js';
+import {
+  createOpenCodeV2CanaryTransport,
+  openCodeV2CanaryRoleRef,
+} from '../dist/domains/plugin/declared/agent-adapter-native/agent-adapter-opencode-v2-canary.js';
+import { bindWindowsProviderHostScope } from '../dist/utils/windows-provider-host.js';
+
+const pluginId = 'local.agent-opencode-run-json-candidate';
+const contributionId = 'opencode-run-json';
+const version = '0.1.0-alpha.1';
+const contractVersion = '0.4.0-candidate.2';
+const packageDigest = 'sha512-TL49D8APoD4fGpUW21dXrP37S9THNCbCikYNLnNm0nlrj6CU/jKAbnGNmbjv8eNXuPi7WfsGW35L6yQrk1hqYg==';
+const instance = { pluginId, packageDigest };
+const packageRecord = {
+  pluginId,
+  packageDigest,
+  version,
+  contractVersion,
+  manifest: { pluginId, version, contractVersion, runtime: { transport: 'builtin', entrypoint: 'src/index.mjs' } },
+  provenance: { kind: 'local-archive', packageName: '@clowder-ai/agent-opencode-run-json-candidate' },
+};
+const declaration = {
+  id: contributionId,
+  protocolVersion: 2,
+  operations: ['describe', 'detect', 'openSession', 'startTurn', 'cancel', 'release'],
+};
+const role = {
+  clientId: 'opencode',
+  carrier: 'cli',
+  agentProvider: openCodeV2CanaryRoleRef,
+  configurationSource: 'native_tool',
+  mcpSupport: false,
+};
+const invocationId = 'fixture-turn';
+const catId = 'fixture-cat';
+const model = 'qa/fixture';
+const nativeId = 'ses_realFixture1';
+const signal = new AbortController().signal;
+
+async function fixture() {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'opencv2-')));
+  const cwd = join(root, 'project');
+  const xdg = join(root, 'data');
+  const database = join(xdg, 'opencode', 'opencode.db');
+  const config = join(root, '.cat-cafe', 'oc-config-fixture-cat-fixture-turn', 'opencode.json');
+  await Promise.all([
+    mkdir(cwd),
+    mkdir(join(xdg, 'opencode'), { recursive: true }),
+    mkdir(dirname(config), { recursive: true }),
+  ]);
+  const instructions = join(dirname(config), 'system-prompt-l0.md');
+  await writeFile(instructions, 'Frozen QA role instructions.');
+  await writeFile(config, JSON.stringify({ instructions: [instructions, join(root, 'OPENCODE.md')] }));
+  const sqlite = new DatabaseSync(database);
+  sqlite.exec('CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_updated INTEGER, parent_id TEXT)');
+  sqlite.prepare('INSERT INTO session_v2 VALUES (?, ?, ?, NULL)').run(nativeId, cwd, 42);
+  sqlite.close();
+  const calls = [];
+  const probes = [];
+  const launches = [];
+  const prepared = [];
+  let currentRole = role;
+  let probe = { standalone: true, cacheable: true };
+  const env = { XDG_DATA_HOME: xdg };
+  const resolve = createOpenCodeV2CanaryTransport({
+    readEnvironment: () => env,
+    readRole: () => currentRole,
+    inspectResume: ({ sessionId, path }) => Promise.resolve(readOpenCodeLocalSessions(path, { sessionId })),
+    resolveExecutable: async () => 'C:/fixture/opencode.exe',
+    probe: async (...args) => {
+      probes.push(args);
+      return probe;
+    },
+  });
+  let request;
+  const transport = resolve({ instance, packageRecord }, declaration, async (action, params, _signal, grant) => {
+    calls.push({ action, params, grant });
+    if (action === 'openSession')
+      return {
+        ok: true,
+        binding: params.resume
+          ? { state: 'bound', nativeSessionId: params.resume.nativeSessionId }
+          : { state: 'pending_first_input' },
+      };
+    return grant.openProcess(request, signal);
+  });
+  const member = { sessionId: invocationId, instructions: 'QA role.', cwd, model };
+  const resumeParams = (id = nativeId) => ({ ...member, resume: { nativeSessionId: id, onUnavailable: 'fail' } });
+  const launch = {
+    catId,
+    durableSessionId: 'fixture-session',
+    projectRoot: root,
+    workingDirectory: cwd,
+    executionPreferences: { clientId: 'opencode', model },
+    openCodeInstructionsConfig: config,
+    beforeProviderLaunch: async (input) => {
+      prepared.push(input);
+    },
+  };
+  const openContext = (id) => ({
+    action: 'openSession',
+    invocationId,
+    cwd,
+    ...(id ? { requestedNativeSessionId: id } : {}),
+    nativeLaunch: launch,
+  });
+  const turnContext = { action: 'startTurn', invocationId, cwd, nativeLaunch: launch };
+  const turnParams = { sessionId: invocationId, invocationId, prompt: '--literal prompt' };
+  const job = {
+    execution: { invocationId, catId },
+    async take() {
+      return {
+        launch(plan) {
+          launches.push(plan);
+          return Object.assign(new EventEmitter(), {
+            stdin: new PassThrough(),
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+          });
+        },
+      };
+    },
+  };
+  const spawnTurn = async (args) => {
+    request = { hostSessionId: invocationId, args };
+    return (
+      await bindWindowsProviderHostScope(async function* () {
+        yield await transport('startTurn', turnParams, signal, turnContext);
+      }, job).next()
+    ).value;
+  };
+  const args = ['run', '--standalone', '--session', nativeId, '-m', model, '--format', 'json', '--', turnParams.prompt];
+  return {
+    root,
+    cwd,
+    config,
+    database,
+    resolve,
+    transport,
+    calls,
+    probes,
+    launches,
+    prepared,
+    env,
+    member,
+    resumeParams,
+    openContext,
+    turnContext,
+    turnParams,
+    spawnTurn,
+    args,
+    setProbe: (value) => {
+      probe = value;
+    },
+    setRole: (value) => {
+      currentRole = value;
+    },
+  };
+}
+
+test('only the exact admitted OpenCode V2 archive and manifest resolve', { skip: process.platform !== 'win32' }, () => {
+  const resolve = createOpenCodeV2CanaryTransport();
+  const invoke = async () => assert.fail('admission does not invoke a module');
+  const accepted = resolve({ instance, packageRecord }, declaration, invoke);
+  assert.equal(accepted.sessionLifetime, 'turn');
+  assert.equal(accepted.windowsProviderHosts, true);
+  assert.equal(
+    resolve({ instance, packageRecord: { ...packageRecord, packageDigest: 'sha512-wrong' } }, declaration, invoke),
+    undefined,
+  );
+  assert.equal(
+    resolve(
+      {
+        instance,
+        packageRecord: {
+          ...packageRecord,
+          manifest: { ...packageRecord.manifest, runtime: { transport: 'builtin', entrypoint: 'other.mjs' } },
+        },
+      },
+      declaration,
+      invoke,
+    ),
+    undefined,
+  );
+  assert.equal(
+    resolve({ instance, packageRecord }, { ...declaration, operations: [...declaration.operations, 'input'] }, invoke),
+    undefined,
+  );
+});
+
+test(
+  'strict resume inspects the exact XDG database read-only before any Worker or Windows Job',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const f = await fixture();
+    const before = await readFile(f.database);
+    const missing = 'ses_missing';
+    assert.equal(
+      (await f.transport('openSession', f.resumeParams(missing), signal, f.openContext(missing))).code,
+      'resume_unavailable',
+    );
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.probes, []);
+    assert.deepEqual(f.launches, []);
+    const otherCwd = join(f.root, 'other');
+    await mkdir(otherCwd);
+    const context = f.openContext(nativeId);
+    context.cwd = otherCwd;
+    context.nativeLaunch = { ...context.nativeLaunch, workingDirectory: otherCwd };
+    assert.equal(
+      (await f.transport('openSession', { ...f.resumeParams(), cwd: otherCwd }, signal, context)).code,
+      'resume_unavailable',
+    );
+    assert.deepEqual(f.calls, []);
+    assert.equal(
+      (await f.transport('openSession', f.resumeParams(), signal, f.openContext(nativeId))).binding.nativeSessionId,
+      nativeId,
+    );
+    assert.deepEqual(
+      f.calls.map(({ action, grant }) => [action, grant]),
+      [['openSession', undefined]],
+    );
+    assert.deepEqual(await readFile(f.database), before);
+  },
+);
+
+test(
+  'launches the exact standalone arguments through the matching invocation Job',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const f = await fixture();
+    await f.transport('openSession', f.resumeParams(), signal, f.openContext(nativeId));
+    await f.spawnTurn(f.args);
+    assert.equal(f.probes.length, 1);
+    assert.equal(f.launches.length, 1);
+    assert.deepEqual(f.launches[0].args, f.args);
+    assert.equal(f.launches[0].cwd, f.cwd);
+    assert.equal(f.launches[0].env.OPENCODE_CONFIG, f.config);
+    assert.equal(f.launches[0].env.XDG_DATA_HOME, f.env.XDG_DATA_HOME);
+    assert.deepEqual(f.prepared[0].nativeInstructions, [
+      { body: 'Frozen QA role instructions.', injectionDecision: 'runtime_config_instruction' },
+    ]);
+  },
+);
+
+test(
+  'ambiguous storage and an unverified role config cannot reach the candidate process',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const ambiguous = await fixture();
+    ambiguous.env.OPENCODE_DB = 'alternate.db';
+    await assert.rejects(
+      ambiguous.transport('openSession', ambiguous.resumeParams(), signal, ambiguous.openContext(nativeId)),
+      /data authority is ambiguous/,
+    );
+    assert.deepEqual(ambiguous.calls, []);
+    const invalid = await fixture();
+    await invalid.transport('openSession', invalid.resumeParams(), signal, invalid.openContext(nativeId));
+    await writeFile(invalid.config, JSON.stringify({ instructions: [] }));
+    await assert.rejects(invalid.spawnTurn(invalid.args), /role instructions differ/);
+    assert.deepEqual(invalid.probes, []);
+    assert.deepEqual(invalid.launches, []);
+  },
+);
+
+test(
+  'forged argv, changed roles and incompatible probe semantics fail before native launch',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const invalidArgv = await fixture();
+    await invalidArgv.transport('openSession', invalidArgv.resumeParams(), signal, invalidArgv.openContext(nativeId));
+    await assert.rejects(invalidArgv.spawnTurn(['run', '--server', 'elsewhere', '--', 'hello']), /argument.*grant/i);
+    assert.deepEqual(invalidArgv.launches, []);
+    const unsupported = await fixture();
+    await unsupported.transport('openSession', unsupported.resumeParams(), signal, unsupported.openContext(nativeId));
+    unsupported.setProbe({ standalone: true, approvalFlag: '--auto' });
+    await assert.rejects(unsupported.spawnTurn(unsupported.args), /capability.*match/i);
+    assert.deepEqual(unsupported.launches, []);
+    const disabled = await fixture();
+    await disabled.transport('openSession', disabled.resumeParams(), signal, disabled.openContext(nativeId));
+    disabled.setRole(undefined);
+    await assert.rejects(disabled.spawnTurn(disabled.args), /active OpenCode canary/i);
+    assert.deepEqual(disabled.launches, []);
+  },
+);
