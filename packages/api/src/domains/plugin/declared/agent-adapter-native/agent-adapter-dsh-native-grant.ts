@@ -212,7 +212,19 @@ async function createDesktopClient(
     signal.throwIfAborted();
     await client.initialize();
     signal.throwIfAborted();
-    return { client, cwd };
+    const configurationScope = createHash('sha256')
+      .update(
+        JSON.stringify([
+          'dsh-acp-v1',
+          launch.catId,
+          await realpath(home),
+          cwd,
+          compatibility.desktopVersion,
+          binding.patchText,
+        ]),
+      )
+      .digest('hex');
+    return { client, cwd, configurationScope };
   } catch (error) {
     await client?.close().catch(() => {});
     throw error;
@@ -277,6 +289,18 @@ export const grantAgentAdapterDshDesktop: AgentAdapterRuntimeGrant = (request) =
   if (!state) return;
   const { acp, launches } = state;
   const packageRoot = request.packageRoot;
+  const requireTurn = (hostSessionId: string) => {
+    const launch = launches.get(key);
+    if (
+      action !== 'startTurn' ||
+      !launch ||
+      hostSessionId !== scope.sessionId ||
+      launch.cwd !== scope.cwd ||
+      !isDeepStrictEqual(launch.saved, scope.hostOptions?.registeredAcpLaunch)
+    )
+      throw new Error('DSH ACP turn is outside the Host grant');
+    return launch;
+  };
   return {
     acp: {
       async open(input, signal) {
@@ -301,17 +325,21 @@ export const grantAgentAdapterDshDesktop: AgentAdapterRuntimeGrant = (request) =
           if (!opened) launches.delete(key);
         }
       },
+      ...(action === 'startTurn'
+        ? {
+            readConfiguration(hostSessionId: string, signal: AbortSignal) {
+              requireTurn(hostSessionId);
+              return acp.readConfiguration(key, signal);
+            },
+            setConfiguration(input: { hostSessionId: string; configId: string; value: string }, signal: AbortSignal) {
+              requireTurn(input.hostSessionId);
+              return acp.setConfiguration({ ...input, hostSessionId: key }, signal);
+            },
+          }
+        : {}),
       async prompt(input, signal) {
-        const launch = launches.get(key);
-        if (
-          action !== 'startTurn' ||
-          !launch ||
-          input.hostSessionId !== scope.sessionId ||
-          input.prompt !== scope.prompt ||
-          launch.cwd !== scope.cwd ||
-          !isDeepStrictEqual(launch.saved, scope.hostOptions?.registeredAcpLaunch)
-        )
-          throw new Error('DSH ACP turn is outside the Host grant');
+        const launch = requireTurn(input.hostSessionId);
+        if (input.prompt !== scope.prompt) throw new Error('DSH ACP turn is outside the Host grant');
         await scope.hostOptions?.beforeProviderLaunch?.({
           v: 1,
           message: { body: input.prompt },

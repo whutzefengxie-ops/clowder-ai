@@ -1,6 +1,12 @@
 import type { AcpSessionUpdate, AcpStopReason } from './acp.js';
 import type { AgentAdapterDetection } from './adapter-declaration.js';
 
+interface AgentAdapterAcpConfiguration {
+  nativeSessionId: string;
+  preferenceScope: string;
+  configOptions?: unknown;
+}
+
 interface AgentAdapterAcpRuntime {
   open(
     input: {
@@ -21,6 +27,11 @@ interface AgentAdapterAcpRuntime {
       | { kind: 'terminal'; stopReason: AcpStopReason; finalResponse: boolean }
     >
   >;
+  readConfiguration?(hostSessionId: string, signal: AbortSignal): Promise<AgentAdapterAcpConfiguration>;
+  setConfiguration?(
+    input: { hostSessionId: string; configId: string; value: string },
+    signal: AbortSignal,
+  ): Promise<AgentAdapterAcpConfiguration>;
   cancel(hostSessionId: string): Promise<boolean>;
   release(hostSessionId: string): Promise<void>;
 }

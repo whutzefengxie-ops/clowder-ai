@@ -74,6 +74,10 @@ const approvedLocalArchiveOwners = new Map([
     officialDshClient.pluginId,
   ],
   [
+    'sha512-i5m/uoXoMQneEPicy3SCHNMROmYfZFFqMv8/I+ZrV2kwZGRArXKb79vGGi5M/uEoq63xAq+YfhfPjpu43b6RnA==',
+    officialDshClient.pluginId,
+  ],
+  [
     'sha512-uD2JX/MlKolXQ2EhcuF7Ul05zfXNgju57a5po6EKWGDxYSEHpI/Y5jpFvlv9AKIx6CDTnxQbqiGVXou6vrmRYQ==',
     'official.agent-claude-code',
   ],

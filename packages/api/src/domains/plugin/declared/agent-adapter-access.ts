@@ -122,6 +122,15 @@ export function createAgentAdapterAccess(
       ...(options?.account === undefined ? {} : { account: options.account }),
       ...(options?.hostSession === undefined ? {} : { hostSession: options.hostSession }),
     });
+    const hostOptions = options?.hostSession?.hostOptions;
+    const saved = hostOptions?.executionPreferences;
+    const params =
+      action === 'startTurn' &&
+      nativeRuntime?.acp?.readConfiguration &&
+      nativeRuntime.acp.setConfiguration &&
+      saved?.configurationSource === 'native_tool'
+        ? { ...input, preferences: { model: saved.model, effort: hostOptions?.reasoningEffortOverride ?? saved.effort } }
+        : input;
     const deadline = new AbortController();
     const signals = [active.lifetime, deadline.signal];
     if (options?.signal) signals.push(options.signal);
@@ -137,7 +146,7 @@ export function createAgentAdapterAccess(
     );
     timer.unref();
     const response = await Promise.race([
-      runtime.invoke(active.instance.pluginInstanceId, action, input, {
+      runtime.invoke(active.instance.pluginInstanceId, action, params, {
         signal,
         ...(nativeRuntime ? { nativeRuntime } : {}),
       }),
