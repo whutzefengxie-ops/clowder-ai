@@ -11,12 +11,14 @@ import {
   resolveByAccountRef,
   validateRuntimeProviderBinding,
 } from '../../../../config/account-resolver.js';
+import { resolveAccountStoreTopology } from '../../../../config/account-store-topology.js';
 import { isCatAvailable } from '../../../../config/cat-config-loader.js';
 import { claudeExecutionAccountSnapshot } from '../../../../config/claude-token-account.js';
 import { areWin32DirectoriesAclPrivate, hardenWin32PrivateDirectoryAcl } from '../../../../config/win32-fs-security.js';
 import { resolveCatCafeDataRoot } from '../../../../utils/cli-process-ownership.js';
 import { resolveCliCommand } from '../../../../utils/cli-resolve.js';
 import { resolveCmdShimScript } from '../../../../utils/cli-spawn-win.js';
+import { isPathUnderRoots } from '../../../../utils/project-path.js';
 import {
   prepareWindowsProviderHost,
   type WindowsProviderHost,
@@ -131,6 +133,27 @@ function assertClaudeV2Role(scope: ClaudeV2ProcessScope, { role, available }: Cu
 export function allowsClaudeV2NativeRead(catId: string): boolean {
   const role = catRegistry.tryGet(catId)?.config;
   return role?.executionApproval === 'auto' && role.mcpSupport === false;
+}
+
+export async function isClaudeV2ReadWorkspaceSeparated({
+  cwd,
+  projectRoot,
+}: Pick<ClaudeV2ProcessScope, 'cwd' | 'projectRoot'>) {
+  const workspace = await realpath(cwd);
+  const { primaryRoot, legacyRoot } = resolveAccountStoreTopology(projectRoot);
+  const roots = [join(primaryRoot, '.cat-cafe'), resolveCatCafeDataRoot()];
+  if (legacyRoot) roots.push(join(legacyRoot, '.cat-cafe'));
+  const physicalRoots = await Promise.all(
+    roots.map((root) =>
+      realpath(root).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return root;
+        throw error;
+      }),
+    ),
+  );
+  return ![...roots, ...physicalRoots].some(
+    (root) => isPathUnderRoots(root, [workspace]) || isPathUnderRoots(workspace, [root]),
+  );
 }
 
 function currentClaudeV2Role(scope: ClaudeV2ProcessScope): CurrentClaudeRole {
@@ -395,6 +418,8 @@ export function createClaudeV2OpenProcess(scope: ClaudeV2ProcessScope): OpenProc
     const home = await privateSessionHome(scope, cwd);
     const host = await job.take();
     if ((await realpath(scope.cwd)) !== cwd) rejected('physical workspace changed');
+    if (scope.nativeRead && !(await isClaudeV2ReadWorkspaceSeparated(scope).catch(() => false)))
+      rejected('workspace overlaps Host storage');
     const { args, gatewayEnv } = authorize();
     signal.throwIfAborted();
     const { SystemRoot, WINDIR, ComSpec, PATHEXT, PATH } = process.env;

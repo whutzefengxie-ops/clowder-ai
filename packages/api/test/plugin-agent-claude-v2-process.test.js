@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { claudeExecutionAccountSnapshot } from '../dist/config/claude-token-account.js';
 import {
   authorizeClaudeV2Process,
   claudeV2CanaryRoleRef,
   createClaudeV2OpenProcess,
+  isClaudeV2ReadWorkspaceSeparated,
 } from '../dist/domains/plugin/declared/agent-adapter-native/agent-adapter-claude-v2-process.js';
 
 const cwd = process.cwd();
@@ -169,4 +173,33 @@ test('native Read requires the current role to explicitly permit automatic execu
 
 test('the process callback cannot be minted without the current invocation Windows Job', () => {
   assert.throws(() => createClaudeV2OpenProcess(scope), /Windows invocation Job/);
+});
+
+test('native Read excludes workspaces overlapping Host accounts or runtime data', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'clowder-claude-read-boundary-'));
+  const oldConfig = process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT;
+  const oldData = process.env.CAT_CAFE_DATA_DIR;
+  const projectRoot = join(root, 'project');
+  const accountStore = join(projectRoot, '.cat-cafe');
+  const workspace = join(projectRoot, 'workspace');
+  const dataDir = join(root, 'data');
+  try {
+    await Promise.all([
+      mkdir(accountStore, { recursive: true }),
+      mkdir(workspace, { recursive: true }),
+      mkdir(dataDir),
+    ]);
+    process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT = projectRoot;
+    process.env.CAT_CAFE_DATA_DIR = dataDir;
+    assert.equal(await isClaudeV2ReadWorkspaceSeparated({ projectRoot, cwd: workspace }), true);
+    assert.equal(await isClaudeV2ReadWorkspaceSeparated({ projectRoot, cwd: projectRoot }), false);
+    assert.equal(await isClaudeV2ReadWorkspaceSeparated({ projectRoot, cwd: accountStore }), false);
+    assert.equal(await isClaudeV2ReadWorkspaceSeparated({ projectRoot, cwd: dataDir }), false);
+  } finally {
+    if (oldConfig === undefined) delete process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT;
+    else process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT = oldConfig;
+    if (oldData === undefined) delete process.env.CAT_CAFE_DATA_DIR;
+    else process.env.CAT_CAFE_DATA_DIR = oldData;
+    await rm(root, { recursive: true, force: true });
+  }
 });

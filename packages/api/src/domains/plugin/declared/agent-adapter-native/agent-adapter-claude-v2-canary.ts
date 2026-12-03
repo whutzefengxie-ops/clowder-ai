@@ -11,6 +11,7 @@ import {
   createClaudeV2OpenProcess,
   hasClaudeV2ResumeTranscript,
   inspectPinnedClaudeExecutable,
+  isClaudeV2ReadWorkspaceSeparated,
   withClaudeV2CatalogProcess,
 } from './agent-adapter-claude-v2-process.js';
 
@@ -118,7 +119,10 @@ async function startTurn(
   const prior = admitted.get(invocationId);
   if (!prior || prior.key !== scopeKey(scope) || params.invocationId !== invocationId)
     rejected('turn is not bound to the authorized session');
-  const nativeRead = supportsNativeRead && allowsClaudeV2NativeRead(scope.catId);
+  const nativeRead =
+    supportsNativeRead &&
+    allowsClaudeV2NativeRead(scope.catId) &&
+    (await isClaudeV2ReadWorkspaceSeparated(scope).catch(() => false));
   const openProcess = createClaudeV2OpenProcess({
     ...scope,
     nativeRead,
@@ -133,7 +137,7 @@ async function startTurn(
       provider: 'anthropic',
       carrier: 'agent_sdk',
       protocol: 'sdk-streaming-input',
-      toolExecutionPolicy: 'read_only',
+      ...(!nativeRead ? { toolExecutionPolicy: 'read_only' } : {}),
       model,
       reasoningEffort: effort,
     },
