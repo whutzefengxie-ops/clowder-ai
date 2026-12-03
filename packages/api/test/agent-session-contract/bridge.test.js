@@ -290,7 +290,10 @@ test('an open-bound native session carries its id on the terminal metadata', asy
   provider.binding = { state: 'bound', nativeSessionId: 'native-open' };
   provider.events = [turn('done', { outcome: 'completed' })];
   const messages = await collect(bridge.invoke('frozen', options()));
-  assert.deepEqual(messages.map((m) => m.type), ['done']);
+  assert.deepEqual(
+    messages.map((m) => m.type),
+    ['done'],
+  );
   assert.equal(messages[0].metadata.sessionId, 'native-open');
 });
 
@@ -333,38 +336,46 @@ test('a changed exact resume does not report the previous native ID until a bind
   assert.equal(provider.calls.open.length, 1);
 });
 
-test('abort during open turns a closed provider into a cancelled terminal', async () => {
+test('abort before dispatch opens no provider session', async () => {
   const { bridge, provider } = fixture();
-  const gate = deferred();
-  provider.openGate = gate;
-  provider.openError = new Error('ACP client closed');
   const controller = new AbortController();
   const run = collect(bridge.invoke('stop', options({ signal: controller.signal })));
   controller.abort();
-  gate.resolve();
-  const messages = await run;
   assert.deepEqual(
-    messages.map((m) => [m.type, m.errorCode]),
+    (await run).map(({ type, errorCode }) => [type, errorCode]),
     [['done', 'cancelled']],
   );
-  assert.equal(provider.calls.open.length, 1);
+  assert.equal(provider.calls.open.length, 0);
 });
 
-test('abort does not hide a non-cancel provider failure', async () => {
-  const { bridge, provider } = fixture();
-  const gate = deferred();
-  provider.openGate = gate;
-  provider.openError = new Error('permission denied');
-  const controller = new AbortController();
-  const run = collect(bridge.invoke('stop', options({ signal: controller.signal })));
-  controller.abort();
-  gate.resolve();
-  const messages = await run;
-  assert.deepEqual(
-    messages.map((m) => [m.type, m.errorCode]),
-    [['done', 'session_contract_failed']],
-  );
-});
+for (const [reason, outcome] of [
+  ['ACP client closed', 'cancelled'],
+  ['permission denied', 'session_contract_failed'],
+]) {
+  test('abort during open preserves terminal classification for ' + reason, async (t) => {
+    const { bridge, provider } = fixture();
+    const gate = deferred();
+    const entered = deferred();
+    provider.openGate = gate;
+    provider.openError = new Error(reason);
+    const open = provider.openSession.bind(provider);
+    t.mock.method(provider, 'openSession', (...args) => {
+      const pending = open(...args);
+      entered.resolve();
+      return pending;
+    });
+    const controller = new AbortController();
+    const run = collect(bridge.invoke('stop', options({ signal: controller.signal })));
+    await entered.promise;
+    controller.abort();
+    gate.resolve();
+    assert.deepEqual(
+      (await run).map(({ type, errorCode }) => [type, errorCode]),
+      [['done', outcome]],
+    );
+    assert.equal(provider.calls.open.length, 1);
+  });
+}
 
 test('simultaneous first calls share open; active turn is busy without second start', async () => {
   const { bridge, provider } = fixture();
