@@ -11,7 +11,7 @@ const digest = 'fixture-digest';
 const instance = { pluginId, packageDigest: digest };
 const packageRecord = { pluginId, packageDigest: digest, provenance: { kind: 'local-archive' } };
 const declaration = { protocolVersion: 2, id: 'claude-sdk' };
-const resolve = createClaudeV2CanaryTransport(digest);
+const resolve = createClaudeV2CanaryTransport([digest]);
 
 test('Claude SDK V2 accepts only the pinned local Windows adapter', () => {
   const invoke = async () => assert.fail('unapproved request reached the module');

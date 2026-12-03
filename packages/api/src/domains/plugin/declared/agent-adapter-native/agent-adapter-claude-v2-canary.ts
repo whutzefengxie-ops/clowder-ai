@@ -110,7 +110,7 @@ async function startTurn(
   params: Record<string, unknown>,
   signal: AbortSignal,
   context: AgentAdapterV2HostContext | undefined,
-  supportsNativeRead: boolean,
+  protectedHostPaths: readonly string[] | undefined,
 ) {
   if (context?.action !== 'startTurn' || typeof params.prompt !== 'string' || Object.hasOwn(params, 'nativeToolMode'))
     rejected('turn request is outside its invocation');
@@ -119,15 +119,15 @@ async function startTurn(
   const prior = admitted.get(invocationId);
   if (!prior || prior.key !== scopeKey(scope) || params.invocationId !== invocationId)
     rejected('turn is not bound to the authorized session');
-  const nativeRead =
-    supportsNativeRead &&
-    allowsClaudeV2NativeRead(scope.catId) &&
-    (await isClaudeV2ReadWorkspaceSeparated(scope).catch(() => false));
-  const openProcess = createClaudeV2OpenProcess({
-    ...scope,
-    nativeRead,
-    resumeNativeSessionId: prior.requestedNativeSessionId,
-  });
+  const nativeRead = Boolean(
+    protectedHostPaths &&
+      allowsClaudeV2NativeRead(scope.catId) &&
+      (await isClaudeV2ReadWorkspaceSeparated(scope, protectedHostPaths).catch(() => false)),
+  );
+  const openProcess = createClaudeV2OpenProcess(
+    { ...scope, nativeRead, resumeNativeSessionId: prior.requestedNativeSessionId },
+    protectedHostPaths,
+  );
   admitted.delete(invocationId);
   await beforeProviderLaunch?.({
     v: 1,
@@ -151,7 +151,10 @@ async function startTurn(
 }
 
 /** The package owns the SDK; the Host only vets the configured role and one native spawn. */
-export function createClaudeV2CanaryTransport(...archiveDigests: string[]): ResolveAgentAdapterV2Transport {
+export function createClaudeV2CanaryTransport(
+  archiveDigests: readonly string[],
+  protectedHostPaths: readonly string[] = [],
+): ResolveAgentAdapterV2Transport {
   return ({ instance, packageRecord }, declaration, invokeModule) => {
     if (
       process.platform !== 'win32' ||
@@ -182,7 +185,7 @@ export function createClaudeV2CanaryTransport(...archiveDigests: string[]): Reso
             params,
             signal,
             context,
-            instance.packageDigest === claudeV2NativeReadArchiveDigest,
+            instance.packageDigest === claudeV2NativeReadArchiveDigest ? protectedHostPaths : undefined,
           );
         case 'input':
           if (Array.isArray(params.images) && params.images.length)

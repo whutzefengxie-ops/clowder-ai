@@ -195,6 +195,10 @@ test('native Read excludes workspaces overlapping Host accounts or runtime data'
     assert.equal(await isClaudeV2ReadWorkspaceSeparated({ projectRoot, cwd: projectRoot }), false);
     assert.equal(await isClaudeV2ReadWorkspaceSeparated({ projectRoot, cwd: accountStore }), false);
     assert.equal(await isClaudeV2ReadWorkspaceSeparated({ projectRoot, cwd: dataDir }), false);
+    assert.equal(
+      await isClaudeV2ReadWorkspaceSeparated({ projectRoot, cwd: workspace }, [join(workspace, 'transcripts')]),
+      false,
+    );
   } finally {
     if (oldConfig === undefined) delete process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT;
     else process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT = oldConfig;

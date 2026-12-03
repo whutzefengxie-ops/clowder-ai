@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { createReadStream } from 'node:fs';
 import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { type CatConfig, catRegistry, type ExecutionAccountSnapshot } from '@cat-cafe/shared';
 import type { AgentAdapterNativeRuntime, AgentAdapterProcess } from '@clowder-ai/agent-contract';
 import {
@@ -135,13 +135,17 @@ export function allowsClaudeV2NativeRead(catId: string): boolean {
   return role?.executionApproval === 'auto' && role.mcpSupport === false;
 }
 
-export async function isClaudeV2ReadWorkspaceSeparated({
-  cwd,
-  projectRoot,
-}: Pick<ClaudeV2ProcessScope, 'cwd' | 'projectRoot'>) {
+export async function isClaudeV2ReadWorkspaceSeparated(
+  { cwd, projectRoot }: Pick<ClaudeV2ProcessScope, 'cwd' | 'projectRoot'>,
+  protectedHostPaths: readonly string[] = [],
+) {
   const workspace = await realpath(cwd);
   const { primaryRoot, legacyRoot } = resolveAccountStoreTopology(projectRoot);
-  const roots = [join(primaryRoot, '.cat-cafe'), resolveCatCafeDataRoot()];
+  const roots = [
+    join(primaryRoot, '.cat-cafe'),
+    resolveCatCafeDataRoot(),
+    ...protectedHostPaths.map((path) => resolve(path)),
+  ];
   if (legacyRoot) roots.push(join(legacyRoot, '.cat-cafe'));
   const physicalRoots = await Promise.all(
     roots.map((root) =>
@@ -401,7 +405,10 @@ export async function prepareClaudeV2ImportDestination(scope: ClaudeV2ProcessSco
 }
 
 /** Capture the exact invocation Job on the Host before entering the plugin Worker. */
-export function createClaudeV2OpenProcess(scope: ClaudeV2ProcessScope): OpenProcess {
+export function createClaudeV2OpenProcess(
+  scope: ClaudeV2ProcessScope,
+  protectedHostPaths: readonly string[] = [],
+): OpenProcess {
   const job = windowsProviderHostScopeFor(scope.invocationId);
   if (process.platform !== 'win32' || !job || job.execution.catId !== scope.catId)
     rejected('Windows invocation Job is unavailable');
@@ -418,7 +425,7 @@ export function createClaudeV2OpenProcess(scope: ClaudeV2ProcessScope): OpenProc
     const home = await privateSessionHome(scope, cwd);
     const host = await job.take();
     if ((await realpath(scope.cwd)) !== cwd) rejected('physical workspace changed');
-    if (scope.nativeRead && !(await isClaudeV2ReadWorkspaceSeparated(scope).catch(() => false)))
+    if (scope.nativeRead && !(await isClaudeV2ReadWorkspaceSeparated(scope, protectedHostPaths).catch(() => false)))
       rejected('workspace overlaps Host storage');
     const { args, gatewayEnv } = authorize();
     signal.throwIfAborted();

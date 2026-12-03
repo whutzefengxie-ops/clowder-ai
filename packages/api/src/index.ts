@@ -5804,10 +5804,23 @@ async function initializeApi(
     import('./domains/plugin/declared/agent-adapter-native/agent-adapter-opencode-v2-canary.js'),
   ]);
   const resolveCodexV2Transport = codexV2.createCodexV2CanaryTransport();
+  const cliRawArchiveDir = resolve(process.env.CLI_RAW_ARCHIVE_DIR ?? './data/cli-raw-archive');
   const resolveClaudeV2Transport = claudeV2.createClaudeV2CanaryTransport(
-    'sha512-XJPSTnyDDEtLcdSkMgtWcVmb/haiS4urW2iwy4nE9HV0DAN6nHsYSkRHKL3ARLYk2nZPNu8k98ApNzK6vFgTdA==',
-    'sha512-cEaK6AtsX5jLbdq3CDcw6gd5464+Tai9unlk0l/5F88Cwcr97pOa47ZkeBzb92olJGCpWzHib7PKQk/g+KpcWQ==',
-    claudeV2.claudeV2NativeReadArchiveDigest,
+    [
+      'sha512-XJPSTnyDDEtLcdSkMgtWcVmb/haiS4urW2iwy4nE9HV0DAN6nHsYSkRHKL3ARLYk2nZPNu8k98ApNzK6vFgTdA==',
+      'sha512-cEaK6AtsX5jLbdq3CDcw6gd5464+Tai9unlk0l/5F88Cwcr97pOa47ZkeBzb92olJGCpWzHib7PKQk/g+KpcWQ==',
+      claudeV2.claudeV2NativeReadArchiveDigest,
+    ],
+    [
+      transcriptDataDir,
+      cliRawArchiveDir,
+      LOG_DIR_PATH,
+      resolve(process.env.AUDIT_LOG_DIR ?? './data/audit-logs'),
+      getDefaultUploadDir(process.env.UPLOAD_DIR),
+      evidenceDbPath,
+      memoryData.eventDbPath,
+      memoryData.globalDbPath,
+    ].filter((path): path is string => Boolean(path && path !== ':memory:')),
   );
   const resolveOpenCodeV2Transport = createOpenCodeV2CanaryTransport();
   const pluginRuntime = cloudConversations.createRuntime({
@@ -6109,7 +6122,7 @@ async function initializeApi(
             'global_knowledge.sqlite',
           ),
       ],
-      cliArchiveDir: resolve(process.env.CLI_RAW_ARCHIVE_DIR ?? './data/cli-raw-archive'),
+      cliArchiveDir: cliRawArchiveDir,
       tempDir: conversationStorageTempDir(),
     }),
     ...(threadStorageLifecycle ? { threadStorageLifecycle } : {}),
