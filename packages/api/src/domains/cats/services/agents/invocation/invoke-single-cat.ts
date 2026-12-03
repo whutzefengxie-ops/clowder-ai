@@ -3320,6 +3320,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
           sourceMessageId: originTriggerMessageId,
         }),
       };
+    let isReborn: boolean | undefined;
     if (threadStore) {
       const thread = frozenExecutionBinding.workspace.thread;
       if (thread) {
@@ -3342,7 +3343,6 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
         // Optional chaining: test mocks may omit isRebornSession (absent = false).
         // Best-effort: a transient Redis failure must not skip workspace resolution
         // below — wrap in its own try/catch, defaulting to non-reborn.
-        let isReborn = false;
         try {
           isReborn = threadStore.isRebornSession
             ? await preflightRace(
@@ -4003,6 +4003,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
       const record = activeSessionRecordForResume;
       if (
         contextEpochDecision.transition === 'unknown' &&
+        isReborn === false &&
         !sessionId &&
         isHomeSession(record) &&
         record.status === 'active' &&
@@ -4017,7 +4018,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
           'readManuallySealedPredecessor',
           signal,
         );
-        const previous = chain.findLast((item) => isHomeSession(item) && item.seq < record.seq);
+        const previous = chain.filter((item) => isHomeSession(item) && item.seq < record.seq).at(-1);
         replayManuallySealedHistory =
           previous?.status === 'sealed' && previous.sealReason === 'manual' && Boolean(previous.cliSessionId);
       }
