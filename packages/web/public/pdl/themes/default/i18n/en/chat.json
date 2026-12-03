@@ -1,4 +1,7 @@
 {
+  "home": {
+    "recentWorksPartial": "Recent works could not be confirmed. Browse All Works for more entries."
+  },
   "classify": {
     "viewProgress": "View classification progress",
     "background": "Generating suggestions. Closing the dialog keeps the analysis running. Return here to review.",

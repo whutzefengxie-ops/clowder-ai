@@ -2995,7 +2995,7 @@ export class RedisMessageStore {
   ): Promise<ThreadUnreadMessageProjection[]> {
     throwIfStoreReadAborted(options);
     await measure('visibilityMigrationMs', () =>
-      awaitStoreRead(this.ensureVisibilityMigratedBatch(cursors.map(({ threadId }) => threadId)), options),
+      this.ensureVisibilityMigratedBatch(cursors.map(({ threadId }) => threadId), options),
     );
     return projectRedisUnreadSummaries(this.redis, cursors, userId, options, measure);
   }
@@ -3181,13 +3181,28 @@ export class RedisMessageStore {
     );
   }
 
-  /** Batch form used by Sidebar unread projection to preserve its O(1) round trips. */
-  private async ensureVisibilityMigratedBatch(threadIds: readonly string[]): Promise<void> {
+  /** Use the backfill script's durable completion markers to avoid running it for warm threads. */
+  private async ensureVisibilityMigratedBatch(threadIds: readonly string[], options?: StoreReadOptions): Promise<void> {
     const uniqueThreadIds = [...new Set(threadIds)];
     if (uniqueThreadIds.length === 0) return;
 
-    const pipeline = this.redis.pipeline();
+    const markerRead = this.redis.pipeline();
     for (const threadId of uniqueThreadIds) {
+      markerRead.hmget(MessageKeys.threadVisibilityMeta(threadId), 'migrated', 'terminalResponseRepair');
+    }
+    const markers = await awaitStoreRead(markerRead.exec(), options);
+    throwIfStoreReadAborted(options);
+    if (!markers) throw new Error('Visibility migration marker pipeline returned no results');
+    const pending = uniqueThreadIds.filter((_, index) => {
+      const [error, values] = markers[index]!;
+      if (error) throw error;
+      const [migrated, terminalRepair] = values as [string | null, string | null];
+      return migrated === null || terminalRepair === null;
+    });
+    if (pending.length === 0) return;
+
+    const pipeline = this.redis.pipeline();
+    for (const threadId of pending) {
       pipeline.eval(
         ENSURE_VISIBILITY_MIGRATED_LUA,
         1,
@@ -3197,7 +3212,7 @@ export class RedisMessageStore {
         String(MAX_BACKFILL_MEMBERS),
       );
     }
-    const results = await pipeline.exec();
+    const results = await awaitStoreRead(pipeline.exec(), options);
     if (!results) throw new Error('Visibility migration pipeline returned no results');
     for (const [error] of results) {
       if (error) throw error;

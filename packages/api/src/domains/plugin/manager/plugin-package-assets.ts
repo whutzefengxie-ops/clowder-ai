@@ -19,6 +19,7 @@ import {
   inventoryIdentity,
   objectIcon,
   pluginIconAsset,
+  readStaticPackageConsole,
   readVerifiedConsole,
   readVerifiedIcon,
   readVerifiedReadme,
@@ -218,6 +219,11 @@ export class PluginManagerPackageAssetService
         progress.locate = { name, startedAt: now, completed };
       };
       const result = this.withConsoleLoadSlot(async () => {
+        if (this.options.packages.readInstalledConsoleFiles) {
+          advance('read');
+          const files = await this.options.packages.readInstalledConsoleFiles(packageDigest);
+          return readStaticPackageConsole(files, inventoryIdentity(installed));
+        }
         advance('locate');
         const located = await this.options.packages.resolveInstalledPackage(packageDigest, advanceLocate, (tree) => {
           progress.tree = tree;
