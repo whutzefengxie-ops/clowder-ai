@@ -732,7 +732,7 @@ export async function sessionChainRoutes(app: FastifyInstance, opts: SessionChai
       }
       if (!opts.inspectLocalSession) return reply.status(503).send({ error: 'Session inspection is unavailable' });
       try {
-        importMetadata = await opts.inspectLocalSession(catId, cliSessionId);
+        importMetadata = await opts.inspectLocalSession(catId, cliSessionId, { userId, threadId });
         if (importMetadata.sessionId !== cliSessionId || importMetadata.clientId !== member.clientId)
           throw new Error('Native session inspection returned a different identity');
         importMetadata = { ...importMetadata, firstPrompt: humanSessionFirstLine(importMetadata.firstPrompt) };
