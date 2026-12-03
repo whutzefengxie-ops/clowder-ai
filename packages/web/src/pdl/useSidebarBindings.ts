@@ -42,7 +42,7 @@ export function useSidebarBindings(data: ChatData, needed: boolean | number = fa
   const projection = useSidebarProjectionStore((s) => s.rows);
   const hasOlderThreads = useSidebarProjectionStore((s) => s.hasOlderThreads);
   const readState = useSidebarProjectionStore((s) => {
-    if (!s.hasCanonicalSnapshot) return s.readFailed && !s.refreshing ? 'error' : 'loading';
+    if (!s.hasCanonicalSnapshot) return s.readFailed ? 'error' : 'loading';
     if (s.refreshing) return 'refreshing';
     if (s.readFailed) return 'stale';
     return s.rows.length ? 'ready' : 'empty';
@@ -114,12 +114,13 @@ export function useSidebarBindings(data: ChatData, needed: boolean | number = fa
         recovering = false;
       });
     };
-    const recover = () => {
+    const recover = (confirmedHttpRecovery = false) => {
       if (recovering) return;
-      const { hasCanonicalSnapshot, refreshing, readFailed } = useSidebarProjectionStore.getState();
-      if (refreshing && (!hasCanonicalSnapshot || readFailed)) recoverAfterCurrent = true;
+      const { refreshing, readFailed } = useSidebarProjectionStore.getState();
+      if (refreshing && (readFailed || confirmedHttpRecovery)) recoverAfterCurrent = true;
       else if (readFailed && !refreshing) retry();
     };
+    const recoverHttp = () => recover(true);
     recoverRead.current = recover;
     const releaseRead = useSidebarProjectionStore.subscribe((state, previous) => {
       if (!recoverAfterCurrent || state.refreshing || !previous.refreshing) return;
@@ -168,7 +169,7 @@ export function useSidebarBindings(data: ChatData, needed: boolean | number = fa
     window.addEventListener('focus', refreshForeground);
     window.addEventListener(THREAD_ATTENTION_INVALIDATED, refresh);
     recoveryEvents.forEach((event) => window.addEventListener(event, recoverVisible));
-    window.addEventListener(API_HTTP_RECOVERED, recover);
+    window.addEventListener(API_HTTP_RECOVERED, recoverHttp);
     document.addEventListener('visibilitychange', visible);
     const releaseIdentity = apiSessionIdentity.subscribe(() => {
       ++sequence.current;
@@ -188,7 +189,7 @@ export function useSidebarBindings(data: ChatData, needed: boolean | number = fa
       releaseRead();
       window.removeEventListener(THREAD_ATTENTION_INVALIDATED, refresh);
       recoveryEvents.forEach((event) => window.removeEventListener(event, recoverVisible));
-      window.removeEventListener(API_HTTP_RECOVERED, recover);
+      window.removeEventListener(API_HTTP_RECOVERED, recoverHttp);
       window.removeEventListener('cat-cafe:proposal-updated', approved);
       document.removeEventListener('visibilitychange', visible);
       releaseIdentity();
