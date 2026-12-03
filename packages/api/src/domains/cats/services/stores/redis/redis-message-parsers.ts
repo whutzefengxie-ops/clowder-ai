@@ -274,6 +274,7 @@ type ExtraCarrierPersistence = ExtraCarrierPersistenceClassification<{
   watcher: 'parsed';
   cloudBridgeReturn: 'parsed';
   taskHandoff: 'parsed';
+  taskHandoffStopAcceptedAt: 'parsed';
   taskHandoffInvalid: 'derived';
   taskHandoffWithdrawn: 'parsed';
   taskManualRecovery: 'parsed';
@@ -573,6 +574,10 @@ export function safeParseExtra(raw: string | undefined): StoredMessage['extra'] 
       const handoff = ordinaryTaskHandoffRequestSchema.safeParse(parsed.taskHandoff);
       if (handoff.success && parsed.taskHandoffInvalid === undefined) result.taskHandoff = handoff.data;
       else result.taskHandoffInvalid = true;
+      hasField = true;
+    }
+    if (Number.isSafeInteger(parsed.taskHandoffStopAcceptedAt) && parsed.taskHandoffStopAcceptedAt >= 0) {
+      result.taskHandoffStopAcceptedAt = parsed.taskHandoffStopAcceptedAt;
       hasField = true;
     }
     // Legacy receipts remain readable after plugin migration, never executable invocation/delegation carriers.
