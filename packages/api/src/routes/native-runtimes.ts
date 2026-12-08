@@ -9,28 +9,70 @@ import {
 } from '@cat-cafe/shared';
 import { isDshLauncher } from '@cat-cafe/shared/dsh-launcher';
 import type { AgentAccessDetectionContext } from '@clowder-ai/agent-contract';
-import { parse } from 'smol-toml';
 import { AGY_NATIVE_KNOWN_MODELS } from '../config/agy-gemini-models.js';
 import { getRegisteredAcpConfig } from '../config/cat-config-loader.js';
+import { readCodexAccountIdentity } from '../config/codex-account-identity.js';
+import { readCodexLaunchProjection } from '../config/codex-launch-config.js';
+import { assertNoWindowsCodexManagedPolicies } from '../config/codex-managed-support.js';
+import { nativeCodexProviderReadiness } from '../config/codex-native-provider-admission.js';
+import { captureCodexOrdinaryNativeProfile } from '../config/native-accounts/codex-ordinary-native-profile.js';
 import { resolveCliCommand } from '../utils/cli-resolve.js';
 import { resolveDshSetupLaunch } from './dsh-setup-launch.js';
 import { discoverAdditionalRuntimes } from './native-additional-runtimes.js';
+import { readNativeClaudeConfiguration } from './native-claude-api-config.js';
 import { discoverDshRuntimes } from './native-dsh-discovery.js';
 import { dshLauncherProfileState } from './native-dsh-profile.js';
 import { nativeRuntimeReadiness } from './native-runtime-readiness.js';
 
-function text(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
-function metadata(path: string, toml = false): Record<string, unknown> {
+export function readNativeToolConfiguration(projectRoot: string) {
+  const home = process.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
+  let codex: ReturnType<typeof readNativeClaudeConfiguration> = {
+    hasCredentials: false,
+    model: undefined,
+    effort: undefined,
+  };
+  let cliReadiness: ReturnType<typeof nativeCodexProviderReadiness>;
   try {
-    const source = readFileSync(path, 'utf8');
-    const parsed: unknown = toml ? parse(source) : JSON.parse(source);
-    return parsed !== null && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+    const { config, requirements, model, effort } = readCodexLaunchProjection(home, projectRoot);
+    cliReadiness = nativeCodexProviderReadiness(config, requirements);
+    codex = { hasCredentials: cliReadiness === 'configured', model, effort };
   } catch {
-    return {};
+    // An unreadable launch configuration cannot establish local defaults.
   }
+  return [
+    {
+      id: 'codex',
+      label: 'Codex',
+      clientId: 'openai',
+      transport: 'app_server',
+      ...codex,
+      profileReadiness: new Map([
+        ['cli', () => cliReadiness],
+        [
+          'app_server',
+          () => {
+            try {
+              const profile = captureCodexOrdinaryNativeProfile(projectRoot, process.env);
+              assertNoWindowsCodexManagedPolicies(profile.credentialHome);
+              if (readCodexAccountIdentity(profile.credentialHome)) return 'configured' as const;
+            } catch {
+              // A local CLI provider does not establish an admissible App Server profile.
+            }
+            return 'login_required' as const;
+          },
+        ],
+      ]),
+    },
+    {
+      id: 'claude',
+      label: 'Claude Code',
+      clientId: 'anthropic',
+      transport: 'stream_json',
+      ...readNativeClaudeConfiguration(),
+    },
+  ] as const;
 }
+
 /** Display evidence only: reuse setup's existing package/argument/profile checks without launching. */
 function supportsDshSetup(command: string, args: string[], cwd: string): boolean {
   try {
@@ -51,22 +93,10 @@ async function scanNativeRuntimes(
   { projectRoot, members, omitDshDesktopOnboarding }: AgentAccessDetectionContext,
   commandFor = resolveCliCommand,
 ) {
-  const home = homedir();
-  const codex = metadata(join(process.env.CODEX_HOME || join(home, '.codex'), 'config.toml'), true);
-  const claude = metadata(join(process.env.CLAUDE_CONFIG_DIR || join(home, '.claude'), 'settings.json'));
-  const claudeEnv =
-    claude.env !== null && typeof claude.env === 'object' ? (claude.env as Record<string, unknown>) : {};
-  const builtins = (
-    [
-      ['codex', 'Codex', 'openai'],
-      ['claude', 'Claude Code', 'anthropic'],
-    ] as const
-  ).map(([id, label, clientId]) => {
+  const builtins = readNativeToolConfiguration(projectRoot).map(({ id, label, clientId, transport, model, effort }) => {
     const command = commandFor(id);
-    const configuredModel = text(id === 'codex' ? codex.model : (claudeEnv.ANTHROPIC_MODEL ?? claude.model));
-    const configuredEffort = text(
-      id === 'codex' ? codex.model_reasoning_effort : (claudeEnv.CLAUDE_CODE_EFFORT_LEVEL ?? claude.effortLevel),
-    );
+    const configuredModel = model;
+    const configuredEffort = effort;
     const models = new Set<string>();
     if (configuredModel) models.add(configuredModel);
     for (const entry of members) {
@@ -82,7 +112,7 @@ async function scanNativeRuntimes(
       configuredEffort,
       models: [...models],
       defaultsStatus: 'configured_only',
-      transport: id === 'codex' ? 'app_server' : 'stream_json',
+      transport,
     };
   });
   const acp = members.flatMap((cat) => {

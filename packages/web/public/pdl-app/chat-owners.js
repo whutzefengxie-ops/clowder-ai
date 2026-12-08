@@ -115,10 +115,332 @@ function syncChatOwners() {
     onboarding = data && data.onboarding;
   if (!onboarding || chatDataEqual(onboarding, chatOnboardingSnapshot)) return;
   chatOnboardingSnapshot = onboarding;
-  S.popOn.guide = !!onboarding.demo.autoEligible && onboarding.demo.status === 'not_started';
-  S.popOn.nativeSetup = !S.popOn.guide && onboarding.entry.status === 'pending';
+  const entry = onboarding.entry;
+  if (
+    entry.autoEligible &&
+    (entry.status === 'not_started' || entry.status === 'pending') &&
+    S.nativeSetupFrom !== 'members'
+  ) {
+    S.popOn.guide ??= false;
+    S.nativeSetupFrom = 'guide';
+    S.popOn.nativeSetup = true;
+  } else if (S.nativeSetupFrom === 'guide' && (entry.status === 'completed' || entry.status === 'dismissed')) {
+    S.popOn.nativeSetup = false;
+  }
+}
+const quickStartPresets = ['cafe', 'focus', 'ideas'];
+const quickStartOutput = 'clowder-first-show.html';
+const quickStartRelayOrder = ['creative', 'architect', 'supplemental', 'reviewer'];
+
+function resolveShowcaseHtmlPath(reference, workspace) {
+  let path = reference
+    .trim()
+    .replace(/[.,;!?]+$/, '')
+    .replace(/:\d+(?:-\d+)?$/, '')
+    .replace(/\\/g, '/')
+    .replace(/^\/(?=[a-z]:\/)/i, '');
+  if (!/\.html?$/i.test(path)) return '';
+  const root = workspace.root.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (/^(?:\/|[a-z]:)/i.test(path)) {
+    const windows = /^(?:[a-z]:|\/\/)/i.test(root);
+    if (!(windows ? path.toLowerCase().startsWith(root.toLowerCase() + '/') : path.startsWith(root + '/'))) return '';
+    path = path.slice(root.length + 1);
+  }
+  path = path.replace(/^\.\//, '');
+  if (
+    path.includes(':') ||
+    path.split('/').some(function (part) {
+      return !part || part === '.' || part === '..';
+    })
+  )
+    return '';
+  return workspace.prefix ? workspace.prefix + '/' + path : path;
+}
+
+function quickStartHtmlPath(text, workspace) {
+  const escaped = h(text);
+  const linked = Array.from(escaped.matchAll(/\]\(/g)).flatMap(function (match) {
+    const destination = mdLinkDestination(escaped, match.index + 2);
+    const target = destination && mdHrefTarget(destination.url);
+    return target?.k === 'file' ? [target.v] : [];
+  });
+  const named = Array.from(text.matchAll(/[\x60<]([^\x60>\n]+)[\x60>]/g), function (match) {
+    return match[1];
+  });
+  for (const reference of linked.concat(named, text.split(/[\s<>()\[\]\x60"'，。；]+/))) {
+    const path = resolveShowcaseHtmlPath(reference, workspace);
+    if (path) return path;
+  }
+  return '';
+}
+
+function quickStartWrittenHtmlPath(event, events, workspace) {
+  if (
+    event.type !== 'tool_result' ||
+    (event.status !== 'ok' && event.status !== 'completed') ||
+    !event.toolUseId ||
+    !event.executionRef
+  )
+    return '';
+  // Result events carry no name. Match the write call in the same execution before using its reported path.
+  const call = events.find(function (entry) {
+    return (
+      entry.type === 'tool_use' && entry.toolUseId === event.toolUseId && entry.executionRef === event.executionRef
+    );
+  });
+  if (
+    !/^(?:write|edit|multiedit|apply_patch|write_file|write_text_file|edit_file|fs\/write_text_file)$/i.test(
+      call?.toolName || '',
+    )
+  )
+    return '';
+  const output = quickStartHtmlPath(event.detail || '', workspace);
+  if (output || !event.inputDetail) return output;
+  try {
+    const input = JSON.parse(event.inputDetail);
+    const path = input?.file_path ?? input?.filePath ?? input?.path;
+    return typeof path === 'string' ? resolveShowcaseHtmlPath(path, workspace) : '';
+  } catch {
+    return '';
+  }
+}
+
+function syncQuickStartPreview(messages) {
+  const q = S.quickStartShowcase;
+  const canOpen = function () {
+    return (
+      q === S.quickStartShowcase && q.threadId === S.thread && q.launched && !q.autoOpenedPath && !q.userClosedPanel
+    );
+  };
+  if (!q || !canOpen()) return;
+  const ready = messages
+    .filter(function (m) {
+      return q.cats.some(function (cat) {
+        return cat.id === m.catId;
+      });
+    })
+    .flatMap(function (m) {
+      const events = m.toolEvents || [];
+      const paths = events.map(function (event) {
+        return quickStartWrittenHtmlPath(event, events, q.workspace);
+      });
+      return m.isStreaming ? paths : [quickStartHtmlPath(m.content, q.workspace)].concat(paths);
+    })
+    .filter(Boolean);
+  if (!ready.length) return;
+  if (q.previewCandidates) {
+    for (const path of ready) q.previewCandidates.add(path);
+    return;
+  }
+  const candidates = (q.previewCandidates = new Set(ready));
+  return (async function () {
+    try {
+      for (const path of candidates) {
+        if (!canOpen()) break;
+        // Only a new message delta can retry a path whose read is already in flight.
+        candidates.delete(path);
+        const opened = await A.wsFile({ p: path, w: q.workspace.id, preview: true, allowOpen: canOpen }).catch(
+          chatActionFailure,
+        );
+        if (opened && canOpen()) {
+          q.autoOpenedPath = path;
+          break;
+        }
+      }
+    } finally {
+      q.previewCandidates = null;
+    }
+  })().catch(chatActionFailure);
+}
+
+function bindQuickStartShowcase() {
+  let enterKey;
+  const prefix = 'quickStart.showcase.';
+  const welcome = VM.chatWelcome;
+  const current = function () {
+    const q = S.quickStartShowcase,
+      chat = chatDataSnapshot.chat;
+    return q &&
+      q.threadId === S.thread &&
+      q.threadId === chat.threadId &&
+      !q.launched &&
+      !q.dismissed &&
+      !chat.loading &&
+      !chat.messages.length
+      ? q
+      : null;
+  };
+  const pick = function (q, id) {
+    q.selectedPresetId = id;
+    q.promptText = tc(prefix + 'preset.' + id + '.prompt');
+  };
+  const openThread = async function (cats, projectPath, key) {
+    const thread = await chatAction('qsCreateThread', {
+      cats: JSON.stringify(
+        cats.map(function (cat) {
+          return cat.id;
+        }),
+      ),
+      title: tc(prefix + 'threadTitle'),
+      idempotencyKey: key,
+      ...(projectPath ? { projectPath: projectPath } : {}),
+    });
+    return thread?.id && (await chatAction('thread', { id: thread.id })) !== false ? thread.id : '';
+  };
+
+  VM.chatWelcome = function () {
+    return Object.assign({}, welcome(), { showQuickStart: !!current() });
+  };
+  VM.quickStartShowcase = function () {
+    const q = current();
+    return (
+      q && {
+        cats: q.cats,
+        presets: quickStartPresets.map(function (id) {
+          return { id: id, label: tc(prefix + 'preset.' + id + '.label'), selected: id === q.selectedPresetId };
+        }),
+        selectedPresetId: q.selectedPresetId,
+        promptText: q.promptText,
+        relay: q.relay,
+        busy: q.busy,
+        error: q.error,
+        startLabel: tc(prefix + (q.needsWorkspace ? 'connect' : 'start')),
+        startDisabled: !q.promptText.trim() || q.busy || !!chatDataSnapshot.chat.readonly,
+        autoOpenedPath: q.autoOpenedPath,
+      }
+    );
+  };
+  A.qsEnter = async function (d) {
+    if (d.from !== 'guide' || !d.cats.length) return false;
+    const source = projectChatData(),
+      projectPath =
+        source.newProjectId ||
+        source.threads.find(function (thread) {
+          return thread.id === S.thread;
+        })?.projectPath,
+      threadId = await openThread(
+        d.cats,
+        projectPath === 'default' ? '' : projectPath,
+        (enterKey ??= crypto.randomUUID()),
+      );
+    if (!threadId || !(await A.guideEntryComplete())) {
+      toast(tc(prefix + 'error.thread'));
+      return false;
+    }
+    const q = {
+      threadId: threadId,
+      cats: d.cats,
+      relay: d.cats
+        .map(function (cat) {
+          return Object.assign({}, cat, { label: cat.name, handle: '@' + cat.handle.replace(/^@/, '') });
+        })
+        .sort(function (a, b) {
+          return quickStartRelayOrder.indexOf(a.roleKind) - quickStartRelayOrder.indexOf(b.roleKind);
+        }),
+      dismissed: false,
+      launched: false,
+      autoOpenedPath: null,
+      userClosedPanel: false,
+      busy: false,
+      error: '',
+    };
+    pick(q, quickStartPresets[0]);
+    S.quickStartShowcase = q;
+    enterKey = undefined;
+    render(true);
+    return true;
+  };
+  A.qsPickPreset = function (d) {
+    const q = current(),
+      id = d.id || d.v;
+    if (!q || q.busy || !quickStartPresets.includes(id) || id === q.selectedPresetId) return;
+    pick(q, id);
+    render(true);
+  };
+  INPUTS.qsPromptInput = function (event) {
+    const q = current();
+    if (!q || q.busy) return;
+    const hadText = !!q.promptText.trim();
+    q.promptText = event.target.value;
+    if (hadText !== !!q.promptText.trim()) render(true);
+  };
+  A.qsSkip = function () {
+    const q = current();
+    if (!q || q.busy) return;
+    q.dismissed = true;
+    render(true);
+    focusField('chat-input');
+  };
+  A.qsStartCollab = async function () {
+    const q = current();
+    if (!q || VM.quickStartShowcase().startDisabled) return false;
+    q.busy = true;
+    q.error = '';
+    render(true);
+    try {
+      const workspace = await chatAction('qsWorkspace');
+      if (q.threadId !== S.thread) return false;
+      if (workspace === false) {
+        q.error = tc(prefix + 'error.workspace');
+        return false;
+      }
+      if (!workspace?.id) {
+        q.error = tc(prefix + 'error.workspace');
+        if (!q.needsWorkspace) {
+          q.needsWorkspace = true;
+          return false;
+        }
+        const directory = await chatAction('qsPickDirectory');
+        if (!directory?.path || q.threadId !== S.thread) return false;
+        const thread = await openThread(q.cats, directory.path, crypto.randomUUID());
+        if (!thread) {
+          q.error = tc(prefix + 'error.thread');
+          return false;
+        }
+        q.threadId = thread;
+        q.needsWorkspace = false;
+        q.error = '';
+        return true;
+      }
+      const draft = CS.draft['chat-input'],
+        chat = chatDataSnapshot.chat;
+      if ((draft && draft !== q.submission) || chat.images?.length || chat.contexts?.length || chat.reply) {
+        q.error = tc(prefix + 'error.send');
+        return false;
+      }
+      const content = [
+        q.relay
+          .map(function (cat) {
+            return cat.handle;
+          })
+          .join(' '),
+        tc(prefix + 'handoff'),
+        quickStartOutput,
+        q.promptText.trim(),
+      ].join('\n\n');
+      q.submission = content;
+      if ((await chatAction('compose', { v: content, pos: '0', composing: '0' })) === false || q.threadId !== S.thread)
+        return false;
+      const result = await chatAction('send');
+      if (result === false || (q.threadId === S.thread && CS.draft['chat-input'] === content)) {
+        q.error = tc(prefix + 'error.send');
+        return false;
+      }
+      q.workspace = workspace;
+      q.launched = true;
+      if (q.threadId === S.thread) void syncQuickStartPreview(chatDataSnapshot.chat.messages);
+      return true;
+    } finally {
+      q.busy = false;
+      render(true);
+    }
+  };
+  A.qsOpenPreview = function (d) {
+    return A.wsFile({ p: d.path, w: d.worktreeId, preview: true, renderHtml: true });
+  };
 }
 function bindChatOwners() {
+  bindQuickStartShowcase();
   A.cafeVoteEnd = function () {
     return chatAction('cafeVoteEnd');
   };

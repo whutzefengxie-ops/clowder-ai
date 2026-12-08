@@ -120,6 +120,25 @@ test('short names are allocated atomically and only a persisted operator/request
     assert.equal(recovered.statusCode, 200, recovered.body);
     assert.equal(recovered.json().cat.id, 'short-codex-3');
     assert.equal(published, 6, 'every valid replay must restore publication instead of returning before side effects');
+
+    const architect = request('owner-a', 'architect');
+    architect.headers['idempotency-key'] = 'onboarding:journey-one:role:architect';
+    const reviewer = request('owner-a', 'reviewer');
+    reviewer.headers['idempotency-key'] = 'onboarding:journey-one:role:reviewer';
+    const firstRole = await app.inject(architect);
+    assert.equal(firstRole.statusCode, 201, firstRole.body);
+    const secondRole = await app.inject(reviewer);
+    assert.equal(secondRole.statusCode, 201, secondRole.body);
+    assert.notEqual(firstRole.json().cat.id, secondRole.json().cat.id);
+    assert.notDeepEqual(firstRole.json().cat.mentionPatterns, secondRole.json().cat.mentionPatterns);
+    const replayedRole = await app.inject(architect);
+    assert.equal(replayedRole.statusCode, 200, replayedRole.body);
+    assert.equal(replayedRole.json().cat.id, firstRole.json().cat.id);
+    const wrongJourney = await app.inject({
+      ...reviewer,
+      headers: { ...reviewer.headers, 'x-cat-cafe-onboarding-journey': 'another-journey' },
+    });
+    assert.equal(wrongJourney.statusCode, 409, wrongJourney.body);
   } finally {
     unsubscribe();
     await app.close();

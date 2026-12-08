@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import Fastify from 'fastify';
 import { registerAgentAccessRoutes } from '../../dist/routes/agent-adapters/agent-access-routes.js';
@@ -87,7 +90,7 @@ test('the bundled client directory reads without the legacy Worker and keeps the
   assert.deepEqual(f.calls, []);
 });
 
-for (const { pluginId, contributionId, clientId, carrier, title } of [
+for (const { pluginId, contributionId, clientId, carrier, title, requiresMemberProfile } of [
   {
     pluginId: 'official.agent-codex',
     contributionId: 'codex-app-server',
@@ -96,6 +99,14 @@ for (const { pluginId, contributionId, clientId, carrier, title } of [
     title: 'Codex App Server',
   },
   { pluginId: 'official.agent-a2a', contributionId: 'a2a', clientId: 'a2a', carrier: 'cli', title: 'HTTP A2A' },
+  {
+    pluginId: 'official.agent-agy',
+    contributionId: 'agy',
+    clientId: 'google',
+    carrier: 'cli',
+    title: 'Antigravity',
+    requiresMemberProfile: true,
+  },
 ]) {
   test(title + ' member detection projects its declared client without an ACP launcher', async (t) => {
     const ref = 'plugin:' + pluginId + '/' + contributionId;
@@ -124,10 +135,19 @@ for (const { pluginId, contributionId, clientId, carrier, title } of [
       describe: async () => ({ title }),
     });
     f.setSplitAuthority(pluginId, { instance });
-    assert.deepEqual((await f.request()).json(), {
-      readiness: { state: 'ready' },
-      candidates: [{ id: ref, label: title, clientId, installed: true, memberCarriers: [carrier], models: [] }],
+    const found = (await f.request()).json();
+    const { readiness, ...candidate } = found.candidates[0];
+    assert.deepEqual(found.readiness, { state: 'ready' });
+    assert.deepEqual(candidate, {
+      id: ref,
+      label: title,
+      clientId,
+      installed: true,
+      memberCarriers: [carrier],
+      models: [],
+      ...(requiresMemberProfile && { onboardingEligible: false }),
     });
+    assert.equal(readiness?.status, carrier === 'app_server' ? 'login_required' : undefined);
   });
 }
 
@@ -381,4 +401,139 @@ test('native runtime compatibility discovery forwards the current operator and k
   assert.equal(authed.statusCode, 200, authed.body);
   assert.deepEqual(authed.json(), { authenticationStatus: 'local_checked', runtimes: [official, saved] });
   assert.equal(scans, 1);
+});
+
+test('official Claude CLI discovery recognizes local gateway settings without exposing credentials', async (t) => {
+  assert.equal(process.env.CAT_CAFE_TEST_SANDBOX, '1');
+  const home = mkdtempSync(join(tmpdir(), 'claude-gateway-settings-fixture-'));
+  const previous = process.env;
+  process.env = { ...previous, CLAUDE_CONFIG_DIR: home, ANTHROPIC_API_KEY: '', ANTHROPIC_AUTH_TOKEN: '' };
+  t.after(() => {
+    process.env = previous;
+  });
+  const pluginId = 'official.agent-claude-code';
+  const contributionId = 'claude-code';
+  const ref = 'plugin:official.agent-claude-code/claude-code';
+  const instance = {
+    pluginId,
+    pluginInstanceId: 'fixture-claude-cli',
+    packageDigest: 'fixture-claude-bytes',
+    lifecycleRevision: 1,
+    activationState: 'enabled',
+    runtimeState: 'healthy',
+    lifecycleState: 'installed',
+  };
+  const binding = {
+    ref,
+    pluginInstanceId: instance.pluginInstanceId,
+    packageDigest: instance.packageDigest,
+    lifecycleRevision: instance.lifecycleRevision,
+  };
+  const f = await fixture(t, {
+    list: async () => [binding],
+    declaration: () => ({
+      protocolVersion: 2,
+      adapters: [{ id: contributionId, clientId: 'anthropic', carriers: ['cli'], operations: [] }],
+    }),
+    detectWithBinding: async () => ({ status: 'login-required', binding }),
+    describe: async () => ({ title: 'Claude Code' }),
+  });
+  f.setSplitAuthority(pluginId, { instance });
+  const candidate = async () => (await f.request()).json().candidates[0];
+  assert.equal((await candidate()).readiness.status, 'login_required');
+  writeFileSync(
+    join(home, 'settings.json'),
+    JSON.stringify({
+      env: {
+        ANTHROPIC_BASE_URL: 'https://fixture-gateway.invalid',
+        ANTHROPIC_AUTH_TOKEN: 'fixture-private-token',
+        ANTHROPIC_MODEL: 'fixture-native-model',
+      },
+    }),
+  );
+  const configured = await candidate();
+  assert.equal(configured.readiness.status, 'configured');
+  assert.equal(configured.configuredModel, 'fixture-native-model');
+  assert.doesNotMatch(JSON.stringify(configured), /fixture-private-token|fixture-gateway\.invalid/);
+});
+
+test('a custom provider config readies the Codex CLI while App Server still needs its own profile', async (t) => {
+  assert.equal(process.env.CAT_CAFE_TEST_SANDBOX, '1');
+  const home = mkdtempSync(join(tmpdir(), 'codex-carrier-readiness-'));
+  const previous = process.env;
+  process.env = { ...previous, CODEX_HOME: home, ProgramData: home };
+  t.after(() => {
+    process.env = previous;
+  });
+  const pluginId = 'official.agent-codex';
+  const instance = {
+    pluginId,
+    pluginInstanceId: 'fixture-codex',
+    packageDigest: 'fixture-codex-bytes',
+    lifecycleRevision: 1,
+    activationState: 'enabled',
+    runtimeState: 'healthy',
+    lifecycleState: 'installed',
+  };
+  const carriers = ['cli', 'app_server'];
+  const ids = ['codex', 'codex-app-server'];
+  const bindings = ids.map((id) => ({
+    ref: 'plugin:' + pluginId + '/' + id,
+    pluginInstanceId: instance.pluginInstanceId,
+    packageDigest: instance.packageDigest,
+    lifecycleRevision: 1,
+  }));
+  const f = await fixture(t, {
+    list: async () => bindings,
+    declaration: () => ({
+      protocolVersion: 2,
+      adapters: ids.map((id, index) => ({ id, clientId: 'openai', carriers: [carriers[index]], operations: [] })),
+    }),
+    detectWithBinding: async ({ contributionId }) => ({
+      status: 'ready',
+      binding: bindings[ids.indexOf(contributionId)],
+    }),
+    describe: async () => ({ title: 'Codex' }),
+  });
+  f.setSplitAuthority(pluginId, { instance });
+  const cfg = join(home, 'config.toml');
+  const auth = {
+    'https://api.openai.com/auth': { chatgpt_user_id: 'fixture-user', chatgpt_account_id: 'fixture-workspace' },
+  };
+  writeFileSync(
+    join(home, 'auth.json'),
+    JSON.stringify({
+      auth_mode: 'chatgpt',
+      tokens: { id_token: ['x', Buffer.from(JSON.stringify(auth)).toString('base64url'), 'x'].join('.') },
+    }),
+  );
+  writeFileSync(cfg, 'model = "gpt-5.4"\n');
+  const candidates = async () => (await f.request()).json().candidates;
+  const official = await candidates();
+  const provider = [
+    'model = "gpt-5.4"',
+    'model_provider = "fixture"',
+    '[model_providers.fixture]',
+    'name = "Fixture"',
+    'base_url = "https://fixture.invalid/v1"',
+    'wire_api = "responses"',
+  ];
+  writeFileSync(cfg, [...provider, 'requires_openai_auth = false'].join('\n'));
+  const [cli, server] = await candidates();
+  assert.equal(cli.readiness.status, 'configured');
+  assert.equal(server?.readiness?.status, 'login_required');
+  assert.equal(official[1]?.readiness?.status, 'configured');
+
+  const key = 'QUICK_START_FIXTURE_CODEX_KEY';
+  for (const requiresAuth of [[], ['requires_openai_auth = false']]) {
+    delete process.env[key];
+    writeFileSync(cfg, [...provider, ...requiresAuth, 'env_key = "' + key + '"'].join('\n'));
+    const [withoutKey] = await candidates();
+    assert.equal(withoutKey.readiness.status, 'login_required');
+
+    process.env[key] = 'synthetic-provider-credential';
+    const [withKey] = await candidates();
+    assert.equal(withKey.readiness.status, 'configured');
+    assert.equal(JSON.stringify(withKey).includes(process.env[key]), false);
+  }
 });

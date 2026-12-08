@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { nativeCodexProviderOwnsAuthentication } from '../dist/config/codex-native-provider-admission.js';
+import * as admission from '../dist/config/codex-native-provider-admission.js';
+
+const { nativeCodexProviderOwnsAuthentication } = admission;
 
 const provider = {
   name: 'Fixture',
@@ -65,4 +70,40 @@ test('native provider admission never bypasses a required ChatGPT identity or ac
       ),
       false,
     );
+});
+
+test('only the effective official provider may use local OAuth for Fast', () => {
+  assert.equal(process.env.CAT_CAFE_TEST_SANDBOX, '1');
+  const home = mkdtempSync(join(tmpdir(), 'codex-native-fast-fixture-'));
+  const claims = {
+    'https://api.openai.com/auth': { chatgpt_user_id: 'fixture-user', chatgpt_account_id: 'fixture-workspace' },
+  };
+  const rawOAuth = JSON.stringify({
+    auth_mode: 'chatgpt',
+    tokens: {
+      id_token: ['x', Buffer.from(JSON.stringify(claims)).toString('base64url'), 'x'].join('.'),
+      account_id: 'fixture-workspace',
+    },
+  });
+  const configPath = join(home, 'config.toml');
+  const authPath = join(home, 'auth.json');
+  writeFileSync(configPath, 'model = "gpt-5.4"\n');
+  assert.equal(admission.readNativeCodexOfficialOAuth(home, home), undefined);
+  writeFileSync(authPath, rawOAuth);
+  assert.deepEqual(admission.readNativeCodexOfficialOAuth(home, home), { model: 'gpt-5.4' });
+  assert.equal(admission.readNativeCodexOfficialOAuth(home, home, ['--oss']), undefined);
+  writeFileSync(configPath, [
+    'model = "fixture-model"',
+    'model_provider = "fixture"',
+    '[model_providers.fixture]',
+    'name = "Fixture"',
+    'base_url = "https://provider.invalid/v1"',
+    'wire_api = "responses"',
+    'requires_openai_auth = false',
+  ].join('\n'));
+  assert.equal(admission.usesNativeCodexThirdPartyProvider(home, home, []), true);
+  assert.equal(admission.readNativeCodexOfficialOAuth(home, home), undefined);
+  writeFileSync(configPath, 'model = "gpt-5.4"\n');
+  writeFileSync(authPath, JSON.stringify({ OPENAI_API_KEY: 'fake-api-key' }));
+  assert.equal(admission.readNativeCodexOfficialOAuth(home, home), undefined);
 });

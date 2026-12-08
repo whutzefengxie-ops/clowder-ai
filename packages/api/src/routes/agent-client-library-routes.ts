@@ -21,6 +21,7 @@ import {
 } from '../domains/cats/services/agents/session-contract/plugin-agent-provider.js';
 import { BUNDLED_AGENT_BINDINGS } from '../domains/plugin/bundled-plugin-definitions.js';
 import type { createAgentAdapterV2Access } from '../domains/plugin/declared/agent-adapter/agent-adapter-access.js';
+import { createRuntimeModelCatalog } from '../domains/plugin/declared/agent-adapter/agent-model-catalog.js';
 import { isVerifiedAgentArchive } from '../domains/plugin/declared/agent-adapter/verified-agent-archive.js';
 import {
   officialFirstPartyPluginMetadata,
@@ -37,6 +38,7 @@ import type { PluginInventoryStore } from '../domains/plugin/host-inventory/port
 import type { PluginRuntimeConfigurationPort } from '../domains/plugin/manifest-configuration-projection.js';
 import { resolveActiveProjectRoot } from '../utils/active-project-root.js';
 import { resolveCatCafeDataRoot } from '../utils/cli-process-ownership.js';
+import { discoverNativeRuntimes } from './native-runtimes.js';
 import { pluginAccessError, requirePluginOwnerLocalAccess } from './plugin-access-guards.js';
 import type { CatalogTarget } from './runtime-catalog-probe.js';
 import { createCatalogCache } from './runtime-catalog-route.js';
@@ -54,6 +56,7 @@ const modelRequest = z
     accountRef: z.string().max(160).optional(),
     customStartup: z.boolean().optional(),
     refresh: z.boolean().optional(),
+    onboarding: z.literal(true).optional(),
   })
   .strict();
 
@@ -67,15 +70,19 @@ export function registerAgentClientLibraryRoutes(
     agentAdaptersV2?: ReturnType<typeof createAgentAdapterV2Access>;
     projectRoot?: () => string;
     probe?: (target: CatalogTarget) => Promise<RuntimeModelCatalog>;
+    discoverRuntimes?: typeof discoverNativeRuntimes;
   },
 ): void {
   const cached = input.probe && createCatalogCache(input.probe);
+  const adapters = input.agentAdaptersV2;
+  const readCatalog = adapters && createRuntimeModelCatalog(adapters).discoverModelCatalog;
   app.post('/api/agent-providers/models', async (request, reply) => {
     const access = requirePluginOwnerLocalAccess(request, 'read');
     if ('error' in access) return pluginAccessError(reply, access);
     const parsed = modelRequest.safeParse(request.body);
     if (!parsed.success || !parsed.data.ref) return reply.code(400).send({ error: '插件模型查询参数无效' });
-    const { ref, model, accountRef, refresh } = parsed.data;
+    const { ref, model, accountRef, refresh, onboarding } = parsed.data;
+    const optionsUnavailable = { status: 'unavailable', models: [], message: 'options_unavailable' };
     const snapshot = await input.inventory.snapshot();
     const instance = snapshot.instances.find(
       (item) => item.pluginId === ref.pluginId && item.lifecycleState === 'installed',
@@ -88,24 +95,45 @@ export function registerAgentClientLibraryRoutes(
       !record?.manifest ||
       !input.registry.has(ref)
     )
-      return reply.code(409).send({ error: '插件未启用或客户端尚未注册，请先修复插件配置' });
+      return onboarding
+        ? optionsUnavailable
+        : reply.code(409).send({ error: '插件未启用或客户端尚未注册，请先修复插件配置' });
     if (parsed.data.customStartup)
       return { status: 'configured', models: [], message: 'custom_startup', contextDelivery: 'prompt_compatibility' };
-    const adapter = input.agentAdaptersV2?.declaration(instance.pluginInstanceId, instance.packageDigest);
-    if (adapter && agentAdapterEntries(adapter).some((entry) => entry.id === ref.contributionId)) {
+    const adapter = adapters?.declaration(instance.pluginInstanceId, instance.packageDigest);
+    const entry = adapter && agentAdapterEntries(adapter).find(({ id }) => id === ref.contributionId);
+    if (entry) {
       try {
-        const value = await input.agentAdaptersV2?.options(ref, {
-          model,
-          refresh,
-          ...(accountRef && {
-            account: { operator: access.operator, ref: accountRef, dataRoot: resolveCatCafeDataRoot() },
-          }),
-        });
-        return value
-          ? { status: 'live', ...value }
-          : { status: 'unavailable', models: [], message: 'options_unavailable' };
+        if (entry.operations.includes('options')) {
+          const value = await adapters?.options(ref, {
+            model,
+            refresh,
+            ...(accountRef && {
+              account: { operator: access.operator, ref: accountRef, dataRoot: resolveCatCafeDataRoot() },
+            }),
+          });
+          if (value) return { status: 'live', ...value };
+        } else if (!accountRef && readCatalog && 'clientId' in entry && entry.operations.includes('catalog')) {
+          const cwd = (input.projectRoot ?? resolveActiveProjectRoot)();
+          const { runtimes } = await (input.discoverRuntimes ?? discoverNativeRuntimes)(cwd);
+          const runtime = runtimes.find(
+            (candidate) => candidate.clientId === entry.clientId && candidate.installed && !('acp' in candidate),
+          );
+          if (runtime?.command) {
+            const value = await readCatalog({
+              kind: 'acp',
+              adapterRef: ref,
+              cwd,
+              command: runtime.command,
+              args: [],
+              model,
+            });
+            if (value) return value;
+          }
+        }
+        return optionsUnavailable;
       } catch {
-        return reply.code(409).send({ error: '插件模型选项暂不可用' });
+        return onboarding ? optionsUnavailable : reply.code(409).send({ error: '插件模型选项暂不可用' });
       }
     }
     const root = (input.projectRoot ?? resolveActiveProjectRoot)();
@@ -173,7 +201,9 @@ export function registerAgentClientLibraryRoutes(
         return packageUnavailable;
       return { ...result, contextDelivery: 'prompt_compatibility' as const };
     } catch {
-      return reply.code(409).send({ error: '插件程序包或连接配置不可用，请修正后重新读取模型' });
+      return onboarding
+        ? optionsUnavailable
+        : reply.code(409).send({ error: '插件程序包或连接配置不可用，请修正后重新读取模型' });
     } finally {
       await located?.release();
     }

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { access, mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveCliEffortOverride, resolveCodexSpeed, resolveCodexSpeedWire } from '@cat-cafe/shared';
 import type { AgentAdapterNativeRuntime } from '@clowder-ai/agent-contract';
@@ -18,6 +18,10 @@ import {
 } from '../../../../../config/codex-account-launch.js';
 import { codexGatewayCredentialVersion } from '../../../../../config/codex-execution-account.js';
 import { readCodexLaunchProjection } from '../../../../../config/codex-launch-config.js';
+import {
+  readNativeCodexOfficialOAuth,
+  readNativeCodexProviderEnvironment,
+} from '../../../../../config/codex-native-provider-admission.js';
 import { resolveCatCafeDataRoot } from '../../../../../utils/cli-process-ownership.js';
 import { resolveCliCommand } from '../../../../../utils/cli-resolve.js';
 import {
@@ -595,6 +599,19 @@ export function grantAgentAdapterCodexExec(
         ? options.contextCapacity?.windowTokens
         : options.contextNativeWindowTokens;
 
+    const nativeHome =
+      launch?.credentialHome ?? resolve(cwd, process.env.CODEX_HOME?.trim() || join(homedir(), '.codex'));
+    const nativeOAuth =
+      options.requestedServiceTier && authKind === 'native' && !readOnly
+        ? readNativeCodexOfficialOAuth(nativeHome, cwd)
+        : undefined;
+    const requestedServiceTier = resolveCodexSpeed({
+      clientId: 'openai',
+      authType: authKind === 'oauth' || nativeOAuth ? 'oauth' : undefined,
+      model: model || nativeOAuth?.model,
+      memberDefault: options.requestedServiceTier,
+    }).requested;
+    const speed = resolveCodexSpeedWire(requestedServiceTier);
     const hostArgs = session.firstPartyCli
       ? [
           ...prefix,
@@ -631,6 +648,9 @@ export function grantAgentAdapterCodexExec(
           '-c',
           instructions,
           ...(effort ? ['-c', `model_reasoning_effort=${JSON.stringify(effort)}`] : []),
+          ...(speed.kind === 'inherit'
+            ? []
+            : ['-c', 'service_tier=' + JSON.stringify(speed.kind === 'standard' ? 'default' : 'fast')]),
           ...(window && window > 0
             ? [
                 '-c',
@@ -753,6 +773,7 @@ export function grantAgentAdapterCodexExec(
           '-',
         ];
     const baseEnvInput = {
+      ...(authKind === 'native' && !readOnly ? readNativeCodexProviderEnvironment(nativeHome, cwd, hostArgs) : {}),
       PATH: process.env.PATH ?? '',
       SystemRoot: process.env.SystemRoot ?? null,
       ComSpec: process.env.ComSpec ?? null,
@@ -785,6 +806,7 @@ export function grantAgentAdapterCodexExec(
         carrier: 'exec_json',
         protocol: 'exec_json',
         ...(model ? { model } : {}),
+        ...(session.firstPartyCli && requestedServiceTier ? { serviceTier: requestedServiceTier } : {}),
         ...(effort ? { reasoningEffort: effort } : {}),
         ...(readOnly ? { toolExecutionPolicy: 'read_only' as const } : {}),
       },

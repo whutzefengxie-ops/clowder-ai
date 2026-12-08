@@ -17,6 +17,7 @@ import type { ThreadNativeReviewRunV1, ThreadNativeReviewTarget } from '@/stores
 import { useChatStore } from '@/stores/chatStore';
 import { useTaskStore } from '@/stores/taskStore';
 import { apiFetch } from '@/utils/api-client';
+import { refreshSidebarThreadSnapshot } from '@/utils/sidebar-thread-snapshot';
 import type { FetchSourceResult } from '@/utils/signals-api';
 import type { ChatData } from './chat-models';
 import { request, write } from './owner-api';
@@ -545,18 +546,75 @@ export function useWorkbenchBindings(
         }
         return true;
       }
+      case 'qsCreateThread': {
+        const thread = await write<{ id: string }>('/api/threads', {
+          title: args.title,
+          idempotencyKey: args.idempotencyKey,
+          preferredCats: JSON.parse(args.cats),
+          ...(args.projectPath ? { projectPath: args.projectPath } : {}),
+        });
+        await refreshSidebarThreadSnapshot();
+        return thread;
+      }
+      case 'qsPickDirectory': {
+        const selected = await write<{ path: string }>('/api/projects/pick-directory', {});
+        if (!selected?.path) return { path: '' };
+        const { linked } = await write<{ linked: { root: string } }>('/api/workspace/linked-roots', {
+          name: 'first-show-' + crypto.randomUUID().slice(0, 8),
+          path: selected.path,
+        });
+        return { path: linked.root };
+      }
+      case 'qsWorkspace': {
+        const project = data.threads.find((thread) => thread.id === data.threadId)?.projectPath;
+        if (!project || project === 'default') return { id: null };
+        const { worktrees } = await request<{ worktrees: { rootIdentity?: string; resolvedRoot?: string }[] }>(
+          '/api/workspace/worktrees?authorized=true',
+        );
+        const path = project.replace(/\\/g, '/').replace(/\/+$/, '');
+        const windows = /^(?:[a-z]:|\/\/)/i.test(path);
+        const normalized = windows ? path.toLowerCase() : path;
+        const root = worktrees
+          .flatMap(({ rootIdentity, resolvedRoot }) =>
+            rootIdentity && resolvedRoot
+              ? [{ id: rootIdentity, root: resolvedRoot.replace(/\\/g, '/').replace(/\/+$/, '') }]
+              : [],
+          )
+          .sort((a, b) => b.root.length - a.root.length)
+          .find((tree) => {
+            const base = windows ? tree.root.toLowerCase() : tree.root;
+            return normalized === base || normalized.startsWith(base + '/');
+          });
+        return root
+          ? { id: root.id, root: path, prefix: path.slice(root.root.length).replace(/^\//, '') }
+          : { id: null };
+      }
       case 'fileOpen': {
         const worktreeId = args.w || workspace.worktreeId,
           path = args.p;
         if (!path) throw new Error('缺少文件路径');
         if (!worktreeId) throw new Error('请先选择工作区');
+        if (args.requireReadable === 'true') {
+          const readable = await write<{ kind: string; path: string }>('/api/workspace/resolve-file-source', {
+            worktreeId,
+            path,
+          }).then(
+            (file) => file.kind === 'file' && /\.html?$/i.test(file.path),
+            () => false,
+          );
+          if (!readable) return { ok: false };
+          const file = await request<FileData>(
+            `/api/workspace/file?${new URLSearchParams({ worktreeId, path })}`,
+          ).catch(() => null);
+          if (!file || file.binary) return { ok: false };
+        }
         // A file location outside the registered workspaces (opened by full path) does not change the conversation's workspace.
         if (worktreeId !== workspace.worktreeId && workspace.worktrees.some((w) => w.id === worktreeId)) {
           const { useChatStore } = await import('@/stores/chatStore');
           useChatStore.getState().setWorkspaceWorktreeId(worktreeId);
         }
         setFileTarget({ worktreeId, path });
-        return true;
+        return args.requireReadable === 'true' ? { ok: true } : true;
       }
       case 'fileOpenPath': {
         // A full path outside the registered workspaces: the host resolves its folder as a file location and the file

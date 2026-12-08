@@ -18,10 +18,13 @@ import {
   dshDesktopAdapterRef,
   matchesOfficialAgentCatalog,
   officialDshClient,
+  officialFirstPartyPluginMetadata,
+  officialNativeClients,
 } from '../../domains/plugin/declared/agent-adapter-official-clients.js';
 import type { InventoryAuthority, PluginInventoryStore } from '../../domains/plugin/host-inventory/ports.js';
 import type { PluginInstanceRecord } from '../../domains/plugin/host-inventory/types.js';
 import { resolveActiveProjectRoot } from '../../utils/active-project-root.js';
+import { readNativeToolConfiguration } from '../native-runtimes.js';
 import { requestLifetime } from '../plugin/plugin-webhook-forwarding-routes.js';
 import { pluginAccessError, requirePluginReadAccess } from '../plugin-access-guards.js';
 import { readRegisteredAcpCandidates } from './registered-acp-discovery.js';
@@ -148,6 +151,7 @@ export function registerAgentAccessRoutes(
     try {
       const active = (await agentAdaptersV2?.list()) ?? [];
       const candidates = [...readCustomAcp(projectRoot)];
+      let localConfiguration: ReturnType<typeof readNativeToolConfiguration> | undefined;
       const probes = await Promise.all(
         active.map(async (listed) => {
           const target = parsePluginAgentRef(listed.ref);
@@ -164,17 +168,41 @@ export function registerAgentAccessRoutes(
           const client = candidateClient.safeParse('clientId' in entry ? entry.clientId : 'acp');
           const carriers = 'carriers' in entry ? entry.carriers : undefined;
           const hasAcp = !carriers || carriers.includes('acp');
+          const official = officialFirstPartyPluginMetadata(listed.ref);
+          const configured =
+            official &&
+            probe.row.state.status !== 'not-installed' &&
+            carriers?.some((carrier) => carrier === 'cli' || carrier === 'app_server')
+              ? (localConfiguration ??= readNativeToolConfiguration(projectRoot)).find(
+                  ({ clientId }) => clientId === official.clientId,
+                )
+              : undefined;
+          const requiresMemberProfile = officialNativeClients.some(
+            (adapter) => 'requiresMemberProfile' in adapter && sessionImplementationKey(adapter) === listed.ref,
+          );
+          const profileReadiness =
+            configured && 'profileReadiness' in configured && carriers?.length === 1
+              ? configured.profileReadiness.get(carriers[0])?.()
+              : undefined;
+          const readiness =
+            profileReadiness ??
+            (configured?.hasCredentials
+              ? ('configured' as const)
+              : probe.row.state.status === 'login-required'
+                ? ('login_required' as const)
+                : undefined);
           return {
             id: listed.ref,
             label: probe.row.label,
             clientId: client.success ? client.data : ('acp' as const),
             ...(carriers ? { memberCarriers: carriers } : {}),
             installed: probe.row.state.status !== 'not-installed',
+            ...(requiresMemberProfile && { onboardingEligible: false }),
             models: [],
             ...(hasAcp ? { acp: { agentProvider: listed.ref, command: 'plugin-agent', startupArgs: [] } } : {}),
-            ...(probe.row.state.status === 'login-required'
-              ? { readiness: { status: 'login_required' as const, checkedAt: Date.now() } }
-              : {}),
+            ...(configured?.model ? { configuredModel: configured.model, modelSource: 'tool_config' as const } : {}),
+            ...(configured?.effort ? { configuredEffort: configured.effort } : {}),
+            ...(readiness ? { readiness: { status: readiness, checkedAt: Date.now() } } : {}),
           };
         }),
       );

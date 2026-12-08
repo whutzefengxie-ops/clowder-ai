@@ -23,11 +23,13 @@ export function DocumentOwnerBinding({
   worktreeId,
   file,
   generation,
+  listenEnabled,
   changed,
 }: {
   worktreeId: string;
   file: FileData;
   generation: number;
+  listenEnabled: boolean;
   changed: (snapshot: Snapshot) => void;
 }) {
   const owner = useWorkspaceContentReview({ worktreeId, path: file.path }, generation);
@@ -40,7 +42,7 @@ export function DocumentOwnerBinding({
     file,
     openFilePath: file.path,
     worktreeId,
-    enabled: true,
+    enabled: listenEnabled,
     readGeneration: generation,
   });
   const session = useListenModeStore((s) => s.session);

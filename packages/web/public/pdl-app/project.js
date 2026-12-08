@@ -233,6 +233,9 @@ function bindProject() {
     },
     set: function (value) {
       if (value == null) {
+        const showcase = S.quickStartShowcase;
+        if (showcase?.launched && showcase.threadId === S.thread && navTabs('panel').open)
+          showcase.userClosedPanel = true;
         navTabs('panel').open = false;
         return;
       }
@@ -1616,7 +1619,7 @@ function bindProject() {
   };
 
   A.wsFile = function (d) {
-    editingOfficeFile = null;
+    if (!d.allowOpen) editingOfficeFile = null;
     const data = { p: String(d.p).replace(/:\d+(-\d+)?$/, ''), w: d.w || S.ws.wt };
     if (data.p && data.p.startsWith('/')) {
       const owner = workbenchModels()
@@ -1673,17 +1676,26 @@ function bindProject() {
       render(true);
       return Promise.resolve(true);
     }
-    return chatAction('fileOpen', data).then(function (result) {
-      if (result !== false) {
-        rtOpen('panel', projectFileKey(data), { preview: !!d.preview });
-        render(true);
-        return true;
-      }
-      return false;
+    return chatAction('fileOpen', d.allowOpen ? { ...data, requireReadable: 'true' } : data).then(function (result) {
+      if (d.allowOpen ? result?.ok !== true || !d.allowOpen() : result === false) return false;
+      editingOfficeFile = null;
+      if (d.allowOpen || d.renderHtml) S.ws.fileMode = 'render';
+      rtOpen('panel', projectFileKey(data), { preview: !!d.preview });
+      render(true);
+      return true;
     });
   };
   A.fileOpen = function (d) {
-    return A.wsFile({ p: d.v || d.p, w: d.w });
+    const p = d.v || d.p;
+    const showcase = S.quickStartShowcase;
+    if (
+      showcase?.autoOpenedPath &&
+      showcase.threadId === S.thread &&
+      quickStartHtmlPath(p, showcase.workspace) === showcase.autoOpenedPath
+    ) {
+      return A.qsOpenPreview({ path: showcase.autoOpenedPath, worktreeId: showcase.workspace.id });
+    }
+    return A.wsFile({ p: p, w: d.w });
   };
   REGION_TABS.panel.afterSwitch = function (key) {
     if (!panelScoped(key)) S.lastPanel = key;

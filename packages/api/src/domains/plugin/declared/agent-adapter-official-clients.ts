@@ -81,6 +81,7 @@ export const officialNativeClients = [
     packageName: '@clowder-ai/agent-agy',
     command: 'agy',
     terminalCommand: undefined,
+    requiresMemberProfile: true,
   },
   { ...openCodeAdapter, terminalCommand: undefined },
   { ...officialDshClient, terminalCommand: undefined },

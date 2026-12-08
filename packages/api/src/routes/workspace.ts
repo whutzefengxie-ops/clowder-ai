@@ -295,49 +295,57 @@ export const workspaceRoutes: FastifyPluginAsync<WorkspaceRouteOpts> = async (ap
   registerWorkspacePullRequestChangesRoutes(app, resolveLocalOwnerUserId, opts.pullRequestChangesDependencies);
   registerWorkspaceRootConnectionRoutes(app, resolveLocalOwnerUserId);
   // GET /api/workspace/worktrees (includes linked roots)
-  app.get<{ Querystring: { repoRoot?: string } }>('/api/workspace/worktrees', async (request, reply) => {
-    const { repoRoot } = request.query;
-    if (repoRoot) {
-      if (!isAbsoluteFilesystemPath(repoRoot)) {
-        reply.status(400);
-        return { error: 'repoRoot must be an absolute path' };
+  app.get<{ Querystring: { repoRoot?: string; authorized?: string } }>(
+    '/api/workspace/worktrees',
+    async (request, reply) => {
+      const authorized = request.query.authorized === 'true';
+      if (authorized && !workspaceDirectHuman(request, resolveLocalOwnerUserId))
+        return reply.code(401).send({ error: 'identity_required' });
+      const repoRoot = authorized ? undefined : request.query.repoRoot;
+      if (repoRoot) {
+        if (!isAbsoluteFilesystemPath(repoRoot)) {
+          reply.status(400);
+          return { error: 'repoRoot must be an absolute path' };
+        }
+        try {
+          const s = await stat(repoRoot);
+          if (!s.isDirectory()) throw new Error('not a directory');
+        } catch {
+          reply.status(400);
+          return { error: `repoRoot does not exist or is not a directory: ${repoRoot}` };
+        }
       }
-      try {
-        const s = await stat(repoRoot);
-        if (!s.isDirectory()) throw new Error('not a directory');
-      } catch {
-        reply.status(400);
-        return { error: `repoRoot does not exist or is not a directory: ${repoRoot}` };
+      const entries = await listWorktrees(
+        authorized ? process.env.CAT_CAFE_WORKSPACE_ROOT?.trim() || undefined : repoRoot || undefined,
+      );
+      // Prefix foreign repo worktree IDs with a short hash to prevent cross-repo collision
+      if (repoRoot) {
+        const prefix = createHash('sha256').update(repoRoot).digest('hex').slice(0, 6);
+        for (const e of entries) {
+          const canonicalId = e.id;
+          e.id = `${prefix}_${canonicalId}`;
+          e.canonicalId = canonicalId;
+        }
       }
-    }
-    const entries = await listWorktrees(repoRoot || undefined);
-    // Prefix foreign repo worktree IDs with a short hash to prevent cross-repo collision
-    if (repoRoot) {
-      const prefix = createHash('sha256').update(repoRoot).digest('hex').slice(0, 6);
-      for (const e of entries) {
-        const canonicalId = e.id;
-        e.id = `${prefix}_${canonicalId}`;
-        e.canonicalId = canonicalId;
-      }
-    }
-    const linked = await getLinkedRootsAsync();
-    const rootState = readLinkedRootState();
-    const all = await Promise.all(
-      [...entries, ...linked].map(async (entry) => {
-        const resolvedRoot = await canonicalWorkspaceIdentityRoot(entry);
-        return {
-          ...entry,
-          // Discovery relates a display alias to the existing F063 owner; it grants no filesystem access.
-          rootIdentity: resolvedRoot ? durableIdForCanonicalRoot(resolvedRoot) : undefined,
-          ...(resolvedRoot
-            ? { resolvedRoot, rootEpoch: rootState.rootEpochs[canonicalLinkedRootId(resolvedRoot)] ?? 0 }
-            : {}),
-        };
-      }),
-    );
-    registerWorktrees(entries);
-    return { worktrees: all };
-  });
+      const linked = await getLinkedRootsAsync();
+      const rootState = readLinkedRootState();
+      const all = await Promise.all(
+        [...entries, ...linked].map(async (entry) => {
+          const resolvedRoot = await canonicalWorkspaceIdentityRoot(entry);
+          return {
+            ...entry,
+            // Discovery relates a display alias to the existing F063 owner; it grants no filesystem access.
+            rootIdentity: resolvedRoot ? durableIdForCanonicalRoot(resolvedRoot) : undefined,
+            ...(resolvedRoot
+              ? { resolvedRoot, rootEpoch: rootState.rootEpochs[canonicalLinkedRootId(resolvedRoot)] ?? 0 }
+              : {}),
+          };
+        }),
+      );
+      if (!authorized) registerWorktrees(entries);
+      return { worktrees: all };
+    },
+  );
 
   // GET /api/workspace/tree?worktreeId=&path=&depth=
   app.get<{

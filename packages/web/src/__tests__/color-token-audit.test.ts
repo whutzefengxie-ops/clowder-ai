@@ -1,4 +1,4 @@
-import { globSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -15,7 +15,10 @@ function hasDarkUtility(line: string): boolean {
 }
 
 function darkSourceLines() {
-  const files = globSync(['**/*.ts', '**/*.tsx'], { cwd: WEB_SRC, exclude: ['**/node_modules/**', '**/*.test.*'] });
+  const files = readdirSync(WEB_SRC, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile() && /\.tsx?$/.test(entry.name) && !entry.name.includes('.test.'))
+    .map((entry) => path.relative(WEB_SRC, path.join(entry.parentPath, entry.name)))
+    .filter((file) => !file.split(path.sep).includes('node_modules'));
   return files.flatMap((file) =>
     readFileSync(path.join(WEB_SRC, file), 'utf8')
       .split(/\r?\n/)

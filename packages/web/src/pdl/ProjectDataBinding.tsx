@@ -236,6 +236,7 @@ export function ProjectDataBinding({
           worktreeId={workbench.opened.worktreeId}
           file={workbench.opened.file}
           generation={readGeneration}
+          listenEnabled={workbench.state.fileMode !== 'render' || !/\.html?$/i.test(workbench.opened.file.path)}
           changed={document.changed}
         />
       ) : null}

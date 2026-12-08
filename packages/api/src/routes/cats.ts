@@ -87,6 +87,8 @@ import {
 } from '../config/cat-config-loader.js';
 import { getCatModel } from '../config/cat-models.js';
 import { reconcileCatRegistry } from '../config/cat-registry-reconciliation.js';
+import { resolveCodexAccountLaunch } from '../config/codex-account-launch.js';
+import { readNativeCodexOfficialOAuth } from '../config/codex-native-provider-admission.js';
 import { configEventBus, createChangeSetId } from '../config/config-event-bus.js';
 import { getConfiguredMemberWindowSetting, resolveContextCapacity } from '../config/context-capacity.js';
 import { readLocalAccountSelection } from '../config/local-account-selection.js';
@@ -754,16 +756,23 @@ async function validateAccountBindingOrThrow(
   accountRef?: string | null,
   defaultModel?: string | null,
   providerName?: string | null,
-  options?: { legacyCompat?: boolean; nativeTool?: boolean; agentProvider?: string | null; carrier?: CatCarrier },
+  options?: {
+    legacyCompat?: boolean;
+    nativeTool?: boolean;
+    agentProvider?: string | null;
+    carrier?: CatCarrier;
+    isAgentProviderRegistered?: (ref: string) => boolean;
+  },
 ): Promise<void> {
-  const remote =
+  const binding =
     options?.carrier &&
     resolveRuntimeMemberSessionRef({
       clientId: client,
       carrier: options.carrier,
       agentProvider: options.agentProvider,
     });
-  if (remote && 'pluginId' in remote && officialFirstPartyPluginMetadata(remote)?.remoteHttp) {
+  const declared = binding && 'pluginId' in binding ? officialFirstPartyPluginMetadata(binding) : undefined;
+  if (declared?.remoteHttp) {
     if (accountRef?.trim()) throw new Error('远程 Agent 使用宿主提供的连接配置，无需选择模型账号。');
     return;
   }
@@ -780,7 +789,10 @@ async function validateAccountBindingOrThrow(
     if (!accountRef?.trim()) throw new Error('请为 Codex 插件成员选择 Codex 账号。');
   }
   if (options?.nativeTool) {
-    if (!catClientSupportsNativeTool(client))
+    if (
+      !catClientSupportsNativeTool(client) &&
+      !(declared && options.isAgentProviderRegistered?.(sessionImplementationKey(declared.ref)))
+    )
       throw new Error('此客户端暂不支持本机工具模式，请使用指定服务账号或受支持的 ACP 适配器');
     if (providerName === 'openai-chatgpt-pro') throw new Error('云端成员不能使用本机工具模式');
     if (!accountRef?.trim()) return;
@@ -832,23 +844,22 @@ function validateServiceTierMutationOrThrow(
   accountRef: string | undefined,
   defaultModel: string | undefined | null,
   serviceTier: CliPatch['serviceTier'],
-  touched: boolean,
+  args?: readonly string[],
+  env?: Record<string, string>,
 ): void {
-  if (!touched || serviceTier == null) return;
+  if (serviceTier == null) return;
 
-  const runtimeProfile = accountRef ? resolveByAccountRef(projectRoot, accountRef) : null;
-  const resolution = resolveCodexSpeed({
-    clientId: client,
-    authType: runtimeProfile?.authType,
-    model: defaultModel,
-    memberDefault: serviceTier,
-  });
-  if (!resolution.configurable) {
-    throw new Error('cli.serviceTier is available only for Codex OAuth bindings');
-  }
-  if (!resolution.options.includes(serviceTier)) {
-    throw new Error(`Codex Fast is not supported by model "${defaultModel ?? ''}"`);
-  }
+  const profile = client === 'openai' && accountRef ? resolveByAccountRef(projectRoot, accountRef) : null;
+  const home =
+    profile?.authType === 'oauth' && !profile.baseUrl
+      ? resolveCodexAccountLaunch(profile, { cwd: projectRoot, env: { ...process.env, ...env } }).credentialHome
+      : undefined;
+  const official = home && readNativeCodexOfficialOAuth(home, projectRoot, args);
+  if (!official) throw new Error('cli.serviceTier is available only for official Codex OAuth bindings');
+
+  const model = defaultModel?.trim() || official.model;
+  const { options } = resolveCodexSpeed({ clientId: client, authType: 'oauth', model, memberDefault: serviceTier });
+  if (!options.includes(serviceTier)) throw new Error(`Codex Fast is not supported by model "${model ?? ''}"`);
 }
 
 async function toCatResponse(
@@ -1353,15 +1364,19 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
             nativeTool: body.configurationSource === 'native_tool',
             agentProvider: body.agentProvider,
             carrier: requestedCarrier,
+            isAgentProviderRegistered: opts.isAgentProviderRegistered,
           },
         );
+        if (receipt && requestedCarrier !== 'cli' && 'cli' in body && body.cli?.serviceTier != null)
+          throw new Error('cli.serviceTier is unavailable for this carrier during quick start');
         validateServiceTierMutationOrThrow(
           projectRoot,
           body.clientId,
           accountRef ?? undefined,
           body.defaultModel,
           'cli' in body ? body.cli?.serviceTier : undefined,
-          'cli' in body && body.cli !== undefined && Object.hasOwn(body.cli, 'serviceTier'),
+          'cliConfigArgs' in body ? body.cliConfigArgs : undefined,
+          body.env,
         );
         const resolvedAvatar = resolveNativeAvatar(body.clientId, body.avatar, 'acp' in body ? body.acp : undefined);
         if (body.clientId === 'antigravity') {
@@ -1817,6 +1832,7 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
               nativeTool,
               agentProvider: effectiveAgentProvider,
               carrier: effectiveCarrier,
+              isAgentProviderRegistered: opts.isAgentProviderRegistered,
             },
           );
         } catch (err) {
@@ -1833,7 +1849,8 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
           effectiveAccountRef,
           effectiveDefaultModel,
           body.cli?.serviceTier,
-          body.cli != null && Object.hasOwn(body.cli, 'serviceTier'),
+          body.cliConfigArgs ?? currentCat.cliConfigArgs,
+          body.env ?? currentCat.env,
         );
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);

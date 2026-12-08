@@ -91,6 +91,14 @@ export function buildClaudePrintAccountEnv(
   if (options.callbackEnv?.[ANTHROPIC_PROFILE_MODE_KEY] === 'subscription') {
     for (const denyKey of SUBSCRIPTION_MODE_DENY_KEYS) envOverrides[denyKey] = null;
   }
+  const nativeProviderEnv = nativeAccount
+    ? Object.fromEntries(
+        [...SUBSCRIPTION_MODE_DENY_KEYS, 'CLAUDE_CODE_EFFORT_LEVEL'].flatMap((key) => {
+          const value = process.env[key];
+          return value === undefined ? [] : [[key, value]];
+        }),
+      )
+    : {};
   const env = {
     PATH: process.env.PATH ?? '',
     SystemRoot: process.env.SystemRoot ?? null,
@@ -115,6 +123,7 @@ export function buildClaudePrintAccountEnv(
           TMP: home,
           CLAUDE_CONFIG_DIR: home,
         }),
+    ...nativeProviderEnv,
     ...envOverrides,
     ...accountAuthEnv,
     ...(readOnly ? { CAT_CAFE_READONLY: 'true' } : {}),

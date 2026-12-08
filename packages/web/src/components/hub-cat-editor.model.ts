@@ -399,13 +399,31 @@ export function standaloneMemberRuntime(ref?: string | null) {
   switch (ref) {
     case 'plugin:local.agent-claude-code-sdk-candidate/claude-sdk':
     case 'plugin:official.agent-claude-code/claude-sdk':
-      return { clientId: 'anthropic', carrier: 'sdk' } as const;
+      return {
+        clientId: 'anthropic',
+        carrier: 'sdk',
+        nativeProfile: true,
+        managedAuth: ['api_key'],
+        managedWithoutMcp: ['api_key'],
+      } as const;
     case 'plugin:local.agent-codex-app-server-candidate/codex-app-server':
     case 'plugin:official.agent-codex/codex-app-server':
-      return { clientId: 'openai', carrier: 'app_server' } as const;
+      return {
+        clientId: 'openai',
+        carrier: 'app_server',
+        nativeProfile: true,
+        managedAuth: ['oauth', 'api_key'],
+        managedWithoutMcp: ['oauth'],
+      } as const;
     case 'plugin:local.agent-opencode-run-json-candidate/opencode-run-json':
     case 'plugin:official.agent-opencode/opencode-run-json':
-      return { clientId: 'opencode', carrier: 'cli' } as const;
+      return {
+        clientId: 'opencode',
+        carrier: 'cli',
+        nativeProfile: false,
+        managedAuth: [],
+        managedWithoutMcp: [],
+      } as const;
   }
 }
 
@@ -418,15 +436,8 @@ export function validateStandaloneMemberRuntime(
   if (runtime.clientId !== form.clientId || runtime.carrier !== form.carrier)
     throw new Error('所选 Agent 插件与当前客户端或载体不兼容，请重新选择。');
 
-  const nativeProfileCarrier =
-    (form.acpAgentProvider === 'plugin:local.agent-claude-code-sdk-candidate/claude-sdk' &&
-      form.clientId === 'anthropic' &&
-      form.carrier === 'sdk') ||
-    (form.acpAgentProvider === 'plugin:local.agent-codex-app-server-candidate/codex-app-server' &&
-      form.clientId === 'openai' &&
-      form.carrier === 'app_server');
   if (
-    nativeProfileCarrier &&
+    runtime.nativeProfile &&
     form.configurationSource === 'native_tool' &&
     !form.accountRef.trim() &&
     form.accountBindingMode !== 'override'

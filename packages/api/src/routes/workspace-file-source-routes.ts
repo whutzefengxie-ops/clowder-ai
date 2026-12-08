@@ -73,17 +73,20 @@ export function registerWorkspaceFileSourceRoutes(
           body.data.path,
           body.data.selectionEpoch,
         );
+      if (body.data.worktreeId) {
+        const { canonicalWorktreeId } = await resolveWorkspaceContentRoot(body.data.worktreeId);
+        const locator = await createWorkspaceContentSource(ownerUserId).resolveFileLocator({
+          principal: { userId: ownerUserId },
+          locator: { worktreeId: canonicalWorktreeId, path: body.data.path },
+        });
+        return { ...locator, kind: 'file' };
+      }
       let absolutePath = body.data.path;
-      if (!body.data.root && !body.data.worktreeId) {
+      if (!body.data.root) {
         absolutePath = normalizeWindowsDriveLinkPath(absolutePath);
         const prepared = await prepareAbsoluteFileDirectory(ownerUserId, absolutePath);
         if (prepared) return prepared;
       }
-      if (body.data.worktreeId)
-        absolutePath = await resolveWorkspaceFilesystemPath(
-          (await resolveWorkspaceContentRoot(body.data.worktreeId)).root,
-          body.data.path,
-        );
       if (body.data.root) {
         const requestedRoot = await realpath(body.data.root).catch((error: NodeJS.ErrnoException) => {
           if (error.code === 'ENOENT')

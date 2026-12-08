@@ -3,11 +3,14 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
+import cookie from '@fastify/cookie';
 import { catRegistry } from '@cat-cafe/shared';
 import Fastify from 'fastify';
 import { toAllCatConfigs } from '../src/config/cat-config-loader.js';
 import { readRuntimeAccountMembers, updateRuntimeCat } from '../src/config/runtime-cat-catalog.js';
+import { sessionAuthPlugin, sessionRoute } from '../src/infrastructure/session-auth.js';
 import { accountsRoutes } from '../src/routes/accounts.js';
+import { selectFakeCodexHome } from './helpers/fake-codex-home.js';
 
 let root: string;
 let saved: NodeJS.ProcessEnv;
@@ -130,6 +133,53 @@ test('native default appears without creating an account and separates absent fr
     await server.close();
   }
 });
+
+test('detected native account is read-only and visible before any member is created', async () => {
+  const catalogPath = join(root, '.cat-cafe/cat-catalog.json');
+  const catalog = JSON.parse(readFileSync(catalogPath, 'utf8'));
+  writeFileSync(catalogPath, JSON.stringify({ ...catalog, breeds: [], roster: {} }));
+  selectFakeCodexHome(root);
+  const accountsPath = join(root, '.cat-cafe/accounts.json');
+  const before = readFileSync(accountsPath, 'utf8');
+  const server = Fastify();
+  await server.register(cookie);
+  await server.register(sessionAuthPlugin);
+  await server.register(sessionRoute);
+  await server.register(accountsRoutes);
+  try {
+    const list = (query = '', auth: Record<string, string> = headers) =>
+      server.inject({ method: 'GET', url: `/api/accounts${query}`, headers: auth });
+    const current = (await list()).json().providers;
+    assert.equal(current.some((provider: { id: string }) => provider.id === 'codex'), false);
+    const query = '?nativeClientIds=openai,openai,acp';
+    assert.equal((await list(query)).statusCode, 401);
+    const session = await server.inject({ method: 'GET', url: '/api/session' });
+    const sessionCookie = session.cookies.map(({ name, value }) => `${name}=${value}`).join('; ');
+    const response = await list(query, { cookie: sessionCookie });
+    assert.equal(response.statusCode, 200, response.body);
+    const providers = response.json().providers;
+    const native = providers.filter((provider: { id: string }) => provider.id === 'codex');
+    assert.equal(native.length, 1);
+    assert.equal(native[0].authType, 'oauth');
+    assert.equal(native[0].codexLoginStatus, 'ready');
+    assert.equal(Object.hasOwn(native[0], 'nativeLogin'), false);
+    assert.equal(native[0].syntheticNative, true);
+    const backup = providers.find((provider: { id: string }) => provider.id === 'backup');
+    assert.equal(backup.displayName, '备选号');
+    assert.equal(backup.setupAvailable, true);
+    assert.equal(backup.fastEligible, false);
+    assert.deepEqual(backup.models, ['gpt-6.1-sol']);
+    assert.equal(Object.hasOwn(backup, 'baseUrl'), false);
+    assert.equal(Object.hasOwn(backup, 'envVars'), false);
+    assert.equal(response.body.includes('fixture-only'), false);
+    assert.equal(providers.some((provider: { clientId: string }) => provider.clientId === 'acp'), false);
+    assert.equal(response.body.includes('id_token'), false);
+    assert.equal(readFileSync(accountsPath, 'utf8'), before);
+  } finally {
+    await server.close();
+  }
+});
+
 
 test('local scope crosses families, excludes disabled/cloud, and persists one selection atomically', async () => {
   const server = await app();

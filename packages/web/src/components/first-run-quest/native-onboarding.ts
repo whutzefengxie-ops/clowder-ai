@@ -1,6 +1,8 @@
 import { isDshLauncher } from '@cat-cafe/shared';
 import type { CatData } from '@/hooks/useCatData';
-import { autoSlug, type HubCatEditorFormState, initialState } from '../hub-cat-editor.model';
+import type { ProfileAuthType } from '../hub-accounts.types';
+import { autoSlug, type HubCatEditorFormState, initialState, normalizeMentionPattern } from '../hub-cat-editor.model';
+import { templateForm } from '../settings/members/member-editor-state';
 import { matchesRuntime, type RuntimeChoice, runtimeDefaults } from '../settings/members/member-runtime-draft';
 import { withLegacyNativeIdentityRepair } from './native-identity-repair';
 import { usesDetectedRuntimeConfiguration } from './native-partner-config';
@@ -140,6 +142,136 @@ export function recommendNativePartners(
     const identityConflict = hasNativeIdentityConflict(partner, cats);
     return [{ ...partner, identityConflict, selected: partner.selected && !identityConflict }];
   });
+}
+
+export interface QuickStartAccount {
+  ref: string;
+  label: string;
+  authType: ProfileAuthType;
+  models: string[];
+  fastEligible: boolean;
+}
+
+export interface QuickStartRuntime extends RuntimeChoice {
+  selectable: boolean;
+  nativeAccount?: QuickStartAccount;
+  managedAccounts?: QuickStartAccount[];
+  requiresExplicitModel?: boolean;
+  readyForQuickStart?: boolean;
+  projectPath?: string;
+  carrierRuntimes?: RuntimeChoice[];
+}
+
+export interface QuickStartRoleSlot {
+  id: string;
+  form: HubCatEditorFormState;
+  selected: boolean;
+  creationRequestKey: string;
+  creationForm?: HubCatEditorFormState;
+  slotKey: string;
+  effectiveModel?: string;
+  customModel?: true;
+  roleKind: 'architect' | 'reviewer' | 'creative' | 'supplemental';
+  runtime?: QuickStartRuntime;
+  prepareRequired: boolean;
+  selectable: boolean;
+}
+
+const coreRoles = [
+  ['ragdoll', 'architect'],
+  ['maine-coon', 'reviewer'],
+  ['siamese', 'creative'],
+] as const;
+
+export function buildQuickStartTeamPlan(
+  runtimes: (RuntimeChoice &
+    Pick<QuickStartRuntime, 'nativeAccount' | 'managedAccounts' | 'projectPath' | 'requiresExplicitModel'>)[],
+  templates: TemplateCard[],
+  cats: CatData[],
+) {
+  const discovered = runtimes.map((runtime) => {
+    const nativeReady = nativeRuntimeSelectable(runtime);
+    const eligible =
+      runtime.onboardingEligible !== false &&
+      runtime.discoveryStatus !== 'adapter_missing' &&
+      runtime.discoveryStatus !== 'acp_profile_invalid' &&
+      runtime.readiness?.status !== 'not_installed';
+    const selectable = eligible && (nativeReady || (runtime.installed && !!runtime.managedAccounts?.length));
+    return {
+      ...runtime,
+      selectable,
+      readyForQuickStart:
+        selectable &&
+        !runtime.requiresExplicitModel &&
+        (!runtime.dshSetupSupported || runtime.readiness?.status === 'configured') &&
+        !runtime.agyCarrier &&
+        (nativeReady || !!runtime.managedAccounts?.some(({ authType }) => authType === 'oauth')),
+    };
+  });
+  const variantsByClient = Map.groupBy(
+    discovered.filter((runtime) => runtime.selectable && runtime.agyCarrier),
+    (runtime) => runtime.clientId,
+  );
+  const detectedRuntimes: QuickStartRuntime[] = discovered.map((runtime) => {
+    const variants = runtime.agyCarrier ? variantsByClient.get(runtime.clientId) : undefined;
+    return variants && variants.length > 1
+      ? {
+          ...runtime,
+          carrierRuntimes: variants,
+          agyCarriers: [...new Set(variants.flatMap((item) => item.agyCarrier ?? []))],
+        }
+      : runtime;
+  });
+  const clients = detectedRuntimes.filter(
+    (runtime) => runtime.selectable && (!runtime.carrierRuntimes || runtime.carrierRuntimes[0].id === runtime.id),
+  );
+  const readyClients = clients.filter((runtime) => runtime.readyForQuickStart);
+  const reservedIds = new Set(cats.map((cat) => cat.id.toLowerCase()));
+  const occupiedAliases = cats.flatMap((cat) =>
+    cat.mentionPatterns.map((pattern) => normalizeMentionPattern(pattern).toLowerCase()),
+  );
+  const reservedAliases = new Set(occupiedAliases);
+  const slots = [
+    ...coreRoles.flatMap(([templateId, kind]) => {
+      const template = templates.find(({ id }) => id === templateId);
+      return template ? [{ template, kind }] : [];
+    }),
+    ...templates
+      .filter(({ id }) => !coreRoles.some(([templateId]) => templateId === id))
+      .map((template) => ({ template, kind: 'supplemental' as const })),
+  ];
+  const roleSlots: QuickStartRoleSlot[] = slots.map(({ template, kind }, index) => {
+    const slotKey = kind === 'supplemental' ? `template:${template.id}` : kind;
+    const runtime = readyClients.length ? readyClients[index % readyClients.length] : undefined;
+    const baseId = autoSlug(template.id);
+    const baseAlias = normalizeMentionPattern(template.nickname || template.name);
+    let catId = baseId;
+    let alias = baseAlias;
+    for (let n = 2; reservedIds.has(catId); n++) {
+      const suffix = `-${n}`;
+      catId = `${baseId.slice(0, 40 - suffix.length).replace(/-+$/, '')}${suffix}`;
+    }
+    for (let n = 2; reservedAliases.has(alias.toLowerCase()); n++) alias = `${baseAlias}-${n}`;
+    reservedIds.add(catId);
+    reservedAliases.add(alias.toLowerCase());
+    return {
+      id: slotKey,
+      slotKey,
+      roleKind: kind,
+      runtime,
+      creationRequestKey: slotKey,
+      form: {
+        ...templateForm(template, [], initialState()),
+        ...(runtime && runtimeDefaults(runtime)),
+        catId,
+        mentionPatterns: alias,
+      },
+      selected: !!runtime && kind !== 'supplemental',
+      selectable: !!runtime,
+      prepareRequired: !!runtime?.dshDesktop,
+    };
+  });
+  return { detectedRuntimes, roleSlots, singleClientReuseMode: readyClients.length === 1, occupiedAliases };
 }
 
 export const SMALL_GOALS = [

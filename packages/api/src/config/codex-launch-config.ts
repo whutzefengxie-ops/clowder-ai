@@ -156,6 +156,8 @@ export function readCodexLaunchProjection(
   options: { nativeHome?: string } = {},
 ): {
   config: Record<string, unknown>;
+  model?: string;
+  effort?: string;
   layers: CodexLaunchConfigLayer[];
   requirements: Record<string, unknown>;
   hasConfiguredMcp: boolean;
@@ -201,6 +203,8 @@ export function readCodexLaunchProjection(
   );
   const legacyProfile = typeof selection.profile === 'string' ? selection.profile : undefined;
   const layers: CodexLaunchConfigLayer[] = [];
+  let model: string | undefined;
+  let effort: string | undefined;
   let hasConfiguredMcp = false;
   let nativeMcpConfig: Record<string, unknown> = {};
   let shellEnvironmentExclusions: string[] = [];
@@ -211,6 +215,8 @@ export function readCodexLaunchProjection(
     const exclude = codexConfigRecord(raw.shell_environment_policy).exclude;
     if (Array.isArray(exclude) && exclude.every((name) => typeof name === 'string'))
       shellEnvironmentExclusions = exclude;
+    if (typeof raw.model === 'string') model = raw.model;
+    if (typeof raw.model_reasoning_effort === 'string') effort = raw.model_reasoning_effort;
     const selected = codexSensitiveProjection(raw);
     layers.push({ kind, source, baseDir, config: normalizeSqliteLayer(selected, baseDir, nativeHome) });
   };
@@ -284,6 +290,8 @@ export function readCodexLaunchProjection(
   });
   return {
     config,
+    model,
+    effort,
     layers,
     requirements,
     hasConfiguredMcp: hasConfiguredMcp || Object.keys(codexConfigRecord(rawRequirements.mcp_servers)).length > 0,

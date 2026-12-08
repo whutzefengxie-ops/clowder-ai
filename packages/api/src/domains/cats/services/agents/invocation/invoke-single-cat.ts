@@ -59,6 +59,7 @@ const execFileAsync = promisify(execFile);
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
   type CatId,
@@ -87,6 +88,7 @@ import { usesNativeToolConfiguration } from '../../../../../config/cat-account-b
 import { buildCatGitIdentityEnv } from '../../../../../config/cat-git-identity.js';
 import { isPublishedCatalogSnapshotCurrent } from '../../../../../config/cat-registry-reconciliation.js';
 import { codexGatewayCredentialVersion } from '../../../../../config/codex-execution-account.js';
+import { readNativeCodexOfficialOAuth } from '../../../../../config/codex-native-provider-admission.js';
 import { parseOpenCodeModel, resolveEffectiveOpenCodeModel } from '../../../../../config/opencode-model.js';
 import { shouldTakeAction } from '../../../../../config/session-strategy.js';
 import { assertSafeTestConfigRoot } from '../../../../../config/test-config-write-guard.js';
@@ -4570,12 +4572,24 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
         timestamp: Date.now(),
       };
     }
+    const nativeCodexSpeed =
+      provider === 'openai' &&
+      catConfig?.configurationSource === 'native_tool' &&
+      Boolean(threadSpeedOverride ?? catConfig.cli?.serviceTier);
+    const nativeCodexOAuth = nativeCodexSpeed
+      ? readNativeCodexOfficialOAuth(
+          frozenExecutionBinding.codexAccountLaunch?.credentialHome ??
+            resolve(workingDirectory ?? projectRoot, process.env.CODEX_HOME?.trim() || join(homedir(), '.codex')),
+          workingDirectory ?? projectRoot,
+        )
+      : undefined;
     const requestedServiceTier =
       provider === 'openai' && catConfig
         ? (resolveCodexSpeed({
             clientId: catConfig.clientId,
-            authType: resolvedAccount?.authType,
-            model: frozenExecutionBinding.executionPreferences?.model ?? catConfig.defaultModel,
+            authType: nativeCodexSpeed ? (nativeCodexOAuth ? 'oauth' : undefined) : resolvedAccount?.authType,
+            model:
+              (frozenExecutionBinding.executionPreferences?.model ?? catConfig.defaultModel) || nativeCodexOAuth?.model,
             memberDefault: catConfig.cli?.serviceTier,
             threadOverride: threadSpeedOverride,
           }).requested ?? undefined)

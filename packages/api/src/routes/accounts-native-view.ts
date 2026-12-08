@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
-import { type AccountConfig, builtinAccountIdForClient, type ClientId } from '@cat-cafe/shared';
+import { type AccountConfig, builtinAccountFamilyForRef, builtinAccountIdForClient, type ClientId } from '@cat-cafe/shared';
 import { resolveByAccountRef } from '../config/account-resolver.js';
 import { readAccountStoreSnapshot } from '../config/account-store-snapshot.js';
 import { resolveCatCatalogPath } from '../config/cat-catalog-store.js';
@@ -10,15 +10,17 @@ import { inspectCodexLogin } from '../config/codex-account-identity.js';
 import { codexCanonicalPath, resolveCodexAccountLaunch } from '../config/codex-account-launch.js';
 import { resolveActiveProjectRoot } from '../utils/active-project-root.js';
 
-/** Defaults already used by configured local tools, without registration/bootstrap side effects. */
-export function listNativeAccountDefaults(projectRoot: string): Array<[string, AccountConfig]> {
+/** Defaults for configured members and detected local clients, without registration side effects. */
+export function listNativeAccountDefaults(
+  projectRoot: string,
+  detectedClients: readonly string[] = [],
+): Array<[string, AccountConfig]> {
   const path = resolveCatCatalogPath(resolveActiveProjectRoot());
-  if (!existsSync(path)) return [];
-  const clients = new Set(
-    Object.values(toAllCatConfigs(loadCatConfig(path)))
-      .filter((cat) => cat.id !== 'gpt-pro' && cat.cli)
-      .map((cat) => cat.clientId),
-  );
+  const cats = existsSync(path) ? Object.values(toAllCatConfigs(loadCatConfig(path))) : [];
+  const clients = new Set([
+    ...cats.filter((cat) => cat.id !== 'gpt-pro' && cat.cli).map((cat) => cat.clientId),
+    ...detectedClients.map(builtinAccountFamilyForRef).filter((client) => client !== null),
+  ]);
   const store = readAccountStoreSnapshot(projectRoot);
   return [...clients].flatMap((client) => {
     const id = builtinAccountIdForClient(client as ClientId);
@@ -33,9 +35,9 @@ export function listNativeAccountDefaults(projectRoot: string): Array<[string, A
   });
 }
 
-export function inspectNativeAccountDefaults(projectRoot: string) {
+export function inspectNativeAccountDefaults(projectRoot: string, detectedClients?: readonly string[]) {
   try {
-    return { defaults: listNativeAccountDefaults(projectRoot) };
+    return { defaults: listNativeAccountDefaults(projectRoot, detectedClients) };
   } catch {
     return { defaults: [], error: '运行成员信息读不到，本机默认账号列表未能补全' };
   }

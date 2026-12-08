@@ -1887,6 +1887,117 @@ describe('cats routes runtime CRUD', { concurrency: false }, () => {
     }
   });
 
+  it('persists the Fast tier on a native OAuth member created by a quick-start role', async () => {
+    const projectRoot = createProjectRoot();
+    process.env.CAT_TEMPLATE_PATH = join(projectRoot, 'cat-template.json');
+    const config = join(projectRoot, '.codex', 'config.toml');
+    writeFileSync(config, 'model = "gpt-5.6-sol"\n', 'utf8');
+    const Fastify = (await import('fastify')).default;
+    const { catsRoutes } = await import('../../dist/routes/cats.js');
+
+    const app = Fastify();
+    try {
+      await app.register(catsRoutes, {});
+      const request = {
+        method: 'POST',
+        url: '/api/cats',
+        headers: {
+          'x-cat-cafe-user': 'default-user',
+          'x-cat-cafe-onboarding-journey': 'quick-start-oauth',
+          'idempotency-key': 'onboarding:quick-start-oauth:role:architect',
+        },
+        payload: {
+          catId: 'quick-start-fast',
+          clientId: 'openai',
+          carrier: 'cli',
+          configurationSource: 'native_tool',
+          accountRef: 'codex',
+          defaultModel: '',
+          name: 'Quick start architect',
+          displayName: 'Quick start architect',
+          mentionPatterns: ['@quick-start-fast'],
+          color: { primary: '#111111', secondary: '#EEEEEE' },
+          roleDescription: 'Build the first project',
+          cli: { serviceTier: 'fast' },
+        },
+      };
+      const unsupported = await app.inject({
+        ...request,
+        payload: { ...request.payload, carrier: 'app_server' },
+      });
+      assert.equal(unsupported.statusCode, 400, unsupported.body);
+      assert.match(unsupported.json().error, /carrier during quick start/);
+      const response = await app.inject(request);
+      assert.equal(response.statusCode, 201, response.body);
+      assert.equal(response.json().cat.cli?.serviceTier, 'fast');
+
+      const storage = JSON.parse(readFileSync(join(projectRoot, '.cat-cafe', 'cat-catalog.json'), 'utf-8'));
+      const member = storage.breeds
+        .flatMap((breed) => breed.variants.map((variant) => ({ ...variant, catId: variant.catId ?? breed.catId })))
+        .find(({ catId }) => catId === response.json().cat.id);
+      assert.equal(member?.configurationSource, 'native_tool');
+      assert.equal(member?.defaultModel, '');
+      assert.equal(member?.cli?.serviceTier, 'fast');
+
+      writeFileSync(
+        config,
+        'model = "gpt-5.6-sol"\nmodel_provider = "fixture"\n[model_providers.fixture]\nname = "Fixture"\nbase_url = "http://127.0.0.1:59999/v1"\nwire_api = "responses"\n',
+        'utf8',
+      );
+      const rejected = await app.inject({
+        ...request,
+        headers: { 'x-cat-cafe-user': 'default-user' },
+        payload: { ...request.payload, catId: 'quick-start-fast-gateway', mentionPatterns: ['@quick-start-fast-gateway'] },
+      });
+      assert.equal(rejected.statusCode, 400, rejected.body);
+      assert.match(rejected.json().error, /OAuth/i);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('admits a native-tool member only with its registered official plugin carrier', async () => {
+    const projectRoot = createProjectRoot();
+    process.env.CAT_TEMPLATE_PATH = join(projectRoot, 'cat-template.json');
+    const Fastify = (await import('fastify')).default;
+    const { catsRoutes } = await import('../../dist/routes/cats.js');
+    const provider = 'plugin:official.agent-agy/agy';
+    let registered = false;
+    const app = Fastify();
+    try {
+      await app.register(catsRoutes, { isAgentProviderRegistered: (ref) => registered && ref === provider });
+      const request = {
+        method: 'POST',
+        url: '/api/cats',
+        headers: { 'x-cat-cafe-user': 'default-user' },
+        payload: {
+          catId: 'quick-start-native-provider',
+          clientId: 'google',
+          carrier: 'cli',
+          agentProvider: provider,
+          configurationSource: 'native_tool',
+          defaultModel: '',
+          name: 'Quick start native member',
+          displayName: 'Quick start native member',
+          mentionPatterns: ['@quick-start-native-provider'],
+          color: { primary: '#111111', secondary: '#EEEEEE' },
+          roleDescription: 'Build the first project',
+        },
+      };
+      const unavailable = await app.inject(request);
+      assert.ok([400, 409].includes(unavailable.statusCode), unavailable.body);
+      assert.equal(catRegistry.tryGet(request.payload.catId), undefined);
+
+      registered = true;
+      const created = await app.inject(request);
+      assert.equal(created.statusCode, 201, created.body);
+      assert.equal(created.json().cat.agentProvider, provider);
+      assert.equal(created.json().cat.configurationSource, 'native_tool');
+    } finally {
+      await app.close();
+    }
+  });
+
   it('POST /api/cats accepts kimi client with first-class default CLI commands', async () => {
     const projectRoot = createProjectRoot();
     process.env.CAT_TEMPLATE_PATH = join(projectRoot, 'cat-template.json');

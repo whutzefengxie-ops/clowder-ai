@@ -92,7 +92,8 @@ beforeEach(() => {
         url === '/api/config/co-creator' ? { config: { coCreator: body } } : { cat: { ...cats[0], ...body } },
       );
     }
-    if (url === '/api/accounts') return Response.json({ providers: profiles, projectPath: '/test/project' });
+    if (String(url).split('?')[0] === '/api/accounts')
+      return Response.json({ providers: profiles, projectPath: '/test/project' });
     if (url === '/api/cats') return Response.json({ cats });
     if (url === '/api/cat-templates') return Response.json({ templates: [template] });
     if (url === '/api/config/session-strategy') return Response.json({ cats: [] });
@@ -399,27 +400,27 @@ it('uses native readiness and preserves the original create body and idempotency
         ? Response.json({ error: 'reply uncertain' }, { status: 503 })
         : Response.json({ cat: { ...cats[0], id: 'native-codex' } });
     }
-    if (path === '/api/accounts') return Response.json({ providers: profiles, projectPath: '/test/project' });
+    if (String(path).split('?')[0] === '/api/accounts')
+      return Response.json({ providers: profiles, projectPath: '/test/project' });
     if (path === '/api/cat-templates') return Response.json({ templates: [template] });
     if (path === '/api/cats') return Response.json({ cats: [] });
     throw new Error(String(path));
   });
-  const {
-    candidates: partners,
-    readiness,
-    partialFailures,
-  } = await detectNativeMembers('journey-member-settings', true);
+  const { detectedRuntimes, roleSlots, readiness, partialFailures } = await detectNativeMembers(
+    'journey-member-settings',
+    true,
+  );
   expect(readiness).toEqual({ state: 'ready' });
   expect(partialFailures).toEqual(['broken']);
   expect(apiFetch).toHaveBeenCalledWith(
     '/api/agent-access/v1/detect',
     expect.objectContaining({ method: 'POST', body: '{"refresh":true}' }),
   );
-  expect(partners.find((partner) => partner.runtime.id === 'claude')).toMatchObject({
-    selected: false,
+  expect(detectedRuntimes.find((runtime) => runtime.id === 'claude')).toMatchObject({
     selectable: false,
   });
-  const partner = partners.find((candidate) => candidate.runtime.id === 'codex')!;
+  const partner = roleSlots.find((slot) => slot.runtime?.id === 'codex');
+  if (!partner) throw new Error('Expected a selectable role');
   expect(partner.selectable).toBe(true);
   expect(partner.form.accountRef).toBe('');
   await expect(createNativeMember(partner, 'journey-member-settings')).rejects.toThrow('reply uncertain');
@@ -428,7 +429,7 @@ it('uses native readiness and preserves the original create body and idempotency
   expect(calls[1]).toEqual(calls[0]);
   expect(calls[1][2]).toEqual({ mutationTimeoutMs: 90_000 });
   expect(calls[1][1]?.headers).toMatchObject({
-    'Idempotency-Key': `onboarding:journey-member-settings:cat:${partner.creationRequestKey}`,
+    'Idempotency-Key': `onboarding:journey-member-settings:role:${partner.slotKey}`,
   });
   expect(JSON.parse(String(calls[1][1]?.body))).toMatchObject({
     configurationSource: 'native_tool',
@@ -444,18 +445,18 @@ it('keeps readiness distinct from a successful empty probe and skips context IO 
     .mockResolvedValueOnce(Response.json({ readiness: { state: 'disabled', action: 'enable' }, candidates: [] }))
     .mockResolvedValueOnce(Response.json({ readiness: { state: 'ready' }, candidates: [{ id: 'bad' }] }))
     .mockResolvedValueOnce(Response.json({ error: 'offline' }, { status: 503 }));
-  await expect(detectNativeMembers('journey', false)).resolves.toEqual({
+  await expect(detectNativeMembers('journey', false)).resolves.toMatchObject({
     readiness: { state: 'disabled', action: 'enable' },
-    candidates: [],
+    roleSlots: [],
     partialFailures: [],
   });
   await expect(detectNativeMembers('journey', true)).resolves.toMatchObject({
     readiness: { state: 'failed', action: 'retry', reason: 'Invalid Agent Access detection response' },
-    candidates: [],
+    roleSlots: [],
   });
   await expect(detectNativeMembers('journey', true)).resolves.toMatchObject({
     readiness: { state: 'failed', action: 'retry', reason: 'HTTP 503' },
-    candidates: [],
+    roleSlots: [],
   });
   expect(vi.mocked(apiFetch).mock.calls.map(([url]) => url)).toEqual(Array(3).fill('/api/agent-access/v1/detect'));
 });
@@ -588,22 +589,35 @@ it('creates the probed AGY member with its chosen model and effort and the curre
               clientId: 'google',
               agyCarrier: 'native',
               installed: true,
-              models: [],
+              models: ['gemini-native'],
               readiness: { status: 'unknown', checkedAt: 1 },
             },
           ],
         })
       : path === '/api/cats' && !init?.method
         ? Response.json({ cats: [] })
-        : read(path, init),
+        : path === '/api/cats/runtime-models'
+          ? Response.json({
+              status: 'live',
+              models: [{ value: 'gemini-native', label: 'Gemini Native', efforts: [{ value: 'high', label: 'High' }] }],
+            })
+          : read(path, init),
   );
-  const { candidates: partners } = await detectNativeMembers('journey', false),
-    partner = partners[0];
-  expect(partner.selectable).toBe(true);
-  expect(partner.form.defaultModel).toBe('');
-  partner.form.defaultModel = 'gemini-native';
-  partner.form.cliEffort = 'high';
-  await createNativeMember(partner, 'journey');
+  const { roleSlots, detectedRuntimes } = await detectNativeMembers('journey', false);
+  const result = await readMemberRuntimeModels(
+    JSON.stringify({
+      quickStart: {
+        slot: roleSlots[0],
+        runtime: detectedRuntimes[0],
+        model: 'gemini-native',
+      },
+    }),
+  );
+  if (!('slot' in result)) throw new Error('Expected a quick-start slot');
+  expect(result.slot.selectable).toBe(true);
+  expect(result.slot.form.cliEffort).toBe('');
+  const selected = { ...result.slot, form: { ...result.slot.form, cliEffort: 'high' } };
+  await createNativeMember(selected, 'journey');
   expect(writes.at(-1)?.body).toMatchObject({
     defaultModel: 'gemini-native',
     cli: { effort: 'high' },
@@ -1306,4 +1320,200 @@ it.each([
     acp: { command: 'plugin-agent', startupArgs: [] },
   });
   expect(initialState(saved)).toMatchObject({ clientId, carrier: 'acp', acpAgentProvider: ref });
+});
+
+it('binds Fast to a verified native OAuth account and keeps stable role-scoped write intent', async () => {
+  const read = vi.mocked(apiFetch).getMockImplementation()!;
+  vi.mocked(apiFetch).mockImplementation(async (path, init) => {
+    if (path === '/api/agent-access/v1/detect')
+      return Response.json({
+        readiness: { state: 'ready' },
+        candidates: [
+          {
+            id: 'codex',
+            label: 'Codex',
+            clientId: 'openai',
+            installed: true,
+            memberCarriers: ['cli', 'app_server'],
+            models: ['gpt-5.6', 'gpt-5.3-codex'],
+            readiness: { status: 'configured', checkedAt: 1 },
+          },
+        ],
+      });
+    if (String(path).split('?')[0] === '/api/accounts')
+      return Response.json({
+        projectPath: '/test/project',
+        providers: [{ ...profiles[0], id: 'codex', fastEligible: true, syntheticNative: true }],
+      });
+    if (path === '/api/cat-templates')
+      return Response.json({
+        templates: ['ragdoll', 'maine-coon', 'siamese'].map((id) => ({ ...template, id, name: id, nickname: id })),
+      });
+    if (path === '/api/cats' && !init?.method) return Response.json({ cats: [] });
+    if (path === '/api/cats/runtime-models')
+      return Response.json({
+        status: 'live',
+        defaultModel: 'gpt-5.6',
+        models: [
+          { value: 'gpt-5.6', label: 'GPT 5.6' },
+          { value: 'gpt-5.3-codex', label: 'GPT 5.3 Codex' },
+        ],
+      });
+    return read(path, init);
+  });
+  const { roleSlots, detectedRuntimes } = await detectNativeMembers('test-journey', true);
+  const slot = roleSlots[0];
+  const runtime = detectedRuntimes[0];
+  const resolve = (model: string, codexSpeed: 'fast' | '') =>
+    readMemberRuntimeModels(
+      JSON.stringify({ quickStart: { slot: { ...slot, form: { ...slot.form, codexSpeed } }, runtime, model } }),
+    );
+  const selected = await resolve('gpt-5.6', 'fast');
+  expect(selected).toMatchObject({
+    slot: { form: { defaultModel: 'gpt-5.6', codexSpeed: 'fast' } },
+    capabilities: { speed: { options: expect.arrayContaining([{ value: 'fast', label: 'Fast' }]) } },
+  });
+  const incompatible = await resolve('gpt-5.3-codex', 'fast');
+  expect(incompatible).toMatchObject({
+    slot: { form: { defaultModel: 'gpt-5.3-codex', codexSpeed: '' } },
+    capabilities: { speed: { fastDisabledReason: 'model' } },
+  });
+  const appServer = await readMemberRuntimeModels(JSON.stringify({
+    quickStart: { slot: { ...slot, form: { ...slot.form, codexSpeed: 'fast' } }, runtime, carrier: 'app_server' },
+  }));
+  if (!('slot' in appServer)) throw new Error('Expected a quick-start slot');
+  expect(appServer.slot.form).toMatchObject({ carrier: 'app_server', codexSpeed: '' });
+  expect(appServer).not.toHaveProperty('capabilities.speed');
+  await createNativeMember({ ...appServer.slot, form: { ...appServer.slot.form, codexSpeed: 'fast' } }, 'test-journey');
+  expect(writes.at(-1)?.body).not.toHaveProperty('cli.serviceTier');
+  expect(writes.at(-1)?.body).not.toHaveProperty('accountRef');
+  const inherited = await resolve('', 'fast');
+  if (!('slot' in inherited)) throw new Error('Expected a quick-start slot');
+  expect(inherited.slot.form).toMatchObject({ defaultModel: '', cliEffort: '', codexSpeed: 'fast' });
+  await createNativeMember(inherited.slot, 'test-journey');
+  expect(writes.at(-1)).toMatchObject({
+    path: '/api/cats',
+    body: {
+      clientId: 'openai',
+      accountRef: 'codex',
+      configurationSource: 'native_tool',
+      defaultModel: '',
+      cli: { serviceTier: 'fast' },
+    },
+  });
+  expect(
+    vi.mocked(apiFetch).mock.calls.find(([path, init]) => path === '/api/cats' && init?.method === 'POST')?.[1]
+      ?.headers,
+  ).toMatchObject({
+    'Idempotency-Key': 'onboarding:test-journey:role:architect',
+  });
+});
+
+it('keeps a ready team available when account details cannot be read', async () => {
+  vi.mocked(apiFetch).mockImplementation(async (path) => {
+    switch (path) {
+      case '/api/agent-access/v1/detect':
+        return Response.json({
+          readiness: { state: 'ready' },
+          candidates: [
+            {
+              id: 'codex',
+              label: 'Codex',
+              clientId: 'openai',
+              installed: true,
+              models: ['gpt-5.6'],
+              readiness: { status: 'configured', checkedAt: 1 },
+            },
+          ],
+        });
+      case '/api/accounts?nativeClientIds=openai':
+        return Response.json({ error: 'Accounts unavailable' }, { status: 400 });
+      case '/api/cat-templates':
+        return Response.json({ templates: [{ ...template, id: 'ragdoll' }] });
+      case '/api/cats':
+        return Response.json({ cats: [] });
+      default:
+        throw new Error(String(path));
+    }
+  });
+  const result = await detectNativeMembers('quick-start-account-failure', false);
+  expect(result.roleSlots[0]).toMatchObject({ slotKey: 'architect', selected: true, selectable: true });
+  expect(result.detectedRuntimes[0]).not.toHaveProperty('nativeAccount');
+});
+
+it('can switch to a configured gateway account and never sends Fast on its API key', async () => {
+  const read = vi.mocked(apiFetch).getMockImplementation()!;
+  vi.mocked(apiFetch).mockImplementation(async (path, init) => {
+    if (path === '/api/agent-access/v1/detect')
+      return Response.json({
+        readiness: { state: 'ready' },
+        candidates: [
+          {
+            id: 'codex',
+            label: 'Codex',
+            clientId: 'openai',
+            installed: true,
+            models: [],
+            readiness: { status: 'configured', checkedAt: 1 },
+          },
+        ],
+      });
+    if (String(path).startsWith('/api/accounts?'))
+      return Response.json({
+        projectPath: '/test/project',
+        providers: [
+          {
+            id: 'test-gateway',
+            clientId: 'openai',
+            authType: 'api_key',
+            displayName: 'Team gateway',
+            models: ['gateway/custom-model'],
+            setupAvailable: true,
+            fastEligible: false,
+            syntheticNative: false,
+          },
+        ],
+      });
+    if (path === '/api/cat-templates') return Response.json({ templates: [{ ...template, id: 'ragdoll' }] });
+    if (path === '/api/cats' && !init?.method) return Response.json({ cats: [] });
+    if (path === '/api/cats/runtime-models') return Response.json({ status: 'unavailable', models: [] });
+    return read(path, init);
+  });
+  const {
+    roleSlots: [slot],
+    detectedRuntimes: [runtime],
+  } = await detectNativeMembers('gateway-journey', false);
+  expect(slot.form.accountRef).toBe('');
+  const resolve = (model?: string) =>
+    readMemberRuntimeModels(
+      JSON.stringify({
+        quickStart: {
+          slot: { ...slot, form: { ...slot.form, codexSpeed: 'fast' } },
+          runtime,
+          model,
+          accountRef: 'test-gateway',
+        },
+      }),
+    );
+  const unconfigured = await resolve();
+  expect(unconfigured).toMatchObject({
+    slot: { selectable: false, form: { accountRef: 'test-gateway', defaultModel: '', codexSpeed: '' } },
+    capabilities: {
+      accountOptions: [
+        { value: '', label: 'Default' },
+        { value: 'test-gateway', label: 'Team gateway' },
+      ],
+    },
+  });
+  expect(unconfigured).not.toHaveProperty('capabilities.speed');
+  const chosen = await resolve('gateway/custom-model');
+  if (!('slot' in chosen)) throw new Error('Expected a quick-start slot');
+  expect(chosen.slot.selectable).toBe(true);
+  await createNativeMember(chosen.slot, 'gateway-journey');
+  expect(writes.at(-1)?.body).toMatchObject({
+    accountRef: 'test-gateway',
+    configurationSource: 'managed_account',
+    defaultModel: 'gateway/custom-model',
+  });
+  expect(writes.at(-1)?.body).not.toHaveProperty('cli.serviceTier');
 });

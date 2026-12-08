@@ -47,6 +47,7 @@ const accountClientEnum = z.enum(['anthropic', 'openai', 'google', 'kimi', 'pi',
 
 export const projectQuerySchema = z.object({
   projectPath: z.string().optional(),
+  nativeClientIds: z.string().transform((ids) => ids.split(',')).optional(),
 });
 
 export const createBodySchema = z

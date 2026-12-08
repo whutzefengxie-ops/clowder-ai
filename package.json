@@ -64,6 +64,7 @@
     "threads:autosave:uninstall": "./scripts/thread-exports-autosave.sh uninstall",
     "dev": "pnpm -r --parallel run dev",
     "build": "pnpm -r run build",
+    "typecheck": "pnpm -r --filter \"!@cat-cafe/operator-cli\" exec tsc --noEmit",
     "build:app-assist": "node desktop/scripts/build-app-assist.cjs",
     "lint": "pnpm -r run lint",
     "check:sources": "pnpm check:vendor-stylesheets && pnpm check:no-provider-canary-residue && pnpm check:agent-provider-boundary && pnpm check:no-plugin-id-in-host && pnpm check:f290-product-copy && pnpm check:f290-workbench-boundary && pnpm check:dir-size && pnpm check:host-kernel-guards && pnpm check:daemon-lifecycle && pnpm check:capability-tips && pnpm check:co-creation-docs-lane && pnpm check:review-completion-routing && pnpm check:skills:references && pnpm check:skills:surfaces && pnpm check:env-registry && pnpm check:env-example && pnpm check:worktree-reaper && pnpm check:node-runtime-guard && pnpm check:prompt-time-apis && pnpm check:followup-tails && pnpm check:scripts-ascii-only && pnpm check:f212-reconciliation-eval && pnpm check:site-css && pnpm check:brand-guard",

@@ -34,7 +34,7 @@ for (const source of ['project', 'local', 'user', 'clean']) {
   test(`the ordinary official print grant checks managed OAuth ${source} settings before launch`, async (t) => {
     assert.equal(process.env.CAT_CAFE_TEST_SANDBOX, '1');
     const parent = resolve(tmpdir());
-    const root = await mkdtemp(join(parent, 'claude-print-oauth-settings-'));
+    const root = await mkdtemp(join(parent, 'print-'));
     const activation = new AbortController();
     const previous = process.env;
     process.env = {
@@ -142,3 +142,31 @@ for (const source of ['project', 'local', 'user', 'clean']) {
     }
   });
 }
+
+test('native print keeps shell gateway auth and default model while subscription still scrubs them', (t) => {
+  const gateway = {
+    ANTHROPIC_AUTH_TOKEN: 'fixture-gateway-token',
+    ANTHROPIC_BASE_URL: 'https://claude-gateway.invalid/v1',
+    ANTHROPIC_API_KEY: 'fixture-gateway-api-key',
+    ANTHROPIC_MODEL: 'fixture-configured-model',
+  };
+  const previous = process.env;
+  process.env = { ...previous, ...gateway };
+  t.after(() => { process.env = previous; });
+  const native = buildClaudePrintAccountEnv(
+    { executionPreferences: { configurationSource: 'native_tool', nativeAuthentication: true, model: '', effort: '' } },
+    'isolated-test-home',
+    true,
+    {},
+    false,
+  );
+  for (const [key, value] of Object.entries(gateway)) assert.equal(native[key], value, key);
+  const subscription = buildClaudePrintAccountEnv(
+    { callbackEnv: { CAT_CAFE_ANTHROPIC_PROFILE_MODE: 'subscription' } },
+    'isolated-test-home',
+    false,
+    { CLAUDE_CODE_OAUTH_TOKEN: token },
+    false,
+  );
+  for (const key of Object.keys(gateway)) assert.equal(subscription[key], null, key);
+});

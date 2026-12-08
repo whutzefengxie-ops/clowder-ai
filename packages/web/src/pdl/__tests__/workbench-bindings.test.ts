@@ -153,6 +153,35 @@ async function ready() {
   await waitFor(() => expect(hook.result.current.project().git.gitLoading).toBe(false));
   return hook;
 }
+const authorizedProjectRootId = 'f063_root_v1_' + 'a'.repeat(64);
+it.each([
+  { projectPath: '/project/nested', expected: { id: authorizedProjectRootId, prefix: 'nested' } },
+  { projectPath: '/project-neighbor', expected: { id: null } },
+  { projectPath: 'default', expected: { id: null } },
+])('uses authorized quick-start worktree identity for $projectPath', async ({ projectPath, expected }) => {
+  const requests: { path: string; method: string }[] = [];
+  vi.mocked(apiFetch).mockImplementation(async (path, init) => {
+    requests.push({ path: String(path), method: init?.method ?? 'GET' });
+    return response({
+      worktrees: [
+        { id: 'display-nested', root: '/project/nested' },
+        { id: 'display-neighbor', root: '/project-neighbor', resolvedRoot: '/project-neighbor' },
+        { id: 'display-project', root: '/project', rootIdentity: authorizedProjectRootId, resolvedRoot: '/project' },
+      ],
+    });
+  });
+  const data = fixtureData();
+  const threads = data.threads.map((thread) => (thread.id === data.threadId ? { ...thread, projectPath } : thread));
+  const hook = renderHook(() => useWorkbenchBindings({ ...data, threads }, workspace));
+  const binding = await hook.result.current.action('qsWorkspace', {});
+  vi.mocked(apiFetch).mockClear();
+  expect(requests).toEqual(
+    projectPath === 'default' ? [] : [{ path: '/api/workspace/worktrees?authorized=true', method: 'GET' }],
+  );
+  if (expected.id) expect(binding).toMatchObject(expected);
+  else expect(binding).toEqual(expected);
+});
+
 it('pulls an opened file only when projected and holds its full base while a reappearance pull is pending', async () => {
   let needed: boolean | number = false,
     commit!: () => void;
@@ -1022,4 +1051,16 @@ it('keeps bare-repository commits while status and health require a worktree, an
   damaged = true;
   await act(() => hook.result.current.action('refresh', { k: 'git' }));
   await waitFor(() => expect(hook.result.current.project().git.gitError).toBe('git_unavailable'));
+});
+
+it('checks authorized file sources before selecting a file for automatic preview', async () => {
+  const hook = await ready();
+  const fetch = vi.mocked(apiFetch);
+  const read = () => hook.result.current.action('fileOpen', { p: 'demo.html', w: 'wt', requireReadable: 'true' });
+  fetch.mockResolvedValueOnce(response({ error: 'access_denied' }, 403));
+  await act(async () => {
+    expect(await read()).toEqual({ ok: false });
+  });
+  expect(hook.result.current.data.opened).toBeNull();
+  expect(fetch.mock.calls.map(([path]) => path)).toContain('/api/workspace/resolve-file-source');
 });

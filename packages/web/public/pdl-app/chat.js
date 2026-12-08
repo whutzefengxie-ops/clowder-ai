@@ -299,6 +299,15 @@ function receiveChatData(next) {
           return [m.id, m];
         }),
       );
+      const delta = received.diff.collections.messages;
+      if (S.quickStartShowcase?.launched && S.quickStartShowcase.threadId === received.value.threadId) {
+        const messages = delta.added.concat(delta.changed).map(function (id) {
+          return chatMessageIndex.get(id);
+        });
+        queueMicrotask(function () {
+          void syncQuickStartPreview(messages);
+        });
+      }
     }
     if (changed.includes('playback')) {
       const playback = chatDataSnapshot.playback;
@@ -575,6 +584,10 @@ function chatLive(id, turn, threadId) {
   if (!source || (turn != null && !chatReplying(turn))) return '';
   return source[id] === 'done' ? '' : source[id] || '';
 }
+function chatActionFailure(error) {
+  if (error.name !== 'PdlReadError') toast(error.message);
+  return false;
+}
 function chatAction(name, d, el) {
   let previousThread;
   return Promise.resolve()
@@ -592,10 +605,7 @@ function chatAction(name, d, el) {
         return value;
       });
     })
-    .catch(function (error) {
-      if (error.name !== 'PdlReadError') toast(error.message);
-      return false;
-    });
+    .catch(chatActionFailure);
 }
 let sidebarThreadTiming = null;
 function sidebarThreadRouteChanged(event) {

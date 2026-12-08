@@ -1,9 +1,17 @@
+import { type CatCarrier, getCliEffortOptionsForProvider, resolveCodexSpeed } from '@cat-cafe/shared';
+import type { QuickStartRoleSlot, QuickStartRuntime } from '../../first-run-quest/native-onboarding';
 import { serializeCommandArgs } from '../../hub-cat-editor.acp';
 import { usesAgyAcp, usesAgyNative } from '../../hub-cat-editor.agy';
-import { type HubCatEditorFormState, initialState, splitCommandArgs } from '../../hub-cat-editor.model';
+import {
+  carrierOptionsForClient,
+  type HubCatEditorFormState,
+  initialState,
+  splitCommandArgs,
+} from '../../hub-cat-editor.model';
 import { resolveDraftCarrier } from './member-carrier-compat';
 import type { MemberDraft } from './member-editor-state';
 import type { NativeLoginState } from './native-login-state';
+import type { MemberCatalog } from './useRuntimeCatalog';
 
 export interface RuntimeChoice {
   id: string;
@@ -194,4 +202,110 @@ export function switchMemberRuntime(draft: MemberDraft, next: RuntimeChoice): Me
   // Fill every key, including optional undefined values omitted by JSON draft storage.
   const fields = restored ? pickRuntime(restored) : defaults;
   return { ...draft, runtimeDrafts, form: { ...draft.form, ...fields } };
+}
+
+export function resolveQuickStartRuntimeDraft(
+  slot: Pick<QuickStartRoleSlot, 'runtime' | 'form'>,
+  runtime: QuickStartRuntime,
+  carrier?: CatCarrier | 'native',
+) {
+  const modes = runtime.agyCarriers ?? (runtime.agyCarrier ? [runtime.agyCarrier] : []);
+  const previous = slot.runtime?.id === runtime.id ? slot.runtime : undefined;
+  const mode = modes.find((value) => value === carrier) ?? previous?.agyCarrier ?? runtime.agyCarrier ?? modes[0];
+  const variant = runtime.carrierRuntimes?.find((candidate) => candidate.agyCarrier === mode);
+  const transports = runtime.memberCarriers ?? [];
+  const transport = mode
+    ? mode === 'acp'
+      ? 'acp'
+      : (transports.find((value) => value !== 'acp') ?? 'cli')
+    : transports.find((value) => value === carrier);
+  const next = {
+    ...runtime,
+    ...variant,
+    ...(mode && { agyCarrier: mode }),
+    ...(transport && { memberCarrier: transport }),
+  };
+  const switched =
+    slot.runtime?.id !== next.id ||
+    slot.runtime?.agyCarrier !== mode ||
+    (transport !== undefined && transport !== slot.form.carrier);
+  const form = {
+    ...slot.form,
+    ...(switched && runtimeDefaults(next)),
+    ...(mode && { agyTrustedWorkspaces: runtime.projectPath }),
+  };
+  const carrierOptions = modes.length
+    ? modes.length > 1
+      ? modes.map((value) => ({ value, label: value === 'acp' ? 'Official ACP' : 'Native' }))
+      : undefined
+    : transports.length > 1
+      ? carrierOptionsForClient(form.clientId, transports)
+      : undefined;
+  return { runtime: next, form, carrierOptions, requiresModel: Boolean(mode || next.requiresExplicitModel) };
+}
+
+const defaultRuntimeChoice = { value: '', label: 'Default' };
+
+export function resolveQuickStartModelDraft(
+  form: HubCatEditorFormState,
+  runtime: QuickStartRuntime,
+  catalog: MemberCatalog,
+  requestedModel?: string,
+  customModel = false,
+) {
+  const models =
+    catalog.models.length || form.accountRef
+      ? catalog.models
+      : runtime.models.map((value) => ({ value, label: value }));
+  const reportedDefault = catalog.defaultModel || (form.accountRef ? undefined : runtime.configuredModel);
+  const selected = (requestedModel ?? form.defaultModel).trim();
+  const listed = models.some(({ value }) => value === selected);
+  const explicitModel = listed || customModel ? selected : '';
+  const effectiveModel = explicitModel || reportedDefault;
+  const modelOptions = [defaultRuntimeChoice, ...models];
+  if (explicitModel && !listed) modelOptions.push({ value: explicitModel, label: explicitModel });
+  const row = catalog.models.find(({ value }) => value === effectiveModel);
+  const provider = form.provider || form.clientId;
+  const efforts =
+    row?.efforts ??
+    catalog.effortOptions ??
+    getCliEffortOptionsForProvider(provider, row?.resolvedModel ?? effectiveModel)?.map((value) => ({
+      value,
+      label: value,
+    }));
+  const fallbackEffort = catalog.defaultEffort ?? (form.accountRef ? undefined : runtime.configuredEffort);
+  const cliEffort = efforts?.find(({ value }) => value === form.cliEffort)?.value ?? '';
+  const speedAccount = form.accountRef
+    ? runtime.managedAccounts?.find(({ ref }) => ref === form.accountRef)
+    : runtime.nativeAccount;
+  const speed = resolveCodexSpeed({
+    clientId: form.clientId,
+    authType: speedAccount?.fastEligible ? speedAccount.authType : undefined,
+    model: effectiveModel,
+    memberDefault: form.codexSpeed || null,
+  });
+  return {
+    effectiveModel,
+    form: {
+      ...form,
+      defaultModel: explicitModel,
+      cliEffort,
+      codexSpeed: speed.requested ?? ('' as const),
+    },
+    capabilities: {
+      modelOptions,
+      effortOptions: efforts?.length ? [defaultRuntimeChoice, ...efforts] : null,
+      defaultModelLabel: catalog.defaultModelLabel || reportedDefault,
+      defaultEffortLabel: efforts?.length ? catalog.defaultEffortLabel || fallbackEffort || undefined : undefined,
+      ...(speed.configurable && {
+        speed: {
+          options: [
+            defaultRuntimeChoice,
+            ...speed.options.map((value) => ({ value, label: value === 'fast' ? 'Fast' : 'Standard' })),
+          ],
+          ...(!speed.options.includes('fast') && { fastDisabledReason: 'model' as const }),
+        },
+      }),
+    },
+  };
 }

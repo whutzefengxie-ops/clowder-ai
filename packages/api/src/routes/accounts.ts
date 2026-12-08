@@ -12,6 +12,7 @@ import { resolve } from 'node:path';
 import type { AccountConfig } from '@cat-cafe/shared';
 import type { FastifyPluginAsync } from 'fastify';
 import { inspectAccountCatalog, readAccountStoreSnapshot } from '../config/account-store-snapshot.js';
+import { readNativeCodexOfficialOAuth } from '../config/codex-native-provider-admission.js';
 import { prepareAgyAccount } from '../config/agy-account.js';
 import type { AgyKeychainIdentityInspector } from '../config/agy-quota-identity.js';
 import { resolveCatCatalogPath } from '../config/cat-catalog-store.js';
@@ -43,6 +44,7 @@ import { inspectNativeAccountDefaults } from './accounts-native-view.js';
 import { resolveAccountProjectRoot } from './accounts-project-root.js';
 import { createBodySchema, deleteBodySchema, projectQuerySchema, updateBodySchema } from './accounts-schemas.js';
 import { accountToViewAsync, deriveAccountId } from './accounts-view.js';
+import { pluginAccessError, requirePluginReadAccess } from './plugin-access-guards.js';
 
 function resolveGlobalConfigRoot(projectRoot?: string): string {
   const envRoot = process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT?.trim();
@@ -108,7 +110,12 @@ export const accountsRoutes: FastifyPluginAsync<{
       reply.status(400);
       return { error: 'Invalid query', details: parsed.error.issues };
     }
-    const projectRoot = await resolveAccountProjectRoot(parsed.data.projectPath);
+    const { projectPath, nativeClientIds } = parsed.data;
+    if (nativeClientIds) {
+      const access = requirePluginReadAccess(request);
+      if ('error' in access) return pluginAccessError(reply, access);
+    }
+    const projectRoot = await resolveAccountProjectRoot(projectPath);
     if (!projectRoot) {
       reply.status(400);
       return { error: 'Invalid project path: must be an existing directory under allowed roots' };
@@ -127,7 +134,7 @@ export const accountsRoutes: FastifyPluginAsync<{
             viewOptions,
           ),
       );
-      const nativeDefaults = inspectNativeAccountDefaults(projectRoot);
+      const nativeDefaults = inspectNativeAccountDefaults(projectRoot, nativeClientIds);
       for (const [id, account] of nativeDefaults.defaults) {
         if (!snapshot.entries[id] && !snapshot.unavailableAccounts.some((row) => row.accountRef === id))
           viewTasks.push(accountToViewAsync(id, account, false, projectRoot, true, viewOptions));
@@ -135,7 +142,31 @@ export const accountsRoutes: FastifyPluginAsync<{
       const providers = await Promise.all(viewTasks);
       return {
         projectPath: projectRoot,
-        providers,
+        providers: nativeClientIds
+          ? providers
+              .filter(({ clientId }) => clientId && nativeClientIds.includes(clientId))
+              .map((view) => {
+                const { id, clientId, authType, codexLoginStatus, displayName, models } = view;
+                const syntheticNative = !snapshot.entries[id];
+                const setupAvailable =
+                  !syntheticNative &&
+                  (authType === 'api_key'
+                    ? view.hasApiKey
+                    : view.codex?.status === 'ready' ||
+                      view.claudeTokenStatus === 'saved' ||
+                      view.agyLoginStatus === 'ready' ||
+                      view.agyLoginStatus === 'refreshable' ||
+                      view.kimiLoginReady === true ||
+                      !!view.googleCloud);
+                const codexHome = view.codex?.credentialHome ?? view.nativeLogin?.home;
+                const fastEligible = Boolean(
+                  clientId === 'openai' && authType === 'oauth' && !view.baseUrl && codexHome &&
+                  (view.codex?.status === 'ready' || codexLoginStatus === 'ready') &&
+                  readNativeCodexOfficialOAuth(codexHome, projectRoot),
+                );
+                return { id, clientId, authType, codexLoginStatus, displayName, models, setupAvailable, fastEligible, syntheticNative };
+              })
+          : providers,
         unavailableAccounts: snapshot.unavailableAccounts,
         ...(nativeDefaults.error ? { nativeDefaultsError: nativeDefaults.error } : {}),
       };

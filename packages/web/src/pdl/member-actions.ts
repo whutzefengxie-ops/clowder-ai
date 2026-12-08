@@ -1,5 +1,6 @@
 import {
   type AssetCanonItem,
+  builtinAccountIdForClient,
   type CatCarrier,
   type CatVoiceOption,
   type CharacterAssetBinding,
@@ -7,13 +8,16 @@ import {
   type MemberVisualAssets,
   type PluginManagerDetail,
   type PluginManagerDetailResponse,
+  resolveCodexSpeed,
 } from '@cat-cafe/shared';
 import type { CoCreatorConfig, ConfigData } from '@/components/config-viewer-types';
 import { buildNativeCreationPayload } from '@/components/first-run-quest/native-creation-payload';
 import {
-  type NativePartner,
+  buildQuickStartTeamPlan,
   nativeRuntimeSelectable,
-  recommendNativePartners,
+  type QuickStartAccount,
+  type QuickStartRoleSlot,
+  type QuickStartRuntime,
 } from '@/components/first-run-quest/native-onboarding';
 import type { TemplateCard } from '@/components/first-run-quest/TemplateStep';
 import type { AccountsResponse } from '@/components/hub-accounts.types';
@@ -30,14 +34,12 @@ import {
   type HubCatEditorFormState,
   initialState,
   type StrategyFormState,
+  standaloneMemberRuntime,
   toCodexRuntimeSettings,
   toStrategyForm,
 } from '@/components/hub-cat-editor.model';
 import type { CatStrategyEntry } from '@/components/hub-strategy-types';
-import {
-  type AgentAccessReadinessView,
-  readAgentAccessDetection,
-} from '@/components/settings/members/agent-access-discovery';
+import { readAgentAccessDetection } from '@/components/settings/members/agent-access-discovery';
 import {
   DSH_SETUP_TIMEOUT_MS,
   type DshInspection,
@@ -49,7 +51,11 @@ import {
   readMemberDraft,
   templateForm,
 } from '@/components/settings/members/member-editor-state';
-import { runtimeDefaults } from '@/components/settings/members/member-runtime-draft';
+import {
+  resolveQuickStartModelDraft,
+  resolveQuickStartRuntimeDraft,
+  runtimeDefaults,
+} from '@/components/settings/members/member-runtime-draft';
 import { memberRuntimeTools } from '@/components/settings/members/member-runtime-tools';
 import { saveMemberExtras } from '@/components/settings/members/member-save-extras';
 import { MEMBER_WRITE_TIMEOUT_MS, saveMemberRecord } from '@/components/settings/members/member-save-record';
@@ -289,8 +295,103 @@ export async function runMemberProviderSetup(op: string, body: string) {
     : receipt;
 }
 
-export async function readMemberRuntimeModels(body: string): Promise<MemberCatalog> {
+type QuickStartModelRequest = {
+  slot: QuickStartRoleSlot;
+  runtime: QuickStartRuntime;
+  model?: string;
+  customModel?: true;
+  accountRef?: string;
+  carrier?: CatCarrier | NonNullable<QuickStartRuntime['agyCarrier']>;
+};
+
+async function readQuickStartRoleModels({
+  slot,
+  runtime,
+  model,
+  customModel,
+  carrier,
+  accountRef,
+}: QuickStartModelRequest) {
+  const draft = resolveQuickStartRuntimeDraft(slot, runtime, carrier);
+  const nativeReady = nativeRuntimeSelectable(draft.runtime);
+  const managedAccounts = draft.runtime.managedAccounts ?? [];
+  const sameRuntime = slot.runtime?.id === draft.runtime.id;
+  const requestedAccount = accountRef ?? (sameRuntime ? slot.form.accountRef : '');
+  const account =
+    managedAccounts.find(({ ref }) => ref === requestedAccount) ?? (nativeReady ? undefined : managedAccounts[0]);
+  const form: HubCatEditorFormState = {
+    ...draft.form,
+    accountRef: account?.ref ?? '',
+    configurationSource: account ? 'managed_account' : 'native_tool',
+  };
+  const selected = model ?? form.defaultModel;
+  const target = draft.runtime.dshDesktop
+    ? { runtimeId: draft.runtime.id, dshDesktop: true }
+    : {
+        ...(form.acpAgentProvider
+          ? { ref: form.acpAgentProvider, onboarding: true as const }
+          : { runtimeId: draft.runtime.id }),
+        ...(account && { accountRef: account.ref }),
+        model: selected || undefined,
+      };
+  const catalog = await fetchMemberRuntimeModels(target).catch(
+    (): MemberCatalog => ({ status: 'unavailable', models: [] }),
+  );
+  const keepCustom =
+    customModel === true || (model === undefined && slot.runtime?.id === runtime.id && slot.customModel === true);
+  const fallback = account?.models.map((value) => ({ value, label: value })) ?? [];
+  const current = resolveQuickStartModelDraft(
+    form,
+    draft.runtime,
+    catalog.models.length || !fallback.length ? catalog : { ...catalog, models: fallback },
+    model,
+    keepCustom,
+  );
+  const { speed, ...capabilities } = current.capabilities;
+  const supportsTier = current.form.carrier === 'cli';
+  const accountOptions = [
+    ...(nativeReady ? [{ value: '', label: 'Default' }] : []),
+    ...managedAccounts.map(({ ref, label }) => ({ value: ref, label })),
+  ];
+  return {
+    slot: {
+      ...slot,
+      runtime: draft.runtime,
+      form: supportsTier ? current.form : { ...current.form, codexSpeed: '' as const },
+      effectiveModel: current.effectiveModel,
+      customModel: keepCustom && current.form.defaultModel ? (true as const) : undefined,
+      prepareRequired: !!draft.runtime.dshDesktop,
+      selectable:
+        draft.runtime.selectable &&
+        (!(draft.requiresModel || account?.authType === 'api_key') || !!current.form.defaultModel),
+    },
+    capabilities: {
+      ...capabilities,
+      ...(supportsTier && speed && { speed }),
+      carrierOptions: draft.carrierOptions,
+      accountOptions,
+    },
+  };
+}
+
+type QuickStartModelResult = Awaited<ReturnType<typeof readQuickStartRoleModels>>;
+type RuntimeModelTarget = {
+  dshDesktop?: boolean;
+  runtimeId?: string;
+  savedModel?: string;
+  accountRef?: string;
+  ref?: string;
+};
+
+export async function readMemberRuntimeModels(body: string): Promise<MemberCatalog | QuickStartModelResult> {
   const target = JSON.parse(body);
+  return target.quickStart ? readQuickStartRoleModels(target.quickStart) : fetchMemberRuntimeModels(target, body);
+}
+
+async function fetchMemberRuntimeModels(
+  target: RuntimeModelTarget,
+  body = JSON.stringify(target),
+): Promise<MemberCatalog> {
   if (target.dshDesktop) {
     const inspection = await dshSetupRequest<DshInspection>('inspect', { runtimeId: target.runtimeId }).catch(
       (error: Error) => error,
@@ -327,39 +428,83 @@ export async function readMemberRuntimeModels(body: string): Promise<MemberCatal
   });
 }
 
-export async function detectNativeMembers(
-  journeyId: string,
-  refresh: boolean,
-): Promise<{
-  readiness: AgentAccessReadinessView;
-  candidates: (NativePartner & { selectable: boolean })[];
-  partialFailures: string[];
-}> {
+type QuickStartAccountsResponse = {
+  projectPath: string;
+  providers: Array<{
+    id: string;
+    clientId?: HubCatEditorFormState['clientId'];
+    displayName: string;
+    authType: QuickStartAccount['authType'];
+    models: string[];
+    setupAvailable: boolean;
+    fastEligible: boolean;
+    syntheticNative: boolean;
+  }>;
+};
+
+export async function detectNativeMembers(_journeyId: string, refresh: boolean) {
   const detected = await readAgentAccessDetection(refresh);
   const partialFailures = (detected.partialFailures ?? []).map((failure) => failure.id);
-  if (detected.readiness.state !== 'ready') return { readiness: detected.readiness, candidates: [], partialFailures };
-  const [templates, roster, accounts] = await Promise.all([
+  if (detected.readiness.state !== 'ready')
+    return { ...buildQuickStartTeamPlan([], [], []), readiness: detected.readiness, partialFailures };
+  const clientIds = [
+    ...new Set(detected.candidates.filter(({ installed }) => installed).map(({ clientId }) => clientId)),
+  ];
+  const accountsPath = clientIds.length
+    ? `/api/accounts?nativeClientIds=${encodeURIComponent(clientIds.join(','))}`
+    : '/api/accounts';
+  const [templates, roster, accounts, directory] = await Promise.all([
     request<{ templates: TemplateCard[] }>('/api/cat-templates'),
     request<{ cats: CatData[] }>('/api/cats'),
-    request<AccountsResponse>('/api/accounts'),
+    request<QuickStartAccountsResponse>(accountsPath).catch(() => undefined),
+    detected.candidates.some(({ id }) => id.startsWith('plugin:'))
+      ? request<AgentClientDirectory>('/api/agent-providers').catch(() => undefined)
+      : undefined,
   ]);
-  const candidates = recommendNativePartners(detected.candidates, templates.templates, roster.cats, journeyId).map(
-    (partner) => ({
-      ...partner,
-      runtime: { ...partner.runtime, acpMaxDefault: defaultAcpPoolMaxProcesses(partner.runtime.clientId) },
-      form:
-        !partner.existingId && partner.runtime.agyCarrier
-          ? { ...partner.form, agyTrustedWorkspaces: accounts.projectPath }
-          : partner.form,
-      selectable: nativeRuntimeSelectable(partner.runtime, partner.form),
-    }),
-  );
-  return { readiness: detected.readiness, candidates, partialFailures };
+  const contributions = directory?.libraries.flatMap(({ clients }) => clients) ?? [];
+  const hydratedRuntimes = detected.candidates.map((runtime) => {
+    const contribution = contributions.find((client) => client.ref === runtime.id && client.available);
+    const matching = accounts?.providers.filter(({ clientId }) => clientId === runtime.clientId) ?? [];
+    const toAccount = ({ id, displayName, authType, models, fastEligible }: (typeof matching)[number]) => ({
+      ref: id,
+      label: displayName,
+      authType,
+      models,
+      fastEligible,
+    });
+    const native = matching.find(
+      ({ id, fastEligible }) => id === builtinAccountIdForClient(runtime.clientId) && fastEligible,
+    );
+    const standalone = standaloneMemberRuntime(runtime.id);
+    const managedAccounts = matching
+      .filter(
+        ({ syntheticNative, setupAvailable, authType }) =>
+          !syntheticNative &&
+          setupAvailable &&
+          (!standalone || standalone.managedAuth.some((supported) => supported === authType)),
+      )
+      .map(toAccount);
+    return {
+      ...runtime,
+      ...(contribution?.carriers && { memberCarriers: contribution.carriers }),
+      ...(contribution?.agyCarriers && { agyCarriers: contribution.agyCarriers }),
+      ...(contribution?.isFirstParty ? { isFirstParty: true as const } : {}),
+      ...(native && { nativeAccount: toAccount(native) }),
+      managedAccounts,
+      requiresExplicitModel: standalone?.carrier === 'sdk',
+      projectPath: accounts?.projectPath,
+    };
+  });
+  return {
+    ...buildQuickStartTeamPlan(hydratedRuntimes, templates.templates, roster.cats),
+    readiness: detected.readiness,
+    partialFailures,
+  };
 }
 
 /** A DSH Desktop partner is prepared (private Desktop configuration) before it is created; the prepared form is kept by
  * the caller so a retry sends the same body under the same idempotency key. */
-export function prepareNativePartner(partner: NativePartner) {
+export function prepareNativePartner(partner: QuickStartRoleSlot) {
   return prepareNativeMember(partner.form, undefined, partner.runtime);
 }
 
@@ -369,8 +514,25 @@ async function readMemberAdapter(ref?: string | null) {
   return libraries.flatMap((library) => library.clients).find((client) => client.ref === ref && client.available);
 }
 
-export async function createNativeMember(partner: NativePartner, journeyId: string) {
-  const form = partner.creationForm ?? partner.form;
+export async function createNativeMember(slot: QuickStartRoleSlot, journeyId: string) {
+  const draft = slot.creationForm ?? slot.form;
+  const managed = slot.runtime?.managedAccounts?.find(({ ref }) => ref === draft.accountRef);
+  const account = draft.accountRef ? managed : slot.runtime?.nativeAccount;
+  const model = draft.defaultModel || slot.effectiveModel;
+  const standalone = standaloneMemberRuntime(draft.acpAgentProvider);
+  const speed = resolveCodexSpeed({
+    clientId: draft.clientId,
+    authType: draft.carrier === 'cli' && account?.fastEligible ? account.authType : undefined,
+    model,
+    memberDefault: draft.codexSpeed || null,
+  });
+  const form: HubCatEditorFormState = {
+    ...draft,
+    codexSpeed: speed.requested ?? '',
+    ...(!managed && account && speed.requested && { accountRef: account.ref }),
+    ...(managed &&
+      standalone?.managedWithoutMcp.some((authType) => authType === managed.authType) && { mcpSupport: false }),
+  };
   const adapter = await readMemberAdapter(form.acpAgentProvider);
   const receipt = await request<{ cat: CatData }>(
     '/api/cats',
@@ -379,9 +541,14 @@ export async function createNativeMember(partner: NativePartner, journeyId: stri
       headers: {
         'Content-Type': 'application/json',
         'X-Cat-Cafe-Onboarding-Journey': journeyId,
-        'Idempotency-Key': `onboarding:${journeyId}:cat:${partner.creationRequestKey}`,
+        'Idempotency-Key': `onboarding:${journeyId}:role:${slot.slotKey}`,
       },
-      body: JSON.stringify(buildNativeCreationPayload(form, { adapter })),
+      body: JSON.stringify(
+        buildNativeCreationPayload(form, {
+          adapter,
+          accountAuthType: account?.fastEligible ? account.authType : managed?.authType,
+        }),
+      ),
     },
     { mutationTimeoutMs: MEMBER_WRITE_TIMEOUT_MS },
   );
