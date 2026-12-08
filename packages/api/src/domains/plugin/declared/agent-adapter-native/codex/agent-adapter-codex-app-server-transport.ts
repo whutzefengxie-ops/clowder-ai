@@ -3,6 +3,7 @@ import { mkdtemp, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { catRegistry } from '@cat-cafe/shared';
+import { agentAdapterOpenResultSchema } from '@clowder-ai/agent-contract';
 import { resolveByAccountRef, validateRuntimeProviderBinding } from '../../../../../config/account-resolver.js';
 import { AccountStoreVerdictError } from '../../../../../config/account-store-format.js';
 import { isCatAvailable } from '../../../../../config/cat-config-loader.js';
@@ -30,12 +31,14 @@ import {
 import type { PreparedProviderRequestV1 } from '../../../../cats/services/types.js';
 import { createLiveCompanionWorkerPort } from '../../../../concierge/live/companion/live-companion-worker-port.js';
 import type { ResolveAgentAdapterV2Transport } from '../../agent-adapter/agent-adapter-access.js';
-import type { AgentAdapterV2HostContext } from '../../agent-adapter/agent-adapter-session-provider.js';
-import { agentAdapterOpenResultSchema } from '../../agent-adapter/agent-adapter-session-wire.js';
 import { isVerifiedAgentArchive } from '../../agent-adapter/verified-agent-archive.js';
 import { codexAdapter } from '../../agent-adapter-official-clients.js';
+import type { AgentAdapterV2HostContext } from '../../agent-adapter-session-provider.js';
 import { boundCatalogProbe, createDeclaredCatalogReader } from '../declared-catalog-reader.js';
-import { createCodexAppServerObservation } from './agent-adapter-codex-app-server-observation.js';
+import {
+  CODEX_CAPACITY_RECOVERY_CONTEXT,
+  createCodexAppServerObservation,
+} from './agent-adapter-codex-app-server-observation.js';
 import { codexNativeControlsFor, grantCodexLocalSessions } from './agent-adapter-codex-v2-f322.js';
 import { planCodexV2LiveProcess, readCodexV2LiveScope } from './agent-adapter-codex-v2-live-launch.js';
 import {
@@ -79,6 +82,7 @@ type RegisteredTurns = Map<
     scopeKey: string;
     gatewayProxyEnv?: Readonly<Record<string, string>>;
     nativeId?: string;
+    exactSavedResume?: boolean;
     watcherMode?: 'watcher' | 'watcher_panel';
     live?: CodexLiveRunPort;
     memoryCuration?: 'summarize' | 'recall';
@@ -243,8 +247,15 @@ async function openSession(
   const instructions = params.instructions;
   let used = false;
   let observation: ReturnType<typeof createCodexAppServerObservation> | undefined;
+  const waitForActiveWriter =
+    context?.action === 'openSession' &&
+    Boolean(context.requestedNativeSessionId) &&
+    !imported &&
+    !context.nativeLaunch?.watcher &&
+    !context.nativeLaunch?.live &&
+    !context.nativeLaunch?.memoryCuration;
   const result = agentAdapterOpenResultSchema.parse(
-    await invokeModule('openSession', { ...params, cwd }, signal, {
+    await invokeModule('openSession', { ...params, cwd, waitForActiveWriter }, signal, {
       async openProcess(request, requested) {
         if (
           used ||
@@ -346,6 +357,8 @@ async function openOAuthSession(
         instructions,
         planMode: nativeScope?.ordinary.explicitIdeate,
         resume: requested ? { nativeSessionId: requested, onUnavailable: 'fail' } : undefined,
+        waitForActiveWriter:
+          Boolean(requested) && !background && !liveScope && !context.nativeLaunch?.codexImportedHistory,
         ...(livePlan
           ? { nativePolicy: livePlan.nativePolicy, liveMcpServers: livePlan.liveMcpServers }
           : processPlan
@@ -477,6 +490,7 @@ async function openOAuthSession(
     scopeKey: scope.key,
     nativeId: nativeSessionId,
     serverNames,
+    exactSavedResume: Boolean(requested && ordinary && !context.nativeLaunch?.codexImportedHistory),
     watcherMode: watcher?.mode,
     live: liveScope?.live.call,
     memoryCuration: context.nativeLaunch?.memoryCuration?.purpose,
@@ -635,11 +649,60 @@ async function startTurn(
       context?.action === 'startTurn' &&
       (context.nativeLaunch?.codexLaunchPolicy ?? context.nativeLaunch?.codexOrdinary?.policy)
         ?.servedModelObservation !== 'off';
-    if (observation && prior.nativeId) observation.begin(prior.nativeId, signal, paths);
+    const anchor = context?.nativeLaunch?.recoveryAnchor;
+    const assertBinding = context?.nativeLaunch?.assertSessionBindingCurrent;
+    const record = beforeProviderLaunch;
+    const job = questionScope?.job;
+    const capacityRecovery =
+      observation &&
+      prior.exactSavedResume &&
+      prior.instructions &&
+      !imageInput &&
+      context &&
+      job &&
+      record &&
+      assertBinding &&
+      anchor &&
+      anchor.threadId === job.execution.threadId &&
+      anchor.invocationId === sessionId &&
+      anchor.invocationId === job.execution.invocationId &&
+      anchor.promptMessageIds.length > 0 &&
+      anchor.promptMessageIds.every((id) => id.trim())
+        ? {
+            originalPrompt: prompt,
+            async record() {
+              signal.throwIfAborted();
+              if (admitted.get(sessionId) !== prior) rejected('capacity continuation lost its admitted session');
+              await assertBinding();
+              signal.throwIfAborted();
+              await record({
+                v: 1,
+                boundaryReason: 'provider_capacity_recovery',
+                message: { body: '' },
+                nativeInstructions: [
+                  {
+                    body: CODEX_CAPACITY_RECOVERY_CONTEXT,
+                    injectionDecision: 'app_server_capacity_recovery_context',
+                    sourceRefs: [{ owner: 'runtime_context', ref: `capacity-recovery:${sessionId}` }],
+                  },
+                ],
+                runtime,
+                tools,
+                providerNativeVisibility: 'unknown',
+              });
+              await assertBinding();
+              const current = await readOrdinaryCodexScope(context, job);
+              signal.throwIfAborted();
+              if (admitted.get(sessionId) !== prior || current.key !== scopeKey)
+                rejected('capacity continuation lost its admitted session');
+            },
+          }
+        : undefined;
+    if (observation && prior.nativeId) observation.begin(prior.nativeId, signal, paths, capacityRecovery);
     if (!question && !observation) return invokeModule('startTurn', params, signal);
     const stream = (await invokeModule(
       'startTurn',
-      params,
+      capacityRecovery ? { ...params, capacityRecoveryContext: CODEX_CAPACITY_RECOVERY_CONTEXT } : params,
       signal,
       question
         ? {
@@ -665,6 +728,11 @@ async function startTurn(
               const images = await observation.publishImages(context.invocationId, context.generatedImageUploadDir);
               for (const image of images) context.recordNativeGeneratedImage(image.richBlock);
             }
+          }
+          if (candidate?.type === 'done' && candidate.outcome === 'failed' && context?.action === 'startTurn') {
+            const cliDiagnostics = observation?.snapshotFailure(context.invocationId);
+            if (cliDiagnostics)
+              context.recordNativeExitDetail?.({ message: cliDiagnostics.publicSummary, cliDiagnostics });
           }
           yield event;
         }
@@ -758,6 +826,10 @@ export function createCodexAppServerTransport(): ResolveAgentAdapterV2Transport 
             return { status: 'rejected', reason: 'invalid_input' };
           break;
         }
+        case 'cancel':
+          if (typeof params.sessionId === 'string' && params.sessionId === params.invocationId)
+            admitted.get(params.sessionId)?.observation?.cancelCapacity();
+          break;
         case 'release':
           if (typeof params.sessionId === 'string') {
             admitted.delete(params.sessionId);
@@ -791,7 +863,7 @@ export function createCodexAppServerTransport(): ResolveAgentAdapterV2Transport 
       windowsProviderHosts: true as const,
       usesSessionInstructions: true as const,
       startTurnDeadlineAtWorker: true as const,
-      nativeControlFor: codexNativeControlsFor,
+      nativeControlFor: (catId: string) => codexNativeControlsFor(catId, invokeModule),
       acceptsNativeImages: true as const,
       captureInvocationOptionsFor: (catId: string) =>
         captureOrdinaryCodexOptions(catId, {

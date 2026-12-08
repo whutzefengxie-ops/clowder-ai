@@ -1,3 +1,4 @@
+import { agentAdapterEntries } from '@clowder-ai/agent-contract';
 import { reportAcpHostPolicy, resolveAcpHostPolicy } from './config/acp-host-policy.js';
 import { resolveInitialBuildRevision } from './config/runtime-deployment-revision.js';
 import { hasRecentWorkPublication } from './domains/cats/services/agents/routing/recent-global-work-reader.js';
@@ -23,7 +24,6 @@ import { createListenAssetSpeech } from './domains/messaging/outbound-media/spee
 import { createPublishingMessageStore } from './domains/messaging/publishing-message-store.js';
 import { createMessagingStores } from './domains/messaging/stores/factory.js';
 import { SubscriptionDrainScheduler } from './domains/messaging/subscription-drain-scheduler.js';
-import { agentAdapterEntries } from './domains/plugin/declared/agent-adapter/agent-adapter-contract.js';
 import { isVerifiedAgentArchive } from './domains/plugin/declared/agent-adapter/verified-agent-archive.js';
 import { kimiNativeMemberPreparation } from './domains/plugin/declared/agent-adapter-native/agent-adapter-kimi-native-grant.js';
 import { claudeNativeMemberPreparation } from './domains/plugin/declared/agent-adapter-native/claude/agent-adapter-claude-native-profile-transport.js';
@@ -3714,7 +3714,7 @@ async function initializeApi(
     readAdapterModelCatalog: (...args) => pluginRuntime.agentAdaptersV2.modelCatalog(...args),
     readDshConnectionGeneration: () => readDshConnectionGeneration(),
     runtimeCatalog: {
-      modelCatalogGeneration: (kind) => runtimeModelCatalog.modelCatalogGeneration(kind),
+      modelCatalogGeneration: (kind, cwd) => runtimeModelCatalog.modelCatalogGeneration(kind, cwd),
       discoverModelCatalog: (target) => runtimeModelCatalog.discoverModelCatalog(target),
     },
     addressedPlugins: () => router.addressedPlugins,
@@ -6623,9 +6623,6 @@ async function initializeApi(
 
   {
     const { createAdapterRegistry, deduplicateInFlightCapabilitySource } = await import('./marketplace/index.js');
-    const { selectCodexCapabilitySourceService } = await import(
-      './domains/cats/services/agents/providers/CodexAppServerCapabilitySource.js'
-    );
     const { loadClaudeCatalog, loadOpenClawCatalog, loadAntigravityCatalog } = await import(
       './marketplace/catalog-loaders.js'
     );
@@ -6633,13 +6630,18 @@ async function initializeApi(
       claude: { catalogLoader: loadClaudeCatalog },
       codex: {
         sourceLoader: deduplicateInFlightCapabilitySource(async () => {
-          const codexCapabilityService = selectCodexCapabilitySourceService(agentRegistry.getAllEntries().values());
+          const selected = [...agentRegistry.getAllEntries()].find(([, service]) => {
+            const capability = service.freshnessCarrierCapability?.();
+            return (
+              capability?.provider === 'openai_codex' &&
+              capability.carrier === 'codex_app_server' &&
+              service.requestNativeCapabilitySource
+            );
+          });
+          const [selectedCatId, codexCapabilityService] = selected ?? [];
           if (!codexCapabilityService?.requestNativeCapabilitySource) {
             throw new Error('Codex provider source unavailable');
           }
-          const selectedCatId = [...agentRegistry.getAllEntries()].find(
-            ([, service]) => service === codexCapabilityService,
-          )?.[0];
           if (!selectedCatId) throw new Error('Codex provider source owner unavailable');
           const projectRoot = resolveActiveProjectRoot(process.cwd());
           const catConfig = catRegistry.tryGet(selectedCatId)?.config;
@@ -6894,6 +6896,12 @@ async function initializeApi(
     inspectLocalSession,
     supportsLocalSessionRead: (catId, operation) =>
       agentRegistry.has(catId) && typeof agentRegistry.get(catId)[operation] === 'function',
+    localSessionIdPattern: async (catId) => {
+      if (!agentRegistry.has(catId)) return;
+      const implementation = agentRegistry.get(catId).implementationSnapshot?.();
+      const ref = implementation && parsePluginAgentRef(implementation.key);
+      if (ref) return pluginRuntime.agentAdaptersV2.sessionIdPattern(ref);
+    },
     canRecoverOrdinaryCodexHistory: async (record) => {
       const { listPendingHoldWaits } = await import('./domains/ball-custody/hold-wait-projection.js');
       const { canRecoverOrdinaryCodexHistory } = await import(

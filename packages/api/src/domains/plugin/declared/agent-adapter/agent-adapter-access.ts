@@ -1,6 +1,10 @@
 import { addAbortListener } from 'node:events';
 import {
+  type AgentAdapterEntry,
   type AgentAdapterNativeRuntime,
+  type AgentAdapterOperation,
+  agentAdapterActionName,
+  agentAdapterEntries,
   agentAdapterLocalSessionListSchema,
   agentAdapterLocalSessionSchema,
 } from '@clowder-ai/agent-contract';
@@ -20,16 +24,16 @@ import type { AgentAdapterAccountScope } from '../agent-adapter-access.js';
 import type { createUnifiedSessionGrant } from '../agent-adapter-native/unified-session-grant.js';
 import { nativeSessionPluginIds } from '../agent-adapter-official-clients.js';
 import {
-  type AgentAdapterEntry,
-  type AgentAdapterOperation,
-  agentAdapterActionName,
-  agentAdapterEntries,
-} from './agent-adapter-contract.js';
-import {
   type AgentAdapterV2HostContext,
-  createAgentAdapterV2SessionProvider,
-} from './agent-adapter-session-provider.js';
+  createAgentAdapterSessionProvider,
+} from '../agent-adapter-session-provider.js';
 import { createAgentAdapterV2Discovery } from './agent-adapter-v2-discovery.js';
+import {
+  admitsAgentLaunchPlans,
+  createAgentLaunchInspection,
+  requiresBoundNativeProfile,
+} from './agent-launch-gatekeeper.js';
+import { createAgentLaunchTransport } from './agent-launch-transport.js';
 import { assertPortableMemberAccess } from './portable-agent-adapter-scope.js';
 
 export type Ref = { pluginId: string; contributionId: string };
@@ -134,7 +138,10 @@ export function createAgentAdapterV2Access(
     const lifetime = runtime.operationActivationSignal(instance.pluginInstanceId);
     if (!declaration || !lifetime || lifetime.aborted) return;
     const entry = agentAdapterEntries(declaration).find(({ id }) => id === ref.contributionId);
-    if (entry) return { instance, declaration, entry, lifetime, provenance: authority?.packageRecord?.provenance };
+    if (entry) {
+      const packageRecord = authority?.packageRecord;
+      return { instance, declaration, entry, lifetime, packageRecord, provenance: packageRecord?.provenance };
+    }
   }
   async function invoke(
     ref: Ref,
@@ -242,7 +249,6 @@ export function createAgentAdapterV2Access(
       const lifetime = runtime.operationActivationSignal(instance.pluginInstanceId);
       if (!declaration || !lifetime || lifetime.aborted) return;
       const nativeIdentity = nativeSessionPluginIds.has(instance.pluginId);
-      if (nativeIdentity && !resolveTransport && !createNativeSession) return;
       const entries = agentAdapterEntries(declaration);
       const duplicate = entries.find(({ id }) => registry.has({ pluginId: instance.pluginId, contributionId: id }));
       if (duplicate) throw new Error(`Duplicate session implementation: ${instance.pluginId}/${duplicate.id}`);
@@ -250,6 +256,16 @@ export function createAgentAdapterV2Access(
         const ref = { pluginId: instance.pluginId, contributionId: entry.id };
         const key = sessionImplementationKey(ref);
         const invokeModule: Parameters<ResolveAgentAdapterV2Transport>[2] = (action, params, signal, nativeRuntime) => {
+          if (nativeRuntime?.executeControl) {
+            if (
+              runtime.operationActivationSignal(instance.pluginInstanceId) !== lifetime ||
+              !runtime.agentAdapterV2(instance.pluginInstanceId, instance.packageDigest)
+            ) {
+              throw new ExternalPluginRuntimeError('INSTANCE_NOT_RUNNABLE', 'Agent control activation changed');
+            }
+            signal = AbortSignal.any([signal, lifetime]);
+            signal.throwIfAborted();
+          }
           if (action === 'startTurn') {
             signal.throwIfAborted();
             workerResponseDeadlines.get(signal)?.();
@@ -260,22 +276,46 @@ export function createAgentAdapterV2Access(
             ...(ports ? { nativeRuntime: ports } : {}),
           });
         };
-        const nativeTransport = resolveTransport?.(
-          admission,
-          { ...entry, protocolVersion: declaration.protocolVersion },
+        const declaredPlans = 'launchPlan' in entry ? entry.launchPlan : undefined;
+        const launchPlans =
+          declaredPlans && admitsAgentLaunchPlans(instance, admission.packageRecord) ? declaredPlans : undefined;
+        const nativeTransport =
+          !declaredPlans || launchPlans
+            ? resolveTransport?.(admission, { ...entry, protocolVersion: declaration.protocolVersion }, invokeModule)
+            : undefined;
+        const packageRoot = runtime.agentAdapterPackageRoot?.(instance.pluginInstanceId, instance.packageDigest);
+        const nativeSession =
+          nativeTransport || declaredPlans ? undefined : createNativeSession?.({ admission, entry, packageRoot });
+        return {
+          entry,
+          ref,
+          key,
+          nativeTransport,
+          nativeSession,
           invokeModule,
-        );
-        const nativeSession = nativeTransport
-          ? undefined
-          : createNativeSession?.({
-              admission,
-              entry,
-              packageRoot: runtime.agentAdapterPackageRoot?.(instance.pluginInstanceId, instance.packageDigest),
-            });
-        return { entry, ref, key, nativeTransport, nativeSession, invokeModule };
+          declaredPlans,
+          launchPlans,
+          packageRoot,
+        };
       });
-      const releases = registrations.flatMap(({ entry, ref, key, nativeTransport, nativeSession, invokeModule }) => {
-        if (nativeIdentity && !nativeTransport && !nativeSession) return [];
+      const releases = registrations.flatMap((registration) => {
+        const {
+          entry,
+          ref,
+          key,
+          nativeTransport,
+          nativeSession,
+          invokeModule,
+          declaredPlans,
+          launchPlans,
+          packageRoot,
+        } = registration;
+        if (
+          (declaredPlans && !launchPlans) ||
+          (requiresBoundNativeProfile(instance.pluginId, entry) && !nativeTransport) ||
+          (nativeIdentity && !nativeTransport && !nativeSession && !launchPlans)
+        )
+          return [];
         const transport: TransportInvoke =
           nativeTransport ??
           ((action, params, signal, context) => {
@@ -287,7 +327,16 @@ export function createAgentAdapterV2Access(
               context?.action === 'listLocalSessions' || context?.action === 'inspectLocalSession'
                 ? { catId: context.roleId, localSession: context.localSession }
                 : undefined;
-            return invokeModule(action, params, signal, catalog ?? nativeSession?.grant(lifetime, action, history));
+            const inspect =
+              action === 'detect' && launchPlans
+                ? { inspect: createAgentLaunchInspection(launchPlans, packageRoot) }
+                : undefined;
+            return invokeModule(
+              action,
+              params,
+              signal,
+              inspect ?? catalog ?? nativeSession?.grant(lifetime, action, history),
+            );
           });
         const {
           contextIdentity,
@@ -309,9 +358,21 @@ export function createAgentAdapterV2Access(
           ({ catId }) => {
             const registered = providers.get(catId);
             if (registered) return registered;
+            const plannedTransport =
+              launchPlans &&
+              createAgentLaunchTransport({
+                activation: lifetime,
+                packageDigest: instance.packageDigest,
+                packageRoot,
+                plans: launchPlans,
+                readAuthority: () => active(ref),
+                assertMember: (context) => assertPortableMemberAccess(catId, ref, context),
+                invoke: invokeModule,
+              });
             const sessionTransport: SelectedTransport = {
               transport:
                 nativeTransport ??
+                plannedTransport ??
                 ((action, params, signal, context) => {
                   if (
                     ['openSession', 'startTurn', 'input', 'inspectInput', 'inspectSessionContinuity'].includes(action)
@@ -349,32 +410,43 @@ export function createAgentAdapterV2Access(
                     },
                   }),
                 }),
+              (action, params, signal, ports) =>
+                invoke(ref, action, params, {
+                  signal,
+                  lifetime,
+                  transportFor: () => ({
+                    transport: (method, input, actionSignal) => invokeModule(method, input, actionSignal, ports),
+                  }),
+                }),
             ) ?? {
-              ...createAgentAdapterV2SessionProvider(
-                (action, params, signal, hostContext) => {
-                  if (hostContext?.action === 'startTurn' && hostContext.prepareWorkerTurn)
-                    assertPortableMemberAccess(catId, ref, hostContext);
-                  return invoke(ref, action, params, {
-                    signal,
-                    lifetime,
-                    transportFor: () => sessionTransport,
-                    hostContext,
-                  });
-                },
-                lifetime,
-                entry.operations.includes('input'),
-                catId,
-                nativeTransport ? undefined : key,
+              ...createAgentAdapterSessionProvider(
                 {
+                  invoke: (action, params, signal, hostContext) => {
+                    if (hostContext?.action === 'startTurn' && hostContext.prepareWorkerTurn)
+                      assertPortableMemberAccess(catId, ref, hostContext);
+                    return invoke(ref, action, params, {
+                      signal,
+                      lifetime,
+                      transportFor: () => sessionTransport,
+                      hostContext,
+                    });
+                  },
+                  catId,
+                  portableRef: nativeTransport ? undefined : key,
+                  applies: 'applies' in entry ? entry.applies : undefined,
                   declaresRemoteHttp: capabilities?.remoteHttp === true,
-                  declaresInspectInput: entry.operations.includes('inspectInput'),
                   negotiatesInitialReadReceipt: nativeTransport?.negotiatesInitialReadReceipt === true,
-                  declaresProviderSummary: capabilities?.providerSummary === true,
-                  declaresContinuityPreflight: entry.operations.includes('inspectSessionContinuity'),
-                  declaresRequiredToolsPreflight: capabilities?.requiredToolsPreflight === true,
                   declaresResumeFallbackInstructions: capabilities?.resumeFallbackInstructions === true,
                   acceptsNativeFileEvidence: nativeIdentity,
                   acceptsNativeImages: nativeTransport?.acceptsNativeImages === true,
+                },
+                lifetime,
+                {
+                  declaresInput: entry.operations.includes('input'),
+                  declaresInspectInput: entry.operations.includes('inspectInput'),
+                  declaresProviderSummary: capabilities?.providerSummary === true,
+                  continuityPreflight: entry.operations.includes('inspectSessionContinuity'),
+                  requiredToolsPreflight: capabilities?.requiredToolsPreflight === true,
                 },
               ),
               get contextIdentity() {
@@ -475,6 +547,10 @@ export function createAgentAdapterV2Access(
           });
     },
     ...createAgentAdapterV2Discovery({ active, invoke, discoveryTransport }),
+    async sessionIdPattern(ref: Ref) {
+      const entry = (await active(ref))?.entry;
+      return entry && 'sessionIdPattern' in entry ? entry.sessionIdPattern : undefined;
+    },
     async list() {
       const { instances } = await inventory.snapshot({ currentOnly: true });
       return instances.flatMap((instance) => {

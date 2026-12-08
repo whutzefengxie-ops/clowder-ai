@@ -141,6 +141,10 @@ it('projects actual strategy capability and native launch choices without turnin
   const adapter = 'plugin:official.agent-dsh/dsh';
   const base = vi.mocked(apiFetch).getMockImplementation()!;
   vi.mocked(apiFetch).mockImplementation(async (path, init) => {
+    if (path === '/api/agent-providers')
+      return Response.json({
+        libraries: [{ clients: [{ ref: adapter, available: true, clientId: 'acp', carriers: ['acp'] }] }],
+      });
     if (path === '/api/config/session-strategy')
       return Response.json({
         cats: [
@@ -532,6 +536,45 @@ it('derives account options from real account families and exposes only actual c
   expect(data.clients.find((client) => client.id === 'acp')?.acpMaxDefault).toBe(20);
 });
 
+it('projects loaded adapters as new choices and keeps legacy clients available for existing members only', async () => {
+  const base = vi.mocked(apiFetch).getMockImplementation()!;
+  const active = 'plugin:fixture.native/cli';
+  const inactive = 'plugin:fixture.disabled/cli';
+  vi.mocked(apiFetch).mockImplementation(async (path, init) => {
+    if (path === '/api/agent-access/v1/clients')
+      return Response.json({
+        windowsPluginOnlyRouting: true,
+        clients: [
+          { id: 'openai', label: 'Saved Codex' },
+          { id: 'kimi', label: 'Inactive directory client' },
+        ],
+      });
+    if (path === '/api/agent-providers')
+      return Response.json({
+        libraries: [
+          {
+            clients: [
+              { ref: active, name: 'Native fixture', available: true, clientId: 'new-native', carriers: ['cli'] },
+            ],
+          },
+          {
+            clients: [
+              { ref: inactive, name: 'Retired fixture', available: false, clientId: 'kimi', carriers: ['cli'] },
+            ],
+          },
+        ],
+      });
+    return base(path, init);
+  });
+  const result = await readMemberSettings();
+  expect(
+    result.clients.map(({ id, label, carriers, historicalOnly }) => ({ id, label, carriers, historicalOnly })),
+  ).toEqual([
+    { id: 'new-native', label: 'Native fixture', carriers: [['cli', 'CLI']], historicalOnly: false },
+    { id: 'openai', label: 'Saved Codex', carriers: [], historicalOnly: true },
+  ]);
+});
+
 it('creates the probed AGY member with its chosen model and effort and the current project as a restricted workspace', async () => {
   const read = vi.mocked(apiFetch).getMockImplementation()!;
   vi.mocked(apiFetch).mockImplementation(async (path, init) =>
@@ -914,9 +957,12 @@ it.each([
   ['plugin:acme/agent', 'acp'],
 ])('projects and saves the exact plugin runtime %s as %s', async (ref, clientId) => {
   const base = vi.mocked(apiFetch).getMockImplementation()!;
+  const declared = clientId === 'opencode' ? { clientId, carriers: ['acp'], isFirstParty: true } : {};
   vi.mocked(apiFetch).mockImplementation((path, init) =>
     path === '/api/agent-providers'
-      ? Promise.resolve(Response.json({ libraries: [{ clients: [{ ref, name: 'Plugin client', available: true }] }] }))
+      ? Promise.resolve(
+          Response.json({ libraries: [{ clients: [{ ref, name: 'Plugin client', available: true, ...declared }] }] }),
+        )
       : base(path, init),
   );
 

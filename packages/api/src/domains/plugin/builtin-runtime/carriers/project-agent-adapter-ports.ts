@@ -1,5 +1,8 @@
-import type { AgentAdapterNativeRuntime } from '@clowder-ai/agent-contract';
-import type { AgentAdapterEntry, AgentAdapterOperation } from '../../declared/agent-adapter/agent-adapter-contract.js';
+import {
+  type AgentAdapterEntry,
+  type AgentAdapterNativeRuntime,
+  type AgentAdapterOperation,
+} from '@clowder-ai/agent-contract';
 
 /** The resolver provides authorized ports; this projection narrows them to the current action. */
 export function projectAgentAdapterPorts(
@@ -22,6 +25,26 @@ export function projectAgentAdapterPorts(
     return inspectSession
       ? { localSessions: { inspect: (sessionId, requested) => inspectSession(sessionId, scopedSignal(requested)) } }
       : undefined;
+  }
+
+  if (
+    (action === 'goal' ||
+      action === 'compact' ||
+      action === 'capabilitySource' ||
+      action === 'status' ||
+      action === 'fork' ||
+      action === 'review') &&
+    'clientId' in entry &&
+    entry.operations.includes(action)
+  ) {
+    const execute = native.executeControl?.bind(native);
+    if (!execute) return;
+    return {
+      executeControl: (requested, observe) =>
+        action === 'compact' || action === 'review'
+          ? execute(scopedSignal(requested), observe)
+          : execute(scopedSignal(requested)),
+    };
   }
 
   const sessionAction = action === 'openSession' || action === 'startTurn';

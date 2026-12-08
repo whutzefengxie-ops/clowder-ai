@@ -13,14 +13,16 @@ import { parseKimiModelMetadata, readKimiModelMetadata } from '../../../../utils
 import { pathsEqual } from '../../../../utils/project-path.js';
 import { bindWindowsProviderHostScope, windowsProviderHostScopeFor } from '../../../../utils/windows-provider-host.js';
 import { sanitizeRawEvent } from '../../../cats/services/agents/providers/codex-audit-hooks.js';
-import { collectImageAccessDirectories } from '../../../cats/services/agents/providers/image-cli-bridge.js';
+import {
+  appendLocalImagePathHints,
+  collectImageAccessDirectories,
+} from '../../../cats/services/agents/providers/image-cli-bridge.js';
 import { extractTrustedImagePaths } from '../../../cats/services/agents/providers/image-paths.js';
 import {
   buildApiKeyEnv,
   readKimiConfiguredModel,
   resolveKimiModelAlias,
 } from '../../../cats/services/agents/providers/kimi-config.js';
-import { buildKimiPrompt, normalizeKimiEvent } from '../../../cats/services/agents/providers/kimi-event-parser.js';
 import {
   buildKimiL0AgentFileContent,
   buildKimiLaunchArguments,
@@ -49,8 +51,6 @@ import type { AgentAdapterRuntimeGrant } from '../agent-adapter-access.js';
 import { createAgentAdapterNativeProcess } from './agent-adapter-native-process.js';
 import { resolveKimiEffortLevel } from './kimi/kimi-effort.js';
 import { kimiAdapterPrivateConfig, resolveKimiAdapterAccount } from './kimi-adapter-account.js';
-
-export { createKimiLocalSessionReader as grantKimiLocalSessions } from '../../../cats/services/session/import/KimiLocalSessionReader.js';
 
 /** A verified catalog action can read only the native tool's model metadata, once. */
 export function grantKimiCatalog(activation: AbortSignal) {
@@ -139,6 +139,21 @@ export function kimiNativeMemberPreparation(catId: CatId) {
 
 const nativeId = /^(?:session_)?[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const workspaceTools = JSON.stringify(['select_tools', 'mcp__clowder-workspace__read_workspace_file']);
+
+/** Corroborate a Worker binding from the admitted child's output before updating Host-owned stores. */
+function readPrintBindingEvidence(value: unknown) {
+  if (!value || typeof value !== 'object') return;
+  const record = value as Record<string, unknown>;
+  if (typeof record.line === 'string') {
+    const id = /To resume this session:\s*kimi\s+-r\s+([a-z0-9-]+)/i.exec(record.line)?.[1];
+    return id && nativeId.test(id) ? id : undefined;
+  }
+  if (record.role !== 'assistant' && !(record.role === 'meta' && record.type === 'session.resume_hint')) return;
+  const id = [record.session_id, record.sessionId].find(
+    (candidate): candidate is string => typeof candidate === 'string' && candidate.trim().length > 0,
+  );
+  return id && nativeId.test(id) ? id : undefined;
+}
 
 /** Kimi 2.6.3 needs deferred discovery to deliver the read tool schema on a fresh session. */
 export function kimiWorkspaceMcpConfig(
@@ -398,22 +413,8 @@ export const grantAgentAdapterKimiPrint: AgentAdapterRuntimeGrant = (request) =>
     throw new Error(accountUnavailableMessage);
   };
   let mcpLease: KimiMcpLease | undefined;
-  const run = createAgentAdapterNativeProcess(async ({ hostSessionId, args, stdin }) => {
-    const launch = {
-      prompt,
-      model: scope.model,
-      imageAccessDirs: [],
-      resumeSessionId: resume,
-      agentFile: resume ? undefined : session.agentFile,
-    };
-    const expected = buildKimiLaunchArguments(launch).args;
-    if (
-      launched ||
-      hostSessionId !== scope.sessionId ||
-      stdin !== undefined ||
-      args.length !== expected.length ||
-      args.some((value, index) => value !== expected[index])
-    )
+  const run = createAgentAdapterNativeProcess(async ({ hostSessionId, stdin }) => {
+    if (launched || hostSessionId !== scope.sessionId || stdin !== undefined)
       throw new Error('Kimi process request is outside the Host grant');
     launched = true;
     const command = resolveCliCommand('kimi');
@@ -425,7 +426,7 @@ export const grantAgentAdapterKimiPrint: AgentAdapterRuntimeGrant = (request) =>
       ? await extractTrustedImagePaths(options.contentBlocks, options.uploadDir, options.resolveTrustedImagePath)
       : [];
     await scopedLaunch?.assertCurrent();
-    const submittedPrompt = buildKimiPrompt(prompt, images);
+    const submittedPrompt = appendLocalImagePathHints(prompt, images);
     const observedModel =
       model || (paths && current.authType === 'native_tool' ? readKimiConfiguredModel(undefined, paths) : undefined);
     const nativeMetadata =
@@ -462,8 +463,9 @@ export const grantAgentAdapterKimiPrint: AgentAdapterRuntimeGrant = (request) =>
       cwd: session.cwd,
       // KIMI_MODEL_NAME selects the bound temporary model; --model resolves a config.toml alias instead.
       args: buildKimiLaunchArguments({
-        ...launch,
         prompt: submittedPrompt,
+        resumeSessionId: resume,
+        agentFile: resume ? undefined : session.agentFile,
         imageAccessDirs: collectImageAccessDirectories(images),
         ...(mcpPlan && !scoped ? { cliConfigArgs: options.cliConfigArgs } : {}),
         model: current.authType === 'api_key' ? undefined : model || undefined,
@@ -530,9 +532,35 @@ export const grantAgentAdapterKimiPrint: AgentAdapterRuntimeGrant = (request) =>
   });
 
   const job = windowsProviderHostScopeFor(options.invocationId);
+  let observed = resume;
+  let observedNativeHome: string | undefined;
+  let recorded = false;
+  let launchLifetime: AbortSignal | undefined;
   return {
+    async recordSessionFingerprint(input, requested) {
+      requested.throwIfAborted();
+      request.activationSignal.throwIfAborted();
+      launchLifetime?.throwIfAborted();
+      if (
+        !launched ||
+        resume !== undefined ||
+        !observed ||
+        sessions?.get(key) !== session ||
+        input.hostSessionId !== scope.sessionId ||
+        input.nativeSessionId !== observed ||
+        input.fingerprint !== session.fingerprint
+      ) {
+        throw new Error('Native session binding is outside the Host grant');
+      }
+      if (recorded || scoped) return;
+      recorded = true;
+      recordKimiL0Fingerprint(session.home, catId, input.nativeSessionId, session.fingerprint);
+      if (observedNativeHome)
+        recordKimiL0Fingerprint(observedNativeHome, catId, input.nativeSessionId, session.fingerprint);
+    },
     async run(input, signal) {
       const lifetime = AbortSignal.any([signal, request.activationSignal]);
+      launchLifetime ??= lifetime;
       const frames = (async function* () {
         const current = await readLaunchAccount().catch(() => {
           const beforeLaunch = !launched;
@@ -542,7 +570,6 @@ export const grantAgentAdapterKimiPrint: AgentAdapterRuntimeGrant = (request) =>
         });
         const release =
           current.authType === 'oauth' ? await acquireKimiOAuthRefreshLease(current.oauthHome, lifetime) : undefined;
-        let observed = resume;
         try {
           if (mcpPlan && !scoped) {
             const callbackEnv = { ...options.callbackEnv, ...options.accountEnv, CAT_CAFE_CAT_ID: catId };
@@ -560,17 +587,13 @@ export const grantAgentAdapterKimiPrint: AgentAdapterRuntimeGrant = (request) =>
           });
           const stream = await run(input, lifetime);
           for await (const frame of stream) {
-            if (!observed && !scoped && frame.kind === 'record') {
-              const event = normalizeKimiEvent(frame.value);
-              if (event.kind !== 'ignored' && event.sessionId && nativeId.test(event.sessionId)) {
-                observed = event.sessionId;
-                recordKimiL0Fingerprint(session.home, catId, event.sessionId, session.fingerprint);
-                if (mcpPlan && current.authType === 'native_tool')
-                  recordKimiL0Fingerprint(current.cliHome, catId, event.sessionId, session.fingerprint);
-              }
+            if (!observed && frame.kind === 'record') {
+              observed = readPrintBindingEvidence(frame.value);
+              if (observed && mcpPlan && current.authType === 'native_tool') observedNativeHome = current.cliHome;
             }
             if (
               observed &&
+              !scoped &&
               current.authType === 'oauth' &&
               frame.kind === 'exit' &&
               frame.code === 0 &&

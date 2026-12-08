@@ -1,0 +1,291 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, realpath, rename, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, delimiter, dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { agentAdapterDeclaration, agentAdapterLaunchPlanSchema } from '@clowder-ai/agent-contract';
+import { SessionImplementationRegistry } from '../../../dist/domains/cats/services/agents/session-contract/implementation-registry.js';
+import { projectAgentAdapterProcess } from '../../../dist/domains/plugin/builtin-runtime/carriers/project-agent-adapter-process.js';
+import { createAgentAdapterV2Access } from '../../../dist/domains/plugin/declared/agent-adapter/agent-adapter-access.js';
+import {
+  admitsAgentLaunchPlans,
+  captureAgentLaunchInput,
+  createAgentLaunchProcess,
+  materializeAgentLaunchArguments,
+} from '../../../dist/domains/plugin/declared/agent-adapter/agent-launch-gatekeeper.js';
+import { createAgentLaunchTransport } from '../../../dist/domains/plugin/declared/agent-adapter/agent-launch-transport.js';
+
+const node = agentAdapterLaunchPlanSchema.parse({
+  id: 'fixture',
+  action: 'openSession',
+  executable: { source: 'path', command: basename(process.execPath) },
+  args: [
+    '-e',
+    'console.log(JSON.stringify({cwd: process.cwd(), home: process.env.HOME, secret: process.env.S1_2_UNRELATED_SECRET, model: process.argv[1]})); console.error("Authorization: Bearer fixture-private-value")',
+    { input: 'model' },
+  ],
+  cwd: 'workspace',
+  transport: 'stdio',
+});
+
+test('only the catalog admission can grant a declared native process for the current digest', () => {
+  const instance = { pluginId: 'catalog.fixture', packageDigest: 'exact', lifecycleState: 'installed' } as const;
+  const record = {
+    ...instance,
+    packageState: 'installed',
+    provenance: { kind: 'catalog', catalogId: instance.pluginId, packageName: 'fixture' },
+  } as const;
+  assert.equal(admitsAgentLaunchPlans(instance, record), true);
+  assert.equal(admitsAgentLaunchPlans(instance, { ...record, packageDigest: 'previous' }), false);
+  assert.equal(admitsAgentLaunchPlans({ ...instance, lifecycleState: 'retired' }, record), false);
+  assert.equal(admitsAgentLaunchPlans(instance, { ...record, provenance: { kind: 'local-archive' } }), false);
+  assert.equal(
+    agentAdapterLaunchPlanSchema.safeParse({
+      ...node,
+      executable: { source: 'package', command: '../tool.exe' },
+    }).success,
+    false,
+  );
+});
+
+test('the process projection accepts a declared selector, not Worker launch authority', async () => {
+  const signal = new AbortController().signal;
+  const open = projectAgentAdapterProcess(
+    async () => {
+      throw new Error('scope reached');
+    },
+    signal,
+    signal,
+  );
+  await assert.rejects(open({ hostSessionId: 'session', planId: 'fixture' }, signal), /scope reached/);
+  await assert.rejects(
+    open(
+      {
+        hostSessionId: 'session',
+        planId: 'fixture',
+        args: ['different'],
+        command: process.execPath,
+      },
+      signal,
+    ),
+    (error: Error) => error.name === 'ZodError',
+  );
+});
+
+test('declared positional prompts and optional flags expand from Host-owned inputs', () => {
+  const plan = agentAdapterLaunchPlanSchema.parse({
+    ...node,
+    action: 'startTurn',
+    args: [
+      'command',
+      { input: 'resumeSessionId', flag: '--resume' },
+      { input: 'model', flag: '-m' },
+      { input: 'messageImagePaths', flag: '--file' },
+      '--',
+      { input: 'prompt' },
+    ],
+  });
+  const workspace = dirname(process.execPath);
+  const image = join(workspace, 'example image.png');
+  const inputs = { sessionId: 'session', workspace, prompt: '--flag-looking text\n猫' };
+  assert.deepEqual(materializeAgentLaunchArguments(plan, inputs), ['command', '--', inputs.prompt]);
+  assert.deepEqual(
+    materializeAgentLaunchArguments(plan, {
+      ...inputs,
+      resumeSessionId: 'native',
+      model: 'vendor/model',
+      messageImagePaths: [image],
+    }),
+    ['command', '--resume', 'native', '-m', 'vendor/model', '--file', image, '--', inputs.prompt],
+  );
+  assert.throws(() => materializeAgentLaunchArguments(plan, { ...inputs, model: '--other-flag' }), /invalid/);
+  assert.throws(
+    () => materializeAgentLaunchArguments(plan, { ...inputs, messageImagePaths: ['relative.png'] }),
+    /invalid/,
+  );
+  assert.equal(agentAdapterLaunchPlanSchema.safeParse({ ...plan, args: [{ input: 'prompt' }] }).success, false);
+  assert.equal(
+    agentAdapterLaunchPlanSchema.safeParse({ ...plan, args: ['--', { input: 'prompt' }, '--after'] }).success,
+    false,
+  );
+});
+
+test('session.input is read-only, binds workspace and executable, and rejects a symlink escape', async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'launch-input-test-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = join(root, 'workspace');
+  const outside = join(root, 'outside');
+  await Promise.all([mkdir(workspace), mkdir(outside)]);
+  const activation = new AbortController().signal;
+  const scope = {
+    plans: [node],
+    action: node.action,
+    workspace,
+    sessionId: 'session',
+    model: 'model',
+    activation,
+    assertCurrent: async () => {},
+  };
+  const old = process.env.PATH;
+  process.env.PATH = [dirname(process.execPath), old].join(delimiter);
+  t.after(() => {
+    process.env.PATH = old;
+  });
+  const snapshot = await captureAgentLaunchInput(node, scope);
+  await assert.rejects(
+    captureAgentLaunchInput({ ...node, requiresNativeProfile: true }, scope),
+    /scoped native profile/,
+  );
+  assert.equal(snapshot.workspace, workspace);
+  assert.equal(snapshot.args.at(-1), 'model');
+  assert.notEqual(
+    (await captureAgentLaunchInput(node, { ...scope, model: 'updated' })).fingerprint,
+    snapshot.fingerprint,
+  );
+  await rename(workspace, join(root, 'former-workspace'));
+  await symlink(outside, workspace, process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(captureAgentLaunchInput(node, scope), /workspace is outside/);
+});
+
+test('an unknown catalog agent reports executable presence via its declared detect action', async (t) => {
+  const previousPath = process.env.PATH;
+  process.env.PATH = [dirname(process.execPath), previousPath].join(delimiter);
+  t.after(() => {
+    process.env.PATH = previousPath;
+  });
+  const ref = { pluginId: 'catalog.input-fixture', contributionId: 'unlisted' };
+  const activation = new AbortController();
+  const instance = {
+    pluginInstanceId: 'bound-fixture',
+    pluginId: ref.pluginId,
+    packageDigest: 'fixture-digest',
+    lifecycleState: 'installed',
+    activationState: 'enabled',
+    runtimeState: 'healthy',
+    configReadiness: 'ready',
+    installedAt: 0,
+    updatedAt: 0,
+    lifecycleRevision: 2,
+  } as const;
+  const packageRecord = {
+    pluginId: instance.pluginId,
+    packageDigest: instance.packageDigest,
+    provenance: { kind: 'catalog', catalogId: ref.pluginId, packageName: 'input-fixture' },
+    packageState: 'installed',
+  } as const;
+  let plan = node;
+  const access = createAgentAdapterV2Access(
+    {
+      readCurrentAuthority: async () => ({ instance }),
+      snapshot: async () => ({ schemaVersion: 1, packages: [], instances: [] }),
+    },
+    {
+      agentAdapterV2: () =>
+        agentAdapterDeclaration.parse({
+          protocolVersion: 2,
+          adapters: [
+            {
+              id: ref.contributionId,
+              clientId: 'unlisted-fixture',
+              carriers: ['cli'],
+              operations: ['describe', 'detect', 'openSession', 'startTurn', 'cancel', 'release'],
+              launchPlan: [plan],
+            },
+          ],
+        }),
+      agentAdapterPackageRoot: () => undefined,
+      operationActivationSignal: () => activation.signal,
+      async invoke(_, action, _params, control) {
+        assert.equal(action, 'unlisted.detect');
+        assert.ok(control?.signal && control.nativeRuntime?.inspect);
+        return control.nativeRuntime.inspect(control.signal);
+      },
+    },
+  );
+  const registry = new SessionImplementationRegistry();
+  const fakeAdmission = { instance, packageRecord } as Parameters<typeof access.registerSession>[0];
+  const register = () => {
+    const unregister = access.registerSession(fakeAdmission, registry);
+    assert.ok(unregister);
+    t.after(unregister);
+    return unregister;
+  };
+  const unregister = register();
+  assert.deepEqual(await access.detect(ref), { status: 'ready' });
+  unregister();
+  plan = { ...plan, executable: { source: 'path', command: 's1-2-unlisted-fixture-does-not-exist' } };
+  const unregisterMissing = register();
+  assert.deepEqual(await access.detect(ref), { status: 'not-installed' });
+  unregisterMissing();
+  plan = { ...node, requiresNativeProfile: true };
+  assert.equal(access.registerSession(fakeAdmission, registry), undefined);
+});
+
+test('an admitted action cannot launch a process after the plugin lifecycle revision changes', async () => {
+  const lifetime = new AbortController().signal;
+  const instance = { packageDigest: 'admitted', lifecycleRevision: 1 };
+  const transport = createAgentLaunchTransport({
+    activation: lifetime,
+    packageDigest: instance.packageDigest,
+    plans: [node],
+    readAuthority: async () => ({ instance, lifetime }),
+    assertMember: () => {},
+    async invoke(_action, _params, signal, ports) {
+      assert.ok(ports?.openProcess);
+      instance.lifecycleRevision += 1;
+      return ports.openProcess({ hostSessionId: 'session', planId: node.id, args: [] }, signal);
+    },
+  });
+  await assert.rejects(
+    transport('openSession', { sessionId: 'session' }, lifetime, { action: 'openSession', cwd: process.cwd() }),
+    /activation changed/,
+  );
+});
+
+test('a declared direct process starts in a private HOME and retires before exit is observable', async (t) => {
+  const workspace = await realpath(await mkdtemp(join(tmpdir(), 'launch-process-test-')));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const oldPath = process.env.PATH;
+  process.env.PATH = [dirname(process.execPath), oldPath].join(delimiter);
+  process.env.S1_2_UNRELATED_SECRET = 'not a launch credential';
+  t.after(() => {
+    process.env.PATH = oldPath;
+    delete process.env.S1_2_UNRELATED_SECRET;
+  });
+  const activation = new AbortController();
+  const open = createAgentLaunchProcess({
+    plans: [node],
+    action: 'openSession',
+    workspace,
+    sessionId: 'session',
+    model: 'fixture-model',
+    activation: activation.signal,
+    assertCurrent: async () => {},
+  });
+  const request = { hostSessionId: 'session', planId: node.id, args: [] };
+  await assert.rejects(open({ ...request, hostSessionId: 'different' }, activation.signal), /admitted action/);
+  await assert.rejects(open({ ...request, planId: 'different' }, activation.signal), /admitted action/);
+  const child = await open(request, activation.signal);
+  t.after(() => child.terminate());
+  await assert.rejects(open(request, activation.signal), /admitted action/);
+  const read = async (stream: AsyncIterable<Uint8Array>) => {
+    const seen: Uint8Array[] = [];
+    for await (const chunk of stream) seen.push(chunk);
+    return Buffer.concat(seen).toString('utf8');
+  };
+  const [stdout, stderr, exit] = await Promise.all([
+    read(child.stdout),
+    read(child.stderr),
+    child.exit[Symbol.asyncIterator]().next(),
+  ]);
+  assert.match(stderr, /\[TOKEN_REDACTED\]/);
+  assert.doesNotMatch(stderr, /fixture-private-value/);
+  assert.deepEqual(exit.value, { code: 0, signal: null });
+  const result = JSON.parse(stdout);
+  assert.equal(result.cwd, workspace);
+  assert.equal(result.model, 'fixture-model');
+  assert.equal(result.secret, undefined);
+  assert.notEqual(result.home, workspace);
+  assert.notEqual(result.home, process.env.HOME);
+  await assert.rejects(realpath(result.home), { code: 'ENOENT' });
+});

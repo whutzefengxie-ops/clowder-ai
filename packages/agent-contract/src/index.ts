@@ -1,31 +1,38 @@
-import type {
-  AgyProfileConfig,
-  CatCarrier,
-  CatColor,
-  CatId,
-  CatVariant,
-  CliConfig,
-  ClientId,
-  VoiceConfig,
+import {
+  type AgyProfileConfig,
+  CAT_CARRIERS,
+  type CatCarrier,
+  type CatColor,
+  type CatId,
+  type CatVariant,
+  type CliConfig,
+  type ClientId,
+  type VoiceConfig,
 } from '@cat-cafe/shared';
 import { z } from 'zod';
 
 export type {
-  AgentAdapterDeclaration,
   AgentAdapterDescription,
   AgentAdapterDetection,
   AgentAdapterMcpSchemaDelivery,
+  AgentAdapterV1Declaration,
 } from './adapter-declaration.js';
 export {
-  AGENT_ADAPTER_DECLARATION_FILE,
   AGENT_ADAPTER_OPTIONAL_OPERATIONS,
+  AGENT_ADAPTER_V1_DECLARATION_FILE,
   AGENT_ADAPTER_V1_OPTIONAL_OPERATIONS,
   agentAdapterMcpSchema,
-  parseAgentAdapterDeclaration,
   parseAgentAdapterDescription,
   parseAgentAdapterDetection,
   parseAgentAdapterQuota,
+  parseAgentAdapterV1Declaration,
 } from './adapter-declaration.js';
+export {
+  type AgentAdapterLaunchPlan,
+  agentAdapterLaunchPlanSchema,
+  agentAdapterPlannedProcessRequestSchema,
+} from './adapter-launch-plan.js';
+export { agentAdapterLegacyAcpSchema } from './adapter-legacy-acp.js';
 export {
   type AgentAdapterLocalSession,
   type AgentAdapterLocalSessionList,
@@ -33,7 +40,14 @@ export {
   agentAdapterLocalSessionListSchema,
   agentAdapterLocalSessionSchema,
 } from './adapter-local-session.js';
+export {
+  type AgentAdapterReviewEvent,
+  type AgentAdapterReviewItem,
+  type AgentAdapterReviewSnapshot,
+  agentAdapterReviewSnapshot,
+} from './adapter-native-review.js';
 export type {
+  AgentAdapterControlObserver,
   AgentAdapterLiveRuntime,
   AgentAdapterNativeRuntime,
   AgentAdapterProcess,
@@ -49,6 +63,26 @@ export {
   agentAdapterV2EventSchema,
 } from './adapter-session.js';
 export { type AgentAdapterExtendedEvent, agentAdapterCompactionSchema } from './adapter-session-events.js';
+export {
+  AGENT_ADAPTER_FILE,
+  type AgentAdapterDeclaration,
+  type AgentAdapterEntry,
+  type AgentAdapterOperation,
+  type AgentAdapterSessionIdPattern,
+  agentAdapterAccount,
+  agentAdapterActionName,
+  agentAdapterDeclaration,
+  agentAdapterDescription,
+  agentAdapterDetection,
+  agentAdapterEntries,
+  agentAdapterOptions,
+  agentAdapterSessionIdPatternSchema,
+  type DeclaredCatalogProbe,
+  type DeclaredLocalSessionHistory,
+  matchesAgentAdapterSessionId,
+  missingAgentAdapterAction,
+  parseAgentAdapterDeclaration,
+} from './adapter-v2-declaration.js';
 
 export const AGENT_ACCESS_PLUGIN_ID = 'official.agent-access';
 export const AGENT_ACCESS_DECLARATION_FILE = 'agent-access.json';
@@ -288,6 +322,7 @@ export const agentAccessModelCatalogSchema = z.object({
   effortOptions: z.array(agentAccessCatalogOptionSchema).optional(),
   message: z.string().optional(),
 });
+export const agentAdapterCatalog = agentAccessModelCatalogSchema.strict();
 export type AgentAccessModelCatalog = z.infer<typeof agentAccessModelCatalogSchema>;
 export type AgentAccessCatalogModel = AgentAccessModelCatalog['models'][number];
 export type AgentAccessCatalogOption = z.infer<typeof agentAccessCatalogOptionSchema>;
@@ -478,6 +513,7 @@ export const agentAccessDetectionSchema = z.object({
       id: z.string(),
       label: z.string(),
       clientId: clientIdSchema.or(z.literal('a2a')),
+      memberCarriers: z.array(z.enum(CAT_CARRIERS)).nonempty().optional(),
       installed: z.boolean(),
       models: z.array(z.string()),
       command: z.string().optional(),

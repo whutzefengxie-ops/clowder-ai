@@ -22,6 +22,7 @@ import type {
   RequestGenerationSourceRef,
   SanitizedRequestedRuntimeConfigV1,
 } from '@cat-cafe/shared';
+import type { AgentAdapterReviewItem, AgentAdapterReviewSnapshot } from '@clowder-ai/agent-contract';
 import type { Span } from '@opentelemetry/api';
 import type { RuntimeProviderProfile } from '../../../config/account-resolver.js';
 import type { AcpVariantConfig } from '../../../config/cat-config-loader.js';
@@ -342,6 +343,7 @@ export interface AgentMessage {
     | {
         readonly eventSource: 'codex_app_server_context_compaction' | 'agy_native_checkpoint';
         readonly event: ProviderCompactionObservation;
+        readonly attestedCarrier?: NativeCompactionCarrier;
       };
   /** Which cat (agent) produced this message */
   catId: CatId;
@@ -703,6 +705,13 @@ export interface ProviderCompactionObservation {
   readonly evidenceRef: string;
 }
 
+/** A Host-verified native stream identity attached only to an exact turn observation. */
+export interface NativeCompactionCarrier {
+  readonly eventSource: 'agy_native_checkpoint';
+  readonly provider: 'google';
+  readonly carrier: 'agy_stream_json';
+}
+
 export type ProviderNativeGoalStatus = 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete';
 
 export type ProviderNativeGoalRequest =
@@ -756,26 +765,8 @@ export interface ProviderNativeReviewRequest {
   readonly delivery: 'inline' | 'detached';
 }
 
-export interface ProviderNativeReviewItem {
-  readonly id: string;
-  readonly kind: 'mode_entered' | 'message' | 'mode_exited';
-  readonly text: string;
-  readonly completedAt: number;
-}
-
-/** Provider-neutral review lifecycle; raw app-server turn/item shapes stop in the adapter. */
-export interface ProviderNativeReview {
-  readonly status: 'running' | 'completed' | 'failed';
-  readonly runtimeSessionId: string;
-  readonly reviewThreadId: string;
-  readonly turnId: string;
-  readonly items: readonly ProviderNativeReviewItem[];
-  readonly result?: {
-    readonly status: 'completed' | 'failed';
-    readonly summary?: string;
-    readonly errorCode?: string;
-  };
-}
+export type ProviderNativeReviewItem = AgentAdapterReviewItem;
+export type ProviderNativeReview = AgentAdapterReviewSnapshot;
 
 export type ProviderNativeAvailability<T extends object> =
   | ({ readonly availability: 'available' } & T)
@@ -1140,8 +1131,6 @@ export interface AgentServiceOptions {
   panelWatcher?: import('../../concierge/watcher/panel/watcher-panel-tools.js').PanelWatcherRunPort;
   /** Host-only purpose for the fixed Codex memory plugin. No callback tools are issued. */
   memoryCuration?: 'summarize' | 'recall';
-  /** Host-selected external Claude program; never fall back to the SDK's bundled engine. */
-  claudeSdkRuntime?: import('./agents/providers/claude-sdk-runtime.js').ClaudeSdkRuntime;
   /** Admission-owned MCP descriptors; callback credentials are materialized for the current turn. */
   frozenAcpMcpServers?: import('./agents/providers/acp/types.js').AcpMcpServer[];
   frozenAcpMcpIssues?: import('@cat-cafe/shared').PluginMcpToolIssue[];
@@ -1422,7 +1411,6 @@ export interface AgentService {
       | 'frozenKimiMcpConfig'
       | 'frozenCodexMcpInput'
       | 'codexOrdinaryNativeProfile'
-      | 'claudeSdkRuntime'
     >
   >;
   /** Pin one prepared carrier generation before Host policy, L0 and capacity admission. Idempotent on a pinned view. */
